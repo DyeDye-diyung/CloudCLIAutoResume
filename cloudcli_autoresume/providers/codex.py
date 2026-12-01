@@ -1,0 +1,550 @@
+"""Codex quota observation through an isolated App Server stdio connection."""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import re
+import selectors
+import shutil
+import signal
+import stat
+import subprocess
+import tempfile
+import time
+from typing import Callable, Mapping
+
+from .base import (
+    AccountScope,
+    Capability,
+    Decision,
+    Interruption,
+    QuotaSnapshot,
+    QuotaWindow,
+    RunEvent,
+    Session,
+)
+
+_SOURCE = "codex_app_server"
+_AUTH_LIMIT = 128 * 1024
+_FRAME_LIMIT = 1024 * 1024
+_BUCKET_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+_ROLLING_PERIODS = {300: "five_hour", 1440: "daily", 10080: "weekly"}
+_REQUIRED_CODEX_WINDOWS = {("primary", 300), ("secondary", 10080)}
+_BILLING_FLAGS = {
+    "spend_control_reached",
+    "workspace_owner_credits_depleted",
+    "workspace_member_credits_depleted",
+}
+_REACHED_TYPES = _BILLING_FLAGS | {
+    "rate_limit_reached",
+    "workspace_owner_usage_limit_reached",
+    "workspace_member_usage_limit_reached",
+}
+_EFFORTS = {"minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"}
+
+
+class _ProbeFailure(Exception):
+    def __init__(self, status: str, reason: str):
+        super().__init__(reason)
+        self.status = status
+        self.reason = reason
+
+
+def _as_object(value: object) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _auth_snapshot(path: Path) -> bytes:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb") as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise _ProbeFailure("auth_required", "auth_file_unavailable")
+            data = source.read(_AUTH_LIMIT + 1)
+        if len(data) > _AUTH_LIMIT:
+            raise _ProbeFailure("auth_required", "auth_file_invalid")
+        auth = _as_object(json.loads(data))
+    except FileNotFoundError:
+        raise _ProbeFailure("auth_required", "auth_file_unavailable") from None
+    except (OSError, ValueError, RecursionError):
+        raise _ProbeFailure("auth_required", "auth_file_invalid") from None
+
+    if auth.get("auth_mode") not in (None, "chatgpt"):
+        raise _ProbeFailure("unsupported", "chatgpt_auth_required")
+
+    tokens = _as_object(auth.get("tokens"))
+    allowed = ("id_token", "access_token", "account_id")
+    if not all(isinstance(tokens.get(key), str) and tokens[key] for key in allowed):
+        raise _ProbeFailure("auth_required", "auth_file_invalid")
+
+    snapshot = {
+        "auth_mode": "chatgpt",
+        "tokens": {key: tokens[key] for key in allowed},
+    }
+    # Current managed auth stores OAuth issuer/client metadata and the login
+    # owner alongside the workspace id. Both are used to resolve the account.
+    provenance = _as_object(tokens.get("oauth_provenance"))
+    if all(isinstance(provenance.get(key), str) for key in ("issuer", "client_id")):
+        snapshot["tokens"]["oauth_provenance"] = {key: provenance[key] for key in ("issuer", "client_id")}
+    if isinstance(tokens.get("login_owner_id"), str):
+        snapshot["tokens"]["login_owner_id"] = tokens["login_owner_id"]
+    # The managed-token schema requires this field. An empty value carries no credential.
+    snapshot["tokens"]["refresh_token"] = ""
+    if isinstance(auth.get("last_refresh"), str):
+        snapshot["last_refresh"] = auth["last_refresh"]
+    return json.dumps(snapshot).encode()
+
+
+def _rpc_failure(error: dict) -> _ProbeFailure:
+    data = _as_object(error.get("data"))
+    code = error.get("code")
+    http_status = data.get("httpStatusCode")
+    if code == -32601:
+        return _ProbeFailure("unsupported", "account_rpc_unavailable")
+    if code in (401, 403) or http_status in (401, 403):
+        return _ProbeFailure("auth_required", "account_access_denied")
+    if code == 429 or http_status == 429:
+        return _ProbeFailure("rate_limited", "quota_probe_rate_limited")
+
+    # Older App Servers can wrap the HTTP status in a generic JSON-RPC error.
+    # Match a status marker from this RPC only and retain no message text.
+    message = error.get("message")
+    if isinstance(message, str):
+        match = re.search(r"\b(?:status(?: code)?[ :=]+)(401|403|429)\b", message, re.I)
+        if match:
+            if match[1] == "429":
+                return _ProbeFailure("rate_limited", "quota_probe_rate_limited")
+            return _ProbeFailure("auth_required", "account_access_denied")
+    return _ProbeFailure("unknown", "account_rpc_failed")
+
+
+class _AccountRPC:
+    def __init__(self, process: subprocess.Popen, deadline: float):
+        assert process.stdin is not None and process.stdout is not None
+        self.input = process.stdin.fileno()
+        self.output = process.stdout.fileno()
+        self.deadline = deadline
+        self.buffer = bytearray()
+        os.set_blocking(self.input, False)
+
+    def _remaining(self) -> float:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise _ProbeFailure("timeout", "quota_probe_timeout")
+        return remaining
+
+    def _write(self, payload: dict) -> None:
+        pending = memoryview(json.dumps(payload).encode() + b"\n")
+        with selectors.DefaultSelector() as selector:
+            selector.register(self.input, selectors.EVENT_WRITE)
+            while pending:
+                if not selector.select(self._remaining()):
+                    raise _ProbeFailure("timeout", "quota_probe_timeout")
+                try:
+                    pending = pending[os.write(self.input, pending):]
+                except BlockingIOError:
+                    continue
+
+    def _frames(self):
+        with selectors.DefaultSelector() as selector:
+            selector.register(self.output, selectors.EVENT_READ)
+            while True:
+                remaining = self._remaining()
+                end = self.buffer.find(b"\n")
+                if end >= 0:
+                    if end > _FRAME_LIMIT:
+                        raise _ProbeFailure("unknown", "account_rpc_frame_too_large")
+                    data = bytes(self.buffer[:end])
+                    del self.buffer[:end + 1]
+                    frame = _as_object(json.loads(data))
+                    if not frame:
+                        raise _ProbeFailure("unknown", "account_rpc_invalid_reply")
+                    yield frame
+                    continue
+                if len(self.buffer) > _FRAME_LIMIT:
+                    raise _ProbeFailure("unknown", "account_rpc_frame_too_large")
+                if not selector.select(remaining):
+                    raise _ProbeFailure("timeout", "quota_probe_timeout")
+                chunk = os.read(self.output, 65536)
+                if not chunk:
+                    raise _ProbeFailure("unknown", "account_rpc_closed")
+                self.buffer.extend(chunk)
+
+    def _reply(self, request_id: int) -> dict:
+        for frame in self._frames():
+            if "method" in frame:
+                if "id" not in frame:
+                    continue
+                if frame["method"] == "account/chatgptAuthTokens/refresh":
+                    raise _ProbeFailure("auth_required", "account_refresh_required")
+                raise _ProbeFailure("unknown", "unexpected_account_rpc_request")
+            if type(frame.get("id")) is not int or frame["id"] != request_id:
+                raise _ProbeFailure("unknown", "account_rpc_id_mismatch")
+            if "error" in frame:
+                raise _rpc_failure(_as_object(frame["error"]))
+            if not isinstance(frame.get("result"), dict):
+                raise _ProbeFailure("unknown", "account_rpc_invalid_reply")
+            return frame["result"]
+        raise _ProbeFailure("unknown", "account_rpc_closed")
+
+    def read_limits(self) -> dict:
+        self._write({
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "clientInfo": {"name": "cloudcli-autoresume", "version": "0.1"},
+            },
+        })
+        self._reply(1)
+        self._write({"method": "initialized", "params": {}})
+        self._write({
+            "id": 2, "method": "account/read", "params": {"refreshToken": False},
+        })
+        result = self._reply(2)
+        account = result.get("account")
+        if account is None:
+            raise _ProbeFailure("auth_required", "account_unavailable")
+        if _as_object(account).get("type") != "chatgpt":
+            raise _ProbeFailure("unsupported", "chatgpt_auth_required")
+
+        self._write({"id": 3, "method": "account/rateLimits/read"})
+        return self._reply(3)
+
+
+def _probe_binary(executable: str) -> Path:
+    entry = shutil.which(executable)
+    if not entry:
+        raise _ProbeFailure("unsupported", "codex_executable_unavailable")
+    binary = Path(entry).resolve()
+    if binary.parts[-4:] != ("@openai", "codex", "bin", "codex.js"):
+        return binary
+    # The npm JavaScript launcher can spawn a child without passing our auth fd.
+    # Resolve its documented optional native package and invoke the binary itself.
+    arch = {"x86_64": "x64", "aarch64": "arm64"}.get(platform.machine())
+    if arch and platform.system() == "Linux":
+        triple = f"{platform.machine()}-unknown-linux-musl"
+        relative = Path("vendor", triple, "bin", "codex")
+        package = binary.parent.parent
+        roots = (
+            package / "node_modules" / "@openai" / f"codex-linux-{arch}",
+            package.parent / f"codex-linux-{arch}",
+            package,
+        )
+        for root in roots:
+            candidate = root / relative
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return candidate
+    raise _ProbeFailure("unsupported", "codex_native_binary_unavailable")
+
+
+def _run_probe(executable: str, auth_file: Path, timeout: float) -> dict:
+    binary = _probe_binary(executable)
+    if not hasattr(os, "memfd_create"):
+        raise _ProbeFailure("unsupported", "memory_auth_unavailable")
+
+    deadline = time.monotonic() + timeout
+    snapshot = _auth_snapshot(auth_file)
+    fd = os.memfd_create("codex-quota-auth", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(os.dup(fd), "wb") as target:
+            target.write(snapshot)
+        fcntl.fcntl(
+            fd, fcntl.F_ADD_SEALS,
+            fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL,
+        )
+        with tempfile.TemporaryDirectory(prefix="cloudcli-codex-quota-") as root:
+            private = Path(root)
+            (private / "auth.json").symlink_to(f"/proc/self/fd/{fd}")
+            env = {
+                "PATH": os.pathsep.join((os.defpath, str(binary.parent))),
+                "CODEX_HOME": root,
+                "XDG_CONFIG_HOME": str(private / "config"),
+                "XDG_DATA_HOME": str(private / "data"),
+                "XDG_CACHE_HOME": str(private / "cache"),
+                "XDG_STATE_HOME": str(private / "state"),
+                "TMPDIR": root,
+            }
+            with subprocess.Popen(
+                [str(binary), "-c", 'cli_auth_credentials_store="file"', "-c", "analytics.enabled=false",
+                 "app-server", "--listen", "stdio://"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                cwd=root,
+                env=env,
+                pass_fds=(fd,),
+                start_new_session=True,
+            ) as process:
+                try:
+                    return _AccountRPC(process, deadline).read_limits()
+                finally:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    process.wait()
+    finally:
+        os.close(fd)
+
+
+def _bucket_id(value: object) -> str | None:
+    return value if isinstance(value, str) and _BUCKET_ID.fullmatch(value) else None
+
+
+def _used_percent(value: object) -> float | None:
+    if type(value) not in (int, float) or not 0 <= value <= 100:
+        return None
+    return float(value)
+
+
+def _positive_int(value: object, maximum: int) -> int | None:
+    return value if type(value) is int and 0 < value <= maximum else None
+
+
+def _normalize_windows(
+    response: dict, model_buckets: Mapping[str, tuple[str, ...]]
+) -> tuple[tuple[QuotaWindow, ...], bool]:
+    buckets = {}
+    invalid = False
+    multi = response.get("rateLimitsByLimitId")
+    if isinstance(multi, dict):
+        for key, item in multi.items():
+            if _bucket_id(key) is None or not isinstance(item, dict):
+                invalid = True
+                continue
+            if item.get("limitId") not in (None, key):
+                invalid = True
+                continue
+            buckets[key] = item
+    elif multi is not None:
+        invalid = True
+
+    primary = response.get("rateLimits")
+    if isinstance(primary, dict):
+        primary_id = _bucket_id(primary.get("limitId"))
+        if primary_id is None:
+            invalid = True
+        elif primary_id not in buckets:
+            buckets[primary_id] = primary
+        elif any(primary.get(key) != buckets[primary_id].get(key) for key in (
+            "primary", "secondary", "rateLimitReachedType", "spendControlReached",
+        )):
+            invalid = True
+    elif primary is not None:
+        invalid = True
+
+    windows = []
+    for bucket_id, bucket in buckets.items():
+        applies_to = tuple(model for model, ids in model_buckets.items() if bucket_id in ids)
+        reached_type = bucket.get("rateLimitReachedType")
+        if bucket.get("spendControlReached") is True:
+            reached_type = "spend_control_reached"
+        elif reached_type is not None and (
+            not isinstance(reached_type, str) or reached_type not in _REACHED_TYPES
+        ):
+            reached_type = "unknown"
+        has_window = False
+        for window_id in ("primary", "secondary"):
+            raw = bucket.get(window_id)
+            if raw is None:
+                continue
+            if not isinstance(raw, dict):
+                invalid = True
+                continue
+            has_window = True
+            duration = _positive_int(raw.get("windowDurationMins"), 10**8)
+            resets_at = _positive_int(raw.get("resetsAt"), 253402300799)
+            used_percent = _used_percent(raw.get("usedPercent"))
+            if duration is None or used_percent is None:
+                invalid = True
+            windows.append(QuotaWindow(
+                bucket_id=bucket_id,
+                window_id=window_id,
+                kind=_ROLLING_PERIODS.get(duration, "rolling"),
+                duration_minutes=duration,
+                used_percent=used_percent,
+                resets_at=resets_at,
+                applies_to=applies_to,
+                reached_type=reached_type,
+            ))
+        if not has_window:
+            invalid = True
+    return tuple(windows), invalid
+
+
+class CodexAdapter:
+    def __init__(
+        self,
+        executable: str = "codex",
+        auth_file: Path | None = None,
+        timeout: float = 8,
+        freshness: float = 120,
+        model_buckets: Mapping[str, tuple[str, ...]] | None = None,
+        clock: Callable[[], float] = time.time,
+        probe: Callable[[AccountScope | None], QuotaSnapshot] | None = None,
+    ):
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("timeout must be finite and positive")
+        if not math.isfinite(freshness) or freshness <= 0:
+            raise ValueError("freshness must be finite and positive")
+        codex_home = os.environ.get("CODEX_HOME")
+        self.executable = executable
+        self.auth_file = Path(auth_file).expanduser() if auth_file is not None else (
+            Path(codex_home) if codex_home else Path.home() / ".codex"
+        ) / "auth.json"
+        self.timeout = timeout
+        self.freshness = freshness
+        self.model_buckets = dict(model_buckets or {})
+        self.clock = clock
+        self.probe = probe
+
+    def capabilities(self) -> Capability:
+        return Capability(
+            provider="codex", status="available", quota_read=True,
+            structured_terminal=True,
+            notes=("chatgpt_quota", "runtime_scope_unverified", "cloudcli_terminal_unverified"),
+        )
+
+    def read_quota(self, scope: AccountScope | None = None) -> QuotaSnapshot:
+        if scope is not None and scope.provider != "codex":
+            return QuotaSnapshot(
+                "codex", None, self.clock(), "unsupported", source=_SOURCE,
+                reason="quota_scope_unsupported",
+            )
+        if self.probe is not None:
+            return self.probe(scope)
+        try:
+            result = _run_probe(self.executable, self.auth_file, self.timeout)
+            windows, invalid = _normalize_windows(result, self.model_buckets)
+            reason = None
+            if invalid or not windows:
+                reason = "quota_data_incomplete"
+            elif result.get("ordinaryUsageAllowed") is False:
+                reason = "ordinary_usage_denied"
+            elif result.get("ordinaryUsageAllowed") is not True:
+                reason = "ordinary_usage_unverified"
+            return QuotaSnapshot(
+                "codex", None, self.clock(),
+                "available" if windows and not invalid else "unknown", windows,
+                _SOURCE, reason,
+            )
+        except _ProbeFailure as exc:
+            status, reason = exc.status, exc.reason
+        except (OSError, ValueError, RecursionError):
+            status, reason = "unknown", "quota_probe_failed"
+        return QuotaSnapshot("codex", None, self.clock(), status, source=_SOURCE, reason=reason)
+
+    def classify_terminal(self, event: RunEvent) -> Interruption | None:
+        if event.session.provider != "codex" or event.kind != "failed":
+            return None
+        strong = bool(
+            event.confirmed and event.coverage_complete and event.run_id and event.turn_id
+            and event.session.provider_id
+            and event.session.latest_turn_id in (None, event.turn_id)
+        )
+        source = "provider_terminal" if strong else "cloudcli_observation"
+        buckets = tuple(bucket for bucket in event.bucket_ids if _bucket_id(bucket))
+        code = event.error_code
+        if code == "usageLimitExceeded":
+            return Interruption("rolling_usage", buckets, source=source, confirmed=strong)
+        if code == "rateLimitExceeded":
+            retry_at = event.retry_at
+            retry_verified = (type(retry_at) in (int, float)
+                              and 0 < retry_at < 253402300800)
+            return Interruption(
+                "temporary_rate_limit", buckets, retry_at if retry_verified else None,
+                source, strong and retry_verified,
+            )
+        if code in ("401", "403", "unauthorized"):
+            return Interruption("authentication", source=source, confirmed=strong, resumable=False)
+        if code in ("insufficientQuota", "billingLimitExceeded", "creditsExhausted"):
+            return Interruption("billing", source=source, confirmed=strong, resumable=False)
+        if code in ("httpConnectionFailed", "responseStreamDisconnected", "networkError"):
+            return Interruption("network", source=source, confirmed=strong, resumable=False)
+        return Interruption("unknown", source="cloudcli_observation")
+
+    def decide_readiness(
+        self, interruption: Interruption, snapshot: QuotaSnapshot, session: Session, now: float,
+    ) -> Decision:
+        if not interruption.confirmed:
+            return Decision("unknown", "terminal_evidence_unverified")
+        if interruption.kind in ("authentication", "billing"):
+            return Decision("attention", interruption.kind)
+        if interruption.kind == "temporary_rate_limit" and interruption.retry_at is not None:
+            if now < interruption.retry_at:
+                return Decision("wait", "rate_limit_retry_pending", interruption.retry_at)
+        elif interruption.kind != "rolling_usage":
+            return Decision("unknown", "quota_interruption_unverified")
+
+        if (session.scope is None or not session.scope.account_ref or not session.scope.meter
+                or session.provider != "codex" or session.scope.provider != "codex"
+                or snapshot.provider != "codex" or snapshot.scope != session.scope):
+            return Decision("unknown", "quota_scope_unverified")
+        if snapshot.status == "auth_required":
+            return Decision("attention", "quota_authentication_required")
+        if snapshot.status != "available":
+            return Decision("unknown", "quota_snapshot_unavailable")
+        if not 0 <= now - snapshot.observed_at <= self.freshness:
+            return Decision("unknown", "quota_snapshot_stale")
+        if (interruption.kind == "temporary_rate_limit"
+                and snapshot.observed_at < interruption.retry_at):
+            return Decision("unknown", "quota_snapshot_precedes_retry")
+        if interruption.kind == "temporary_rate_limit" and not interruption.bucket_ids:
+            return Decision("unknown", "temporary_rate_limit_bucket_unverified")
+
+        expected = set(self.model_buckets.get(session.model, ()))
+        if not expected or not set(interruption.bucket_ids) <= expected:
+            return Decision("unknown", "model_bucket_unverified")
+
+        windows = tuple(w for w in snapshot.windows if w.bucket_id in expected)
+        if {w.bucket_id for w in windows} != expected:
+            return Decision("unknown", "quota_buckets_incomplete")
+        keys = {(w.bucket_id, w.window_id) for w in windows}
+        if len(keys) != len(windows):
+            return Decision("unknown", "quota_windows_ambiguous")
+        if "codex" in expected and not _REQUIRED_CODEX_WINDOWS <= {
+            (w.window_id, w.duration_minutes) for w in windows if w.bucket_id == "codex"
+        }:
+            return Decision("unknown", "quota_windows_incomplete")
+        if any(
+            w.used_percent is None or not 0 <= w.used_percent <= 100
+            or w.duration_minutes is None or w.duration_minutes <= 0
+            or (w.applies_to and session.model not in w.applies_to)
+            for w in windows
+        ):
+            return Decision("unknown", "quota_windows_incomplete")
+
+        if any(w.reached_type in _BILLING_FLAGS for w in windows):
+            return Decision("attention", "quota_billing_limit")
+        if any(w.reached_type == "unknown" for w in windows):
+            return Decision("unknown", "quota_reached_type_unverified")
+        blocked = tuple(w for w in windows if w.used_percent >= 100 or w.reached_type is not None)
+        if blocked:
+            reset_known = all(w.resets_at is not None and w.resets_at > now for w in blocked)
+            reset_at = max(w.resets_at for w in blocked) if reset_known else None
+            return Decision("wait", "quota_window_blocked", reset_at, blocked)
+        if any(w.resets_at is None or not w.resets_at > now for w in windows):
+            return Decision("unknown", "quota_window_reset_unverified")
+        if snapshot.reason in ("ordinary_usage_denied", "ordinary_usage_unverified"):
+            return Decision("unknown", snapshot.reason)
+        return Decision("ready", "quota_available")
+
+    def validate_resume(self, session: Session) -> Decision:
+        if session.provider != "codex" or not session.app_id or not session.provider_id:
+            return Decision("attention", "exact_session_unverified")
+        if session.permission_mode not in ("acceptEdits", "bypassPermissions"):
+            return Decision("attention", "permission_mode_unsupported")
+        if not session.settings_verified or not session.model or session.effort not in _EFFORTS:
+            return Decision("attention", "effective_settings_unverified")
+        sandbox = ("workspace-write" if session.permission_mode == "acceptEdits"
+                   else "danger-full-access")
+        expected = {"sandbox_mode": sandbox, "approval_policy": "never"}
+        if session.effective_options != expected:
+            return Decision("attention", "effective_settings_unverified")
+        return Decision("ready", "exact_settings_supported")

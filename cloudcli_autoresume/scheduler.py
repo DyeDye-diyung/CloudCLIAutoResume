@@ -1,0 +1,368 @@
+"""Persistent observer and candidate scheduler. Dispatch is exposed only for test doubles."""
+from dataclasses import asdict, replace
+from collections.abc import Callable
+import time
+from uuid import uuid4
+
+from .config import Config
+from .notify import queue_notice
+from .providers.base import AccountScope, Interruption, QuotaSnapshot, QuotaWindow, RunEvent, Session
+from .state import StateStore
+
+ACTIVE = {"observed", "waiting_quota", "ready"}
+WATCHING = {"observed", "waiting_quota", "ready", "dispatching", "accepted"}
+COMPATIBLE_SETTINGS = (
+    "app_id", "provider", "project_id", "project_path", "provider_id", "model",
+    "effort", "permission_mode", "scope", "effective_options",
+)
+
+
+def scope_key(provider: str, scope: AccountScope | None) -> str:
+    if scope is None:
+        return f"{provider}:unbound"
+    # Length prefixes keep account and meter values unambiguous.
+    return f"{provider}:{len(scope.account_ref)}:{scope.account_ref}:{scope.meter}"
+
+
+def session_from_record(record: dict) -> Session:
+    return Session(**{**record, "scope": AccountScope(**record["scope"]) if record["scope"] else None})
+
+
+def cancel_task(store: StateStore, task_id: str, now: float) -> bool:
+    with store.edit() as state:
+        task = state["tasks"].get(task_id)
+        if task is None or task["status"] not in ACTIVE | {"needs_attention"}:
+            return False
+        task.update(status="cancelled", reason="local_cancel", closed_at=now)
+        return True
+
+
+class Scheduler:
+    def __init__(self, store, config: Config, adapters, session_state, clock=time.time):
+        self.store = store
+        self.config = config
+        self.adapters = adapters
+        self.session_state: Callable[[str], Session | None] = session_state
+        self.clock = clock
+
+    def record_observations(self, batch) -> None:
+        with self.store.edit() as state:
+            for event in batch.events:
+                self._record_event(state, event)
+            state["cursors"] = batch.cursors
+            state["discovery"] = batch.discovery
+            self._prune(state, self.clock())
+
+    def _record_event(self, state: dict, event: RunEvent) -> None:
+        session = event.session
+        now = self.clock()
+        if event.observed_at < now - self.config.terminal_retention:
+            return
+        matches = [
+            task for task in state["tasks"].values()
+            if task["session"]["app_id"] == session.app_id and task["session"]["provider"] == session.provider
+        ]
+        for task in matches:
+            if (task["status"] in ACTIVE and event.observed_at >= task["interrupted_at"]
+                    and self._replaces(event, task)):
+                status = "cancelled" if event.kind == "cancelled" else "superseded"
+                task.update(status=status, reason=f"session_{event.kind}", closed_at=now)
+
+        adapter = self.adapters.get(session.provider)
+        if event.kind not in {"failed", "observed"}:
+            return
+        limit = adapter.classify_terminal(event) if adapter else None
+        if limit is None:
+            limit = Interruption("unknown_failure", source="cloudcli_observation")
+        duplicate = next(
+            (item for item in matches if self._same_failure(item, event)), None,
+        )
+        if duplicate is not None and (duplicate["status"] != "observed" or not limit.confirmed):
+            return
+        candidate_session = replace(session, latest_turn_id=event.turn_id, latest_status=event.kind)
+        can_wait, reason = self._can_wait(adapter, event, limit, candidate_session)
+        if duplicate is None:
+            task_id = uuid4().hex
+            task = {
+                "task_id": task_id, "group_id": None, "check_count": 0, "retry_count": 0,
+                "resumed_at": None, "closed_at": None, "simulation": False, "dispatch": None,
+            }
+            state["tasks"][task_id] = task
+        else:
+            task = duplicate
+        task.update(
+            session=asdict(candidate_session), run_id=event.run_id, turn_id=event.turn_id,
+            interruption=asdict(limit), status="waiting_quota" if can_wait else "observed",
+            interrupted_at=event.observed_at, reason=reason, resets_at=None,
+            noticed_reset=None, reset_noticed=False, next_check_at=None,
+            retry_deadline_at=event.observed_at + self.config.max_wait_age,
+        )
+        if can_wait:
+            task["next_check_at"] = min(max(now, limit.retry_at or now), task["retry_deadline_at"])
+            self._attach_group(state, task, now)
+
+    @staticmethod
+    def _same_failure(task: dict, event: RunEvent) -> bool:
+        if task["turn_id"] and event.turn_id:
+            return task["turn_id"] == event.turn_id
+        return task["run_id"] == event.run_id
+
+    @staticmethod
+    def _replaces(event: RunEvent, task: dict) -> bool:
+        if event.kind in {"completed", "cancelled"}:
+            # Unknown ordering is unsafe, so close an existing candidate when a
+            # terminal signal arrives at or after its failure observation.
+            return True
+        if event.kind == "approval":
+            return True
+        return event.kind == "started" and event.run_id != task["run_id"]
+
+    @staticmethod
+    def _can_wait(adapter, event, limit, session) -> tuple[bool, str]:
+        if (not adapter or not limit.confirmed or not limit.resumable
+                or not event.coverage_complete or not event.turn_id or not event.run_id):
+            return False, limit.kind
+        if not session.scope or not session.provider_id or not session.project_path or not session.project_id:
+            return False, "identity_or_session_unverified"
+        settings = adapter.validate_resume(session)
+        if settings.status != "ready":
+            return False, settings.reason
+        return True, "quota_interruption_confirmed"
+
+    def _attach_group(self, state, task, now) -> None:
+        session = session_from_record(task["session"])
+        signature = [scope_key(session.provider, session.scope), sorted(task["interruption"]["bucket_ids"])]
+        active_groups = {
+            other["group_id"] for other in state["tasks"].values()
+            if other["status"] == "waiting_quota" and other is not task
+        }
+        group_id = next((key for key, row in state["quota_groups"].items()
+                         if row["signature"] == signature and key in active_groups), None)
+        kind = "affected_added" if group_id else "interrupted"
+        if group_id is None:
+            group_id = uuid4().hex
+            state["quota_groups"][group_id] = {"signature": signature, "created_at": now}
+        task["group_id"] = group_id
+        queue_notice(state, group_id, kind, now, self.config.notification_delay)
+
+    def refresh_unbound(self, provider: str, *, force: bool = False) -> QuotaSnapshot | None:
+        key = scope_key(provider, None)
+        previous = self.store.read()["snapshots"].get(key)
+        if not force and previous and previous["observed_at"] + self.config.idle_quota_interval > self.clock():
+            return None
+        snapshot = self.adapters[provider].read_quota(None)
+        with self.store.edit() as state:
+            state["snapshots"][key] = asdict(snapshot)
+        return snapshot
+
+    def tick(self) -> None:
+        now = self.clock()
+        due = [
+            task for task in self.store.read()["tasks"].values()
+            if task["status"] in {"waiting_quota", "ready"} and task["next_check_at"] <= now
+        ]
+        # Read each account/meter at most once per due batch, even across buckets.
+        readings = {}
+        for task in sorted(due, key=lambda item: (item["next_check_at"], item["interrupted_at"])):
+            original = session_from_record(task["session"])
+            if self.clock() >= task["retry_deadline_at"]:
+                self._update(task, attention="retry_deadline_reached")
+                continue
+            current = self.session_state(original.app_id)
+            session_action = self._reconcile(original, current)
+            if session_action == "superseded":
+                self._update(task, close="superseded")
+                continue
+            if session_action == "unknown":
+                self._update(task, retry="session_state_unverified")
+                continue
+            key = scope_key(original.provider, original.scope)
+            adapter = self.adapters[original.provider]
+            if key not in readings:
+                readings[key] = adapter.read_quota(original.scope)
+            snapshot = readings[key]
+            decision = adapter.decide_readiness(
+                Interruption(**task["interruption"]), snapshot, original, self.clock(),
+            )
+            if (snapshot.provider != original.provider or not original.scope
+                    or snapshot.scope != original.scope):
+                self._update(task, retry="quota_scope_unverified")
+            elif not 0 <= self.clock() - snapshot.observed_at < self.config.quota_freshness:
+                self._update(task, retry="quota_snapshot_stale", snapshot=snapshot)
+            elif decision.status == "ready":
+                self._update(task, ready=True, snapshot=snapshot)
+            elif decision.status == "wait" and decision.next_check_at and decision.next_check_at > self.clock():
+                self._update(task, reset=decision.next_check_at, snapshot=snapshot,
+                             blocking_windows=decision.blocking_windows)
+            elif decision.status == "attention":
+                self._update(task, attention=decision.reason, snapshot=snapshot)
+            else:
+                self._update(task, retry=decision.reason, snapshot=snapshot,
+                             blocking_windows=decision.blocking_windows)
+
+    @staticmethod
+    def _reconcile(original: Session, current: Session | None) -> str:
+        if current is None:
+            return "unknown"
+        # Current metadata may be partial. Known differences invalidate the candidate.
+        if any(getattr(current, name) is not None and getattr(current, name) != getattr(original, name)
+               for name in COMPATIBLE_SETTINGS):
+            return "superseded"
+        if current.archived is True or current.running is True or current.background_active is True:
+            return "superseded"
+        if current.latest_turn_id and current.latest_turn_id != original.latest_turn_id:
+            return "superseded"
+        if current.latest_status in {"completed", "cancelled", "approval"}:
+            return "superseded"
+        if (not current.settings_verified or current.latest_status != "failed"
+                or current.latest_turn_id != original.latest_turn_id or current.running is not False
+                or current.archived is not False or current.background_active is not False
+                or any(getattr(current, name) != getattr(original, name) for name in COMPATIBLE_SETTINGS)):
+            return "unknown"
+        return "match"
+
+    def _update(self, task, *, ready=False, reset=None, retry=None, close=None, attention=None,
+                snapshot=None, blocking_windows=()):
+        now = self.clock()
+        with self.store.edit() as state:
+            saved = state["tasks"].get(task["task_id"])
+            # A cancel from another process may have arrived during the network call.
+            if saved is None or saved != task or saved["status"] not in {"waiting_quota", "ready"}:
+                return
+            if snapshot:
+                state["snapshots"][scope_key(snapshot.provider, snapshot.scope)] = asdict(snapshot)
+                saved["check_count"] += 1
+            if blocking_windows:
+                saved["blocking_windows"] = [
+                    {"bucket_id": window.bucket_id, "kind": window.kind,
+                     "window_id": window.window_id, "resets_at": window.resets_at}
+                    for window in blocking_windows
+                ]
+            if close:
+                saved.update(status=close, closed_at=now, reason="session_state_changed")
+            elif attention:
+                self._attention(state, saved, attention, now)
+            elif retry:
+                self._defer(state, saved, retry, now)
+            elif ready:
+                saved.update(status="ready", reason="quota_and_session_confirmed", retry_count=0,
+                             next_check_at=min(now + self.config.quota_freshness, saved["retry_deadline_at"]))
+            elif reset:
+                threshold = self.config.notification_reset_threshold
+                previous = saved["noticed_reset"]
+                if saved["reset_noticed"] and (previous is None or abs(previous - reset) >= threshold):
+                    queue_notice(state, saved["group_id"], "reset_changed", now, self.config.notification_delay)
+                    saved["noticed_reset"] = reset
+                if not saved["reset_noticed"]:
+                    saved.update(noticed_reset=reset, reset_noticed=True)
+                saved.update(
+                    status="waiting_quota", reason="quota_still_limited", resets_at=reset, retry_count=0,
+                    next_check_at=min(reset + self.config.reset_buffer,
+                                      now + self.config.idle_quota_interval, saved["retry_deadline_at"]),
+                )
+
+    def _defer(self, state, task, reason, now):
+        count = task["retry_count"] + 1
+        if count >= self.config.max_checks or now >= task["retry_deadline_at"]:
+            task["retry_count"] = count
+            self._attention(state, task, reason, now)
+            return
+        if task["resets_at"] is not None and task["resets_at"] <= now:
+            task["resets_at"] = None
+            if task["noticed_reset"] is not None:
+                queue_notice(state, task["group_id"], "reset_changed", now, self.config.notification_delay)
+                task["noticed_reset"] = None
+        delay = min(self.config.retry_base * (2 ** min(count - 1, 30)), self.config.retry_max)
+        task.update(status="waiting_quota", reason=reason, retry_count=count,
+                    next_check_at=min(now + delay, task["retry_deadline_at"]))
+
+    def _attention(self, state, task, reason, now):
+        task.update(status="needs_attention", reason=reason, closed_at=now, next_check_at=None)
+        if task["group_id"]:
+            queue_notice(state, task["group_id"], "needs_attention", now, self.config.notification_delay)
+
+    def recover_simulated_claims(self):
+        with self.store.edit() as state:
+            for task in state["tasks"].values():
+                if task["status"] in {"dispatching", "accepted"}:
+                    self._attention(state, task, "dispatch_outcome_uncertain", self.clock())
+
+    def simulate(self, task_id: str, fixture_sender: Callable[[Session, str], bool]) -> str | None:
+        """Claim and submit to an injected in-memory sender. The CLI cannot reach this method."""
+        task = self.store.read()["tasks"].get(task_id)
+        if not task or task["status"] != "ready":
+            return None
+        original = session_from_record(task["session"])
+        action = self._reconcile(original, self.session_state(original.app_id))
+        if action == "superseded":
+            self._update(task, close="superseded")
+            return None
+        if action != "match":
+            self._update(task, retry="session_state_unverified")
+            return None
+        now = self.clock()
+        with self.store.edit() as state:
+            saved = state["tasks"].get(task_id)
+            quota = state["snapshots"].get(scope_key(original.provider, original.scope))
+            if (saved != task or now >= task["next_check_at"] or not quota
+                    or not 0 <= now - quota["observed_at"] < self.config.quota_freshness):
+                return None
+            snapshot = QuotaSnapshot(**{
+                **quota,
+                "scope": AccountScope(**quota["scope"]) if quota["scope"] else None,
+                "windows": tuple(QuotaWindow(**window) for window in quota["windows"]),
+            })
+            decision = self.adapters[original.provider].decide_readiness(
+                Interruption(**task["interruption"]), snapshot, original, now,
+            )
+            if snapshot.scope != original.scope or decision.status != "ready":
+                return None
+            request_id = uuid4().hex
+            saved.update(status="dispatching", simulation=True,
+                         dispatch={"request_id": request_id, "claimed_at": now})
+        try:
+            accepted = fixture_sender(original, request_id)
+        except Exception:
+            self.record_simulation(task_id, request_id, "uncertain")
+            return request_id
+        self.record_simulation(task_id, request_id, "accepted" if accepted is True else "failed")
+        return request_id
+
+    def record_simulation(self, task_id: str, request_id: str, outcome: str) -> bool:
+        now = self.clock()
+        with self.store.edit() as state:
+            task = state["tasks"].get(task_id)
+            if (not task or not task["simulation"] or task["status"] not in {"dispatching", "accepted"}
+                    or task["dispatch"]["request_id"] != request_id):
+                return False
+            if outcome == "accepted" and task["status"] == "dispatching":
+                task.update(status="accepted", reason="simulated_acceptance")
+            elif outcome == "running" and task["status"] == "accepted":
+                task.update(status="resumed", reason="simulated_running", resumed_at=now, closed_at=now)
+                queue_notice(state, task["group_id"], "resumed", now, self.config.notification_delay)
+            elif outcome in {"uncertain", "failed"}:
+                self._attention(state, task, f"simulated_dispatch_{outcome}", now)
+            else:
+                return False
+            return True
+
+    def _prune(self, state: dict, now: float) -> None:
+        outbox = state["notification_outbox"]
+        protected = {key for key, value in outbox.items() if value.get("pending") or value.get("delivery")}
+        closed = [task for task in state["tasks"].values() if task["status"] not in WATCHING
+                  or (task["status"] == "observed" and task["group_id"] is None)]
+        for index, task in enumerate(sorted(
+                closed, key=lambda item: item["closed_at"] or item["interrupted_at"], reverse=True)):
+            timestamp = task["closed_at"] or task["interrupted_at"]
+            if task["group_id"] not in protected and (index >= self.config.terminal_limit
+                                                        or now - timestamp > self.config.terminal_retention):
+                del state["tasks"][task["task_id"]]
+        keep = {task["group_id"] for task in state["tasks"].values()} | protected
+        for key in tuple(state["quota_groups"]):
+            if key not in keep:
+                del state["quota_groups"][key]
+                outbox.pop(key, None)
+        active_scopes = {group["signature"][0] for group in state["quota_groups"].values()}
+        for key, snapshot in list(state["snapshots"].items()):
+            if snapshot.get("scope") and key not in active_scopes:
+                del state["snapshots"][key]

@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cloudcli-autoresume"
+version = "0.2.0"
+description = "Read-only CloudCLI quota observer and candidate scheduler"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["websockets>=15,<17"]
+
+[project.scripts]
+cloudcli-autoresume = "cloudcli_autoresume.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["cloudcli_autoresume*"]

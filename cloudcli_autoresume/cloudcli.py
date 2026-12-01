@@ -1,0 +1,727 @@
+"""Read-only CloudCLI 1.37.11 discovery and live observation."""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from collections import Counter
+from http.client import HTTPException
+from dataclasses import dataclass, field
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlencode, urlsplit, urlunsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+from websockets.exceptions import InvalidStatus, WebSocketException
+from websockets.sync.client import ClientConnection, connect
+
+from .auth import valid_jwt
+from .providers.base import RunEvent, Session
+
+_PAGE_SIZE = 100
+_MAX_HTTP_BYTES = 16 * 1024 * 1024
+_MAX_SEQ = (1 << 53) - 1  # JavaScript's maximum safe integer
+_WS_WINDOW = 0.15
+_WS_FRAME_LIMIT = 1024
+_PROVIDERS = frozenset({"claude", "codex", "cursor", "opencode"})
+
+# The websocket library logs headers and conversation frames at DEBUG level.
+_WS_LOG = logging.Logger("cloudcli-autoresume.transport", level=logging.CRITICAL + 1)
+
+
+class CloudCLIError(RuntimeError):
+    """A sanitized read-only endpoint or observation failure."""
+
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+@dataclass
+class ObservationBatch:
+    cursors: dict
+    events: list[RunEvent]
+    discovery: dict
+
+
+@dataclass(frozen=True)
+class _Running:
+    provider: str
+    started_ms: int
+    last_seq: int
+    background_only: bool
+    background_active: bool
+    external: bool
+
+
+@dataclass
+class _Cursor:
+    provider: str
+    started_ms: int
+    last_seq: int | None
+    coverage: bool
+    terminal: bool = False
+
+    @property
+    def run_id(self) -> str:
+        return f"cloudcli:{self.started_ms}"
+
+    def serialize(self) -> dict:
+        return {
+            "provider": self.provider,
+            "started_ms": self.started_ms,
+            "last_seq": self.last_seq,
+            "coverage": self.coverage,
+            "terminal": self.terminal,
+        }
+
+
+@dataclass
+class _Subscription:
+    requested_seq: int
+    expected_seq: int
+    deadline: float
+    replay_through: int | None = None
+
+
+@dataclass
+class _Poll:
+    running: dict[str, _Running]
+    cursors: dict[str, _Cursor]
+    events: list[RunEvent] = field(default_factory=list)
+    gaps: set[str] = field(default_factory=set)
+    sessions: dict[str, Session | None] = field(default_factory=dict)
+    unresolved_events: int = 0
+
+
+def _object(value: object) -> dict:
+    if not isinstance(value, dict):
+        raise CloudCLIError("CloudCLI returned an invalid object")
+    return value
+
+
+def _text(value: object) -> str:
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise CloudCLIError("CloudCLI omitted a required identifier")
+    return value
+
+
+def _optional_text(value: object) -> str | None:
+    return _text(value) if value is not None else None
+
+
+def _list(value: object) -> list:
+    if not isinstance(value, list):
+        raise CloudCLIError("CloudCLI returned an invalid list")
+    return value
+
+
+def _bool(value: object) -> bool:
+    if type(value) is not bool:
+        raise CloudCLIError("CloudCLI returned an invalid status")
+    return value
+
+
+def _sequence(value: object) -> int:
+    if type(value) is not int or not 0 <= value < _MAX_SEQ:
+        raise CloudCLIError("CloudCLI returned an invalid sequence or timestamp")
+    return value
+
+
+def _segment(identifier: str) -> str:
+    if identifier in {".", ".."}:
+        raise CloudCLIError("Invalid CloudCLI path identifier")
+    return quote(_text(identifier), safe="")
+
+
+class CloudCLIClient:
+    def __init__(
+        self,
+        base_url: str,
+        token: str | None = None,
+        agent_key: str | None = None,
+        timeout: float = 5,
+        discovery_interval: float = 45,
+        on_renewal=None,
+    ):
+        try:
+            url = urlsplit(base_url)
+            port = url.port
+        except ValueError:
+            raise CloudCLIError("Invalid CloudCLI base URL") from None
+        if (
+            url.scheme not in {"http", "https"}
+            or not url.hostname
+            or port == 0
+            or url.username is not None
+            or url.password is not None
+            or url.path not in {"", "/"}
+            or url.query
+            or url.fragment
+        ):
+            raise CloudCLIError("CloudCLI base URL must be an HTTP(S) origin")
+        if url.scheme == "http" and url.hostname not in {"localhost", "127.0.0.1", "::1"}:
+            raise CloudCLIError("CloudCLI requires HTTPS outside loopback")
+
+        self._base_url = urlunsplit((url.scheme, url.netloc, "", "", ""))
+        ws_scheme = "wss" if url.scheme == "https" else "ws"
+        self._ws_url = urlunsplit((ws_scheme, url.netloc, "/ws", "", ""))
+        self._user_headers = {"Authorization": f"Bearer {token}"} if token else {}
+        self._user_token = token
+        self._on_renewal = on_renewal
+        self._agent_headers = {"X-API-Key": agent_key} if agent_key else {}
+        self._timeout = timeout
+        self._discovery_interval = discovery_interval
+        self._next_discovery = 0.0
+        self._user_id: int | None = None
+        self._session_locations: dict[str, tuple[str, str]] = {}
+        self._project_paths: dict[str, str] = {}
+        self._discovery: dict = {}
+        self._opener = build_opener(ProxyHandler({}), _NoRedirect())
+        self._ws: ClientConnection | None = None
+        self._next_connect = 0.0
+        self._subscriptions: dict[str, _Subscription] = {}
+
+    def _get(self, path: str, *, agent: bool = False) -> object:
+        headers = self._agent_headers if agent else self._user_headers
+        request = Request(
+            self._base_url + path,
+            headers={"Accept": "application/json", **headers},
+            method="GET",
+        )
+        return self._request_json(request, renew=not agent)
+
+    def login(self, username: str, password: str) -> str:
+        if urlsplit(self._base_url).hostname not in {"127.0.0.1", "::1"}:
+            raise CloudCLIError("CloudCLI login requires a numeric loopback address")
+        request = Request(
+            self._base_url + "/api/auth/login",
+            data=json.dumps({"username": username, "password": password}).encode(),
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
+        response = _object(self._request_json(request, renew=False))
+        token = response.get("token")
+        if response.get("success") is not True or not valid_jwt(token):
+            raise CloudCLIError("CloudCLI login returned an invalid response")
+        return token
+
+    def _request_json(self, request: Request, *, renew: bool) -> object:
+        method = request.get_method()
+        try:
+            with self._opener.open(request, timeout=self._timeout) as response:
+                payload = response.read(_MAX_HTTP_BYTES + 1)
+                renewed = response.headers.get("X-Refreshed-Token") if renew else None
+        except HTTPError as exc:
+            status = exc.code
+            expired = status == 401 and exc.headers.get("X-Auth-Error") == "session-expired"
+            exc.close()
+            reason = "CloudCLI JWT expired; run login" if expired else f"CloudCLI {method} returned HTTP {status}"
+            raise CloudCLIError(reason, status) from None
+        except (HTTPException, OSError, URLError, ValueError):
+            raise CloudCLIError(f"CloudCLI {method} connection failed") from None
+        if len(payload) > _MAX_HTTP_BYTES:
+            raise CloudCLIError(f"CloudCLI {method} response exceeded the size limit")
+        try:
+            result = json.loads(payload)
+        except (ValueError, RecursionError):
+            raise CloudCLIError(f"CloudCLI {method} returned invalid JSON") from None
+        if self._user_token and renewed != self._user_token and valid_jwt(renewed):
+            if self._on_renewal:
+                self._on_renewal(self._user_token, renewed)
+            self._user_token = renewed
+            self._user_headers["Authorization"] = f"Bearer {renewed}"
+        return result
+
+    def _data(self, path: str) -> dict:
+        envelope = _object(self._get(path))
+        if envelope.get("success") is not True:
+            raise CloudCLIError("CloudCLI GET returned an invalid success envelope")
+        return _object(envelope.get("data"))
+
+    def _discover(self) -> dict:
+        # Without skipSynchronization CloudCLI imports sessions and updates its
+        # own database even though the request uses GET.
+        projects = _list(
+            self._get(f"/api/projects?skipSynchronization=1&sessionsLimit={_PAGE_SIZE}")
+        )
+        project_ids: set[str] = set()
+        sessions: dict[str, tuple[str, str]] = {}
+        paths = {}
+        for project in projects:
+            page = _object(project)
+            project_id = _text(page.get("projectId"))
+            if project_id in project_ids:
+                raise CloudCLIError("CloudCLI returned a duplicate project")
+            project_ids.add(project_id)
+            paths[project_id] = _text(page.get("path"))
+            offset = 0
+            while True:
+                if page.get("projectId") != project_id:
+                    raise CloudCLIError("CloudCLI returned a different project ID")
+                rows = _list(page.get("sessions"))
+                meta = _object(page.get("sessionMeta"))
+                for item in rows:
+                    row = _object(item)
+                    app_id = _text(row.get("id"))
+                    mapping = (project_id, _text(row.get("provider")))
+                    if app_id in sessions and sessions[app_id] != mapping:
+                        raise CloudCLIError("CloudCLI returned conflicting app session mappings")
+                    sessions[app_id] = mapping
+                if not _bool(meta.get("hasMore")):
+                    break
+                total = _sequence(meta.get("total"))
+                if not rows or offset + len(rows) >= total:
+                    raise CloudCLIError("CloudCLI project pagination did not advance")
+                offset += len(rows)
+                query = urlencode({"limit": _PAGE_SIZE, "offset": offset})
+                page = _object(
+                    self._get(f"/api/projects/{_segment(project_id)}/sessions?{query}")
+                )
+        by_provider = Counter(provider for _, provider in sessions.values())
+        self._session_locations = sessions
+        self._project_paths = paths
+        return {
+            "projects": len(project_ids),
+            "sessions": len(sessions),
+            "providers": sorted(by_provider),
+            "sessions_by_provider": dict(by_provider),
+        }
+
+    def _running(self) -> dict[str, _Running]:
+        result = {}
+        for item in _list(self._data("/api/providers/sessions/running").get("sessions")):
+            row = _object(item)
+            app_id = _text(row.get("sessionId"))
+            background = _bool(row.get("background", False))
+            tasks = _list(row.get("tasks", []))
+            if app_id in result:
+                raise CloudCLIError("CloudCLI returned a duplicate running app session")
+            result[app_id] = _Running(
+                provider=_text(row.get("provider")),
+                started_ms=_sequence(row.get("startedAt")),
+                last_seq=_sequence(row.get("lastSeq")),
+                background_only=background,
+                background_active=background or bool(tasks),
+                external=row.get("canInterrupt") is False and not background,
+            )
+        return result
+
+    def check(self) -> dict:
+        self._authenticated_user()
+        running = self._running()
+        if self._agent_headers:
+            capabilities = _object(self._get("/api/agent/capabilities", agent=True))
+            if capabilities.get("sessionStatus") is not True:
+                raise CloudCLIError("CloudCLI Agent does not expose session status")
+        return {
+            "authenticated": True,
+            "running": len(running),
+            "agent_status_available": bool(self._agent_headers),
+        }
+
+    def _authenticated_user(self) -> int:
+        if self._user_id is None:
+            response = _object(self._get("/api/auth/user"))
+            self._user_id = _sequence(_object(response.get("user")).get("id"))
+        return self._user_id
+
+    def session_state(self, app_id: str) -> Session | None:
+        """Read current metadata and activity for one exact app session."""
+        return self._session(app_id, self._running())
+
+    def _session(self, app_id: str, running: dict[str, _Running]) -> Session | None:
+        path = f"/api/providers/sessions/{_segment(app_id)}"
+        try:
+            detail = self._data(path)
+        except CloudCLIError as exc:
+            if exc.status == 404:
+                return None
+            raise
+        if detail.get("sessionId") != app_id:
+            raise CloudCLIError("CloudCLI resolved a different app session ID")
+        provider = _text(detail.get("provider"))
+        project = detail.get("project")
+        if project is None:
+            return None
+        project = _object(project)
+        project_id = _text(project.get("projectId"))
+        project_path = _text(project.get("path"))
+        if not project_path.startswith("/") or project.get("fullPath") != project_path:
+            raise CloudCLIError("CloudCLI returned an inconsistent project path")
+        location = self._session_locations.get(app_id)
+        if (location and location != (project_id, provider)
+                or project_id in self._project_paths and self._project_paths[project_id] != project_path):
+            raise CloudCLIError("CloudCLI session location disagrees with discovery")
+        try:
+            provider_id = _text(self._data(path + "/provider-id").get("sessionId"))
+        except CloudCLIError as exc:
+            if exc.status != 409:
+                raise
+            provider_id = None
+
+        active = running.get(app_id)
+        model = effort = permission_mode = None
+        # Codex v1.37.11 resolves this endpoint from saved session settings
+        # or its static catalog and global config. Other adapters can query
+        # provider clients or session data to resolve a fallback.
+        if provider == "codex":
+            selection = self._data(
+                f"/api/providers/{provider}/sessions/{_segment(app_id)}/active-model"
+            )
+            if selection.get("sessionId") != app_id or selection.get("provider") != provider:
+                raise CloudCLIError("CloudCLI returned mismatched session settings")
+            if selection.get("source") == "session":
+                model = _optional_text(selection.get("model"))
+            effort = _optional_text(selection.get("effort"))
+            permission_mode = _optional_text(selection.get("permissionMode"))
+        if active and active.provider != provider:
+            raise CloudCLIError("CloudCLI returned conflicting session providers")
+
+        processing = active is not None and not active.background_only
+        if self._agent_headers:
+            agent = _object(self._get(f"/api/agent/sessions/{_segment(app_id)}", agent=True))
+            if (
+                agent.get("sessionId") != app_id
+                or agent.get("provider") != provider
+                or "providerSessionId" not in agent
+                or agent["providerSessionId"] != provider_id
+            ):
+                raise CloudCLIError("CloudCLI returned conflicting Agent session mapping")
+            agent_processing = _bool(agent.get("processing"))
+            if not (active and active.external):
+                # Two independently timed reads may legitimately see a transition.
+                processing = processing if processing == agent_processing else None
+
+        summary = detail.get("summary")
+        if not isinstance(summary, str):
+            raise CloudCLIError("CloudCLI returned an invalid session summary")
+        archived = _bool(detail.get("isArchived"))
+        project_archived = _bool(project.get("isArchived"))
+        return Session(
+            app_id=app_id,
+            provider=provider,
+            project_id=project_id,
+            project_name=_text(project.get("displayName")),
+            project_path=project_path,
+            title=" ".join(summary.split())[:200],
+            provider_id=provider_id,
+            model=model,
+            effort=effort,
+            permission_mode=permission_mode,
+            running=processing,
+            archived=archived or project_archived,
+            background_active=active.background_active if active else False,
+        )
+
+    def close(self) -> None:
+        ws, self._ws = self._ws, None
+        self._subscriptions.clear()
+        if ws is not None:
+            ws.close()
+
+    def _connect(self) -> bool:
+        if self._ws is not None:
+            return True
+        if time.monotonic() < self._next_connect:
+            return False
+        try:
+            self._ws = connect(
+                self._ws_url,
+                additional_headers=self._user_headers,
+                open_timeout=self._timeout,
+                close_timeout=0.5,
+                proxy=None,
+                max_size=_MAX_HTTP_BYTES,
+                logger=_WS_LOG,
+            )
+        except InvalidStatus as exc:
+            status = exc.response.status_code
+            if status in {401, 403}:
+                raise CloudCLIError("CloudCLI websocket authorization failed", status) from None
+            self._next_connect = time.monotonic() + 1
+        except (OSError, WebSocketException, ValueError):
+            self._next_connect = time.monotonic() + 1
+        return self._ws is not None
+
+    @staticmethod
+    def _read_cursors(cursors: dict) -> tuple[int | None, dict[str, _Cursor]]:
+        if not cursors:
+            return None, {}
+        if type(cursors.get("version")) is not int or cursors["version"] != 1:
+            raise CloudCLIError("Unsupported CloudCLI cursor version")
+        baseline = _sequence(cursors.get("baseline_ms"))
+        source = _object(cursors.get("runs"))
+        return baseline, {
+            _text(key): _Cursor(
+                provider=_text(_object(value).get("provider")),
+                started_ms=_sequence(value.get("started_ms")),
+                last_seq=_sequence(value["last_seq"]) if value.get("last_seq") is not None else None,
+                coverage=_bool(value.get("coverage")),
+                terminal=_bool(value.get("terminal")),
+            )
+            for key, value in source.items()
+        }
+
+    def _event(self, poll: _Poll, app_id: str, kind: str, cursor: _Cursor) -> None:
+        if app_id not in poll.sessions:
+            poll.sessions[app_id] = self._session(app_id, poll.running)
+        session = poll.sessions[app_id]
+        if session is None or session.provider != cursor.provider:
+            poll.unresolved_events += 1
+            return
+        poll.events.append(
+            RunEvent(
+                session=session,
+                kind=kind,
+                observed_at=time.time(),
+                run_id=cursor.run_id,
+                coverage_complete=cursor.coverage,
+            )
+        )
+
+    def _gap(self, poll: _Poll, app_id: str) -> None:
+        cursor = poll.cursors[app_id]
+        cursor.coverage = False
+        if app_id not in poll.gaps:
+            poll.gaps.add(app_id)
+            self._event(poll, app_id, "observed", cursor)
+
+    def _subscribe(self, poll: _Poll) -> None:
+        targets = []
+        if self._ws is None:
+            return
+        for app_id, cursor in poll.cursors.items():
+            active = poll.running.get(app_id)
+            if (
+                app_id in self._subscriptions
+                or not active
+                or active.started_ms != cursor.started_ms
+                or active.background_only
+                or active.external
+                or cursor.terminal
+            ):
+                continue
+            # A first observation of an existing run attaches at the head
+            # without replaying events that preceded this observer's baseline.
+            requested = cursor.last_seq if cursor.last_seq is not None else _MAX_SEQ
+            self._subscriptions[app_id] = _Subscription(
+                requested, active.last_seq, time.monotonic() + self._timeout
+            )
+            targets.append({"sessionId": app_id, "lastSeq": requested})
+        if targets:
+            try:
+                self._ws.send(json.dumps({"type": "chat.subscribe", "sessions": targets}))
+            except (OSError, WebSocketException):
+                self.close()
+
+    def _frame(self, poll: _Poll, frame: dict) -> None:
+        kind = frame.get("kind")
+        app_id = frame.get("sessionId")
+        if not isinstance(app_id, str) or app_id not in self._subscriptions:
+            return
+        sub = self._subscriptions[app_id]
+        cursor = poll.cursors[app_id]
+        if kind == "chat_subscribed":
+            try:
+                seq = _sequence(frame.get("lastSeq"))
+                processing = _bool(frame.get("isProcessing"))
+                pending = _list(frame.get("pendingPermissions"))
+            except CloudCLIError:
+                self._gap(poll, app_id)
+                self._subscriptions.pop(app_id)
+                return
+            if (
+                sub.replay_through is not None
+                or not processing
+                or seq < sub.expected_seq
+                or (cursor.last_seq is not None and seq < cursor.last_seq)
+            ):
+                self._gap(poll, app_id)
+                self._subscriptions.pop(app_id)
+                return
+            sub.replay_through = seq
+            sub.deadline = time.monotonic() + self._timeout
+            if sub.requested_seq == _MAX_SEQ:
+                cursor.last_seq = seq
+            if pending:
+                self._event(poll, app_id, "approval", cursor)
+            return
+        if "seq" not in frame or cursor.terminal:
+            return
+        if sub.replay_through is None:
+            self._gap(poll, app_id)
+            return
+
+        try:
+            seq = _sequence(frame["seq"])
+        except CloudCLIError:
+            self._gap(poll, app_id)
+            return
+        previous = cursor.last_seq
+        if previous is not None and seq <= previous:
+            return
+        if previous is None or seq != previous + 1:
+            self._gap(poll, app_id)
+        cursor.last_seq = seq
+        if frame.get("provider") != cursor.provider:
+            self._gap(poll, app_id)
+            return
+        if kind == "complete":
+            if frame.get("actualSessionId") != app_id:
+                self._gap(poll, app_id)
+                return
+            aborted = frame.get("aborted")
+            success = frame.get("success")
+            exit_code = frame.get("exitCode")
+            if (
+                type(aborted) is not bool
+                or type(success) is not bool
+                or type(exit_code) is not int
+                or success != (not aborted and exit_code == 0)
+            ):
+                self._gap(poll, app_id)
+                return
+            cursor.terminal = True
+            outcome = "cancelled" if aborted else "completed" if success else "failed"
+            self._event(poll, app_id, outcome, cursor)
+        elif kind in {"error", "permission_request"}:
+            observation = "approval" if kind == "permission_request" else "observed"
+            self._event(poll, app_id, observation, cursor)
+
+    def _drain(self, poll: _Poll, wait: float) -> None:
+        ws = self._ws
+        if ws is None:
+            return
+        until = time.monotonic() + wait
+        for _ in range(_WS_FRAME_LIMIT):
+            try:
+                raw = ws.recv(timeout=max(0.0, until - time.monotonic()))
+            except TimeoutError:
+                break
+            except (OSError, WebSocketException):
+                self.close()
+                break
+            try:
+                frame = _object(json.loads(raw))
+                if _text(frame.get("kind")) == "protocol_error":
+                    raise CloudCLIError("CloudCLI rejected the websocket observation")
+            except (CloudCLIError, ValueError, RecursionError):
+                # An unreadable frame could contain a sequence or terminal marker.
+                for app_id in self._subscriptions:
+                    self._gap(poll, app_id)
+                self.close()
+                break
+            self._frame(poll, frame)
+        now = time.monotonic()
+        for app_id, sub in self._subscriptions.items():
+            cursor = poll.cursors[app_id]
+            if sub.deadline <= now and (
+                sub.replay_through is None
+                or cursor.last_seq is None
+                or cursor.last_seq < sub.replay_through
+            ):
+                self._gap(poll, app_id)
+                self.close()
+                break
+
+    def poll(self, cursors: dict) -> ObservationBatch:
+        try:
+            return self._poll(cursors)
+        except CloudCLIError:
+            # The caller retains the previous durable cursor when a poll fails.
+            # Discard in-memory subscriptions so the next poll can request replay.
+            self.close()
+            raise
+
+    def _poll(self, cursors: dict) -> ObservationBatch:
+        user_id = self._authenticated_user()
+        if cursors and (cursors.get("origin"), cursors.get("user_id")) != (self._base_url, user_id):
+            raise CloudCLIError("CloudCLI cursor belongs to another origin or user")
+        baseline, known = self._read_cursors(cursors)
+        initial_poll = baseline is None
+        if time.monotonic() >= self._next_discovery:
+            self._discovery = self._discover()
+            self._next_discovery = time.monotonic() + self._discovery_interval
+        boundary = int(time.time() * 1000)
+        current = self._running()
+        baseline = boundary if baseline is None else baseline
+        poll = _Poll(current, known)
+
+        if self._subscriptions.keys() - known.keys():
+            self.close()
+        for app_id, cursor in known.items():
+            run = current.get(app_id)
+            if (
+                run is not None
+                and run.provider == cursor.provider
+                and run.started_ms == cursor.started_ms
+                and cursor.last_seq is not None
+                and run.last_seq < cursor.last_seq
+                and not cursor.terminal
+            ):
+                # Compare with the persisted cursor before draining frames that
+                # may have arrived after the HTTP snapshot was taken.
+                self._gap(poll, app_id)
+                cursor.last_seq = None
+                self.close()
+        # Drain the old subscriptions before reconciling REST so a terminal
+        # already delivered to our socket can explain an otherwise vanished run.
+        self._drain(poll, 0)
+        for app_id, cursor in list(known.items()):
+            run = current.get(app_id)
+            if (
+                run is None
+                or run.provider != cursor.provider
+                or run.background_only
+                or run.external
+                or run.started_ms != cursor.started_ms
+            ):
+                if not cursor.terminal:
+                    self._gap(poll, app_id)
+                known.pop(app_id)
+                self._subscriptions.pop(app_id, None)
+
+        for app_id, run in current.items():
+            if run.provider not in _PROVIDERS or run.background_only or run.external:
+                continue
+            if app_id not in known:
+                starts_after_baseline = not initial_poll and run.started_ms > baseline
+                cursor = _Cursor(
+                    provider=run.provider,
+                    started_ms=run.started_ms,
+                    last_seq=0 if starts_after_baseline else None,
+                    coverage=starts_after_baseline,
+                )
+                known[app_id] = cursor
+                if cursor.coverage:
+                    self._event(poll, app_id, "started", cursor)
+
+        if known and self._connect():
+            self._subscribe(poll)
+            self._drain(poll, _WS_WINDOW)
+        return ObservationBatch(
+            cursors={
+                "version": 1,
+                "origin": self._base_url,
+                "user_id": user_id,
+                "baseline_ms": baseline,
+                "runs": {app_id: cursor.serialize() for app_id, cursor in known.items()},
+            },
+            events=poll.events,
+            discovery={
+                **self._discovery,
+                "connection": "websocket_unavailable" if known and self._ws is None else "connected",
+                "running": len(current),
+                "running_by_provider": dict(Counter(run.provider for run in current.values())),
+                "background": sum(run.background_active for run in current.values()),
+                "websocket_connected": self._ws is not None,
+                "coverage_gaps": len(poll.gaps),
+                "unresolved_events": poll.unresolved_events,
+            },
+        )
