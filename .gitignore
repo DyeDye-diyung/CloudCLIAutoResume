@@ -10,6 +10,7 @@ dist/
 *.key
 *.pem
 auth.json
+codex-binding.json
 config.json
 state.json
 state.lock

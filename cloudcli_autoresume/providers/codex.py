@@ -388,6 +388,7 @@ class CodexAdapter:
         model_buckets: Mapping[str, tuple[str, ...]] | None = None,
         clock: Callable[[], float] = time.time,
         probe: Callable[[AccountScope | None], QuotaSnapshot] | None = None,
+        binding=None,
     ):
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("timeout must be finite and positive")
@@ -403,6 +404,7 @@ class CodexAdapter:
         self.model_buckets = dict(model_buckets or {})
         self.clock = clock
         self.probe = probe
+        self.binding = binding
 
     def capabilities(self) -> Capability:
         return Capability(
@@ -421,6 +423,7 @@ class CodexAdapter:
             return self.probe(scope)
         try:
             result = _run_probe(self.executable, self.auth_file, self.timeout)
+            actual_scope = self.binding.check_quota(result) if scope is not None and self.binding is not None else None
             windows, invalid = _normalize_windows(result, self.model_buckets)
             reason = None
             if invalid or not windows:
@@ -430,7 +433,7 @@ class CodexAdapter:
             elif result.get("ordinaryUsageAllowed") is not True:
                 reason = "ordinary_usage_unverified"
             return QuotaSnapshot(
-                "codex", None, self.clock(),
+                "codex", actual_scope, self.clock(),
                 "available" if windows and not invalid else "unknown", windows,
                 _SOURCE, reason,
             )
@@ -451,12 +454,12 @@ class CodexAdapter:
         source = "provider_terminal" if strong else "cloudcli_observation"
         buckets = tuple(bucket for bucket in event.bucket_ids if _bucket_id(bucket))
         code = event.error_code
+        retry_at = event.retry_at
+        retry_verified = type(retry_at) in (int, float) and 0 < retry_at < 253402300800
         if code == "usageLimitExceeded":
-            return Interruption("rolling_usage", buckets, source=source, confirmed=strong)
+            return Interruption("rolling_usage", buckets, retry_at if retry_verified else None,
+                                source, confirmed=strong)
         if code == "rateLimitExceeded":
-            retry_at = event.retry_at
-            retry_verified = (type(retry_at) in (int, float)
-                              and 0 < retry_at < 253402300800)
             return Interruption(
                 "temporary_rate_limit", buckets, retry_at if retry_verified else None,
                 source, strong and retry_verified,
@@ -481,6 +484,8 @@ class CodexAdapter:
                 return Decision("wait", "rate_limit_retry_pending", interruption.retry_at)
         elif interruption.kind != "rolling_usage":
             return Decision("unknown", "quota_interruption_unverified")
+        elif interruption.retry_at is not None and now < interruption.retry_at:
+            return Decision("wait", "quota_reset_pending", interruption.retry_at)
 
         if (session.scope is None or not session.scope.account_ref or not session.scope.meter
                 or session.provider != "codex" or session.scope.provider != "codex"
@@ -497,6 +502,9 @@ class CodexAdapter:
             return Decision("unknown", "quota_snapshot_precedes_retry")
         if interruption.kind == "temporary_rate_limit" and not interruption.bucket_ids:
             return Decision("unknown", "temporary_rate_limit_bucket_unverified")
+        if (interruption.kind == "rolling_usage" and interruption.retry_at is not None
+                and snapshot.observed_at < interruption.retry_at):
+            return Decision("unknown", "quota_snapshot_precedes_reset")
 
         expected = set(self.model_buckets.get(session.model, ()))
         if not expected or not set(interruption.bucket_ids) <= expected:
@@ -538,13 +546,29 @@ class CodexAdapter:
     def validate_resume(self, session: Session) -> Decision:
         if session.provider != "codex" or not session.app_id or not session.provider_id:
             return Decision("attention", "exact_session_unverified")
-        if session.permission_mode not in ("acceptEdits", "bypassPermissions"):
+        policies = {
+            "default": ("workspace-write", "on-request"),
+            "acceptEdits": ("workspace-write", "never"),
+            "bypassPermissions": ("danger-full-access", "never"),
+        }
+        if session.permission_mode not in policies:
             return Decision("attention", "permission_mode_unsupported")
         if not session.settings_verified or not session.model or session.effort not in _EFFORTS:
             return Decision("attention", "effective_settings_unverified")
-        sandbox = ("workspace-write" if session.permission_mode == "acceptEdits"
-                   else "danger-full-access")
-        expected = {"sandbox_mode": sandbox, "approval_policy": "never"}
-        if session.effective_options != expected:
+        sandbox, approval = policies[session.permission_mode]
+        effective = session.effective_options or {}
+        if "sandbox_policy" in effective:
+            native_sandbox = _as_object(effective["sandbox_policy"])
+            profile = _as_object(effective.get("permission_profile"))
+            matches = (
+                native_sandbox.get("type") == sandbox
+                and effective.get("approval_policy") == approval
+                and profile.get("kind", profile.get("type")) == "managed"
+                and isinstance(effective.get("file_system_sandbox_policy"), dict)
+                and effective.get("approvals_reviewer") == "user"
+            )
+        else:
+            matches = effective == {"sandbox_mode": sandbox, "approval_policy": approval}
+        if not matches:
             return Decision("attention", "effective_settings_unverified")
         return Decision("ready", "exact_settings_supported")

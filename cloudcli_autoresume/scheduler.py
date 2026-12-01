@@ -1,4 +1,4 @@
-"""Persistent observer and candidate scheduler. Dispatch is exposed only for test doubles."""
+"""Persistent observer and single-attempt resume scheduler."""
 from dataclasses import asdict, replace
 from collections.abc import Callable
 import time
@@ -28,6 +28,10 @@ def session_from_record(record: dict) -> Session:
     return Session(**{**record, "scope": AccountScope(**record["scope"]) if record["scope"] else None})
 
 
+def resume_message(prompt: str, request_id: str) -> str:
+    return f"{prompt.strip()}\n\n[CloudCLIAutoResume:{request_id}]"
+
+
 def cancel_task(store: StateStore, task_id: str, now: float) -> bool:
     with store.edit() as state:
         task = state["tasks"].get(task_id)
@@ -38,12 +42,13 @@ def cancel_task(store: StateStore, task_id: str, now: float) -> bool:
 
 
 class Scheduler:
-    def __init__(self, store, config: Config, adapters, session_state, clock=time.time):
+    def __init__(self, store, config: Config, adapters, session_state, clock=time.time, *, manual_review=None):
         self.store = store
         self.config = config
         self.adapters = adapters
         self.session_state: Callable[[str], Session | None] = session_state
         self.clock = clock
+        self.manual_review = manual_review
 
     def record_observations(self, batch) -> None:
         with self.store.edit() as state:
@@ -93,13 +98,18 @@ class Scheduler:
         task.update(
             session=asdict(candidate_session), run_id=event.run_id, turn_id=event.turn_id,
             interruption=asdict(limit), status="waiting_quota" if can_wait else "observed",
-            interrupted_at=event.observed_at, reason=reason, resets_at=None,
-            noticed_reset=None, reset_noticed=False, next_check_at=None,
+            interrupted_at=event.observed_at, reason=reason, resets_at=limit.retry_at,
+            noticed_reset=limit.retry_at, reset_noticed=limit.retry_at is not None, next_check_at=None,
             retry_deadline_at=event.observed_at + self.config.max_wait_age,
         )
         if can_wait:
-            task["next_check_at"] = min(max(now, limit.retry_at or now), task["retry_deadline_at"])
+            reset_check = limit.retry_at + self.config.reset_buffer if limit.retry_at is not None else now
+            task["next_check_at"] = min(max(now, reset_check), task["retry_deadline_at"])
             self._attach_group(state, task, now)
+        elif (self.manual_review and self.manual_review(session) and limit.confirmed and limit.resumable
+              and event.turn_id and event.run_id and event.coverage_complete):
+            self._attach_group(state, task, now)
+            self._attention(state, task, reason, now)
 
     @staticmethod
     def _same_failure(task: dict, event: RunEvent) -> bool:
@@ -284,8 +294,89 @@ class Scheduler:
     def recover_simulated_claims(self):
         with self.store.edit() as state:
             for task in state["tasks"].values():
-                if task["status"] in {"dispatching", "accepted"}:
+                if task.get("simulation") and task["status"] in {"dispatching", "accepted"}:
                     self._attention(state, task, "dispatch_outcome_uncertain", self.clock())
+
+    def dispatch_next(self, eligible, send):
+        """Persist one send attempt per launch interval before touching the transport."""
+        now = self.clock()
+        tasks = self.store.read()["tasks"].values()
+        if any(
+            not task.get("simulation") and (task["dispatch"] or {}).get(
+                "claimed_at", float("-inf"),
+            ) > now - self.config.launch_interval
+            for task in tasks
+        ):
+            return None
+        for task in sorted(tasks, key=lambda row: row["interrupted_at"]):
+            if task["status"] != "ready":
+                continue
+            original = session_from_record(task["session"])
+            if not eligible(original):
+                continue
+            action = self._reconcile(original, self.session_state(original.app_id))
+            if action == "superseded":
+                self._update(task, close="superseded")
+                continue
+            if action != "match":
+                self._update(task, retry="session_state_unverified")
+                continue
+            request_id = self._claim(task, original, simulation=False)
+            if request_id is None:
+                continue
+            try:
+                result = send(original, resume_message(self.config.resume_prompt, request_id))
+            except Exception:
+                result = "ambiguous"
+            self._record_native_send(task["task_id"], request_id, result)
+            return request_id
+        return None
+
+    def _record_native_send(self, task_id, request_id, result):
+        now = self.clock()
+        with self.store.edit() as state:
+            task = state["tasks"][task_id]
+            if task["status"] != "dispatching" or task["dispatch"]["request_id"] != request_id:
+                return
+            if result == "conflict":
+                task.update(status="superseded", reason="native_session_busy", closed_at=now)
+            elif result in {"rejected", "not_sent"}:
+                self._attention(state, task, f"native_{result}", now)
+            elif result == "accepted":
+                task.update(status="accepted", reason="native_awaiting_run_evidence")
+            else:
+                task["reason"] = "native_outcome_uncertain"
+
+    def confirm_dispatches(self, confirm):
+        """Resolve persisted sends, including after a process restart."""
+        now = self.clock()
+        pending = [
+            task for task in self.store.read()["tasks"].values()
+            if task["status"] in {"dispatching", "accepted"} and not task.get("simulation")
+        ]
+        for task in pending:
+            dispatch = task["dispatch"]
+            try:
+                started_at = confirm(
+                    session_from_record(task["session"]), dispatch["claimed_at"],
+                    resume_message(self.config.resume_prompt, dispatch["request_id"]),
+                )
+            except (OSError, ValueError):
+                started_at = None
+            verified = (type(started_at) in (float, int) and
+                        dispatch["claimed_at"] - 1 <= started_at <= now + 1)
+            if not verified and now < dispatch["deadline_at"]:
+                continue
+            with self.store.edit() as state:
+                saved = state["tasks"].get(task["task_id"])
+                if saved != task:
+                    continue
+                if verified:
+                    saved.update(status="resumed", reason="native_run_confirmed",
+                                 resumed_at=started_at, closed_at=now)
+                    queue_notice(state, saved["group_id"], "resumed", now, self.config.notification_delay)
+                else:
+                    self._attention(state, saved, "dispatch_outcome_uncertain", now)
 
     def simulate(self, task_id: str, fixture_sender: Callable[[Session, str], bool]) -> str | None:
         """Claim and submit to an injected in-memory sender. The CLI cannot reach this method."""
@@ -300,11 +391,25 @@ class Scheduler:
         if action != "match":
             self._update(task, retry="session_state_unverified")
             return None
+        request_id = self._claim(task, original, simulation=True)
+        if request_id is None:
+            return None
+        try:
+            accepted = fixture_sender(original, request_id)
+        except Exception:
+            self.record_simulation(task_id, request_id, "uncertain")
+            return request_id
+        self.record_simulation(task_id, request_id, "accepted" if accepted is True else "failed")
+        return request_id
+
+    def _claim(self, task, original, *, simulation):
         now = self.clock()
         with self.store.edit() as state:
-            saved = state["tasks"].get(task_id)
-            quota = state["snapshots"].get(scope_key(original.provider, original.scope))
+            saved = state["tasks"].get(task["task_id"])
+            key = scope_key(original.provider, original.scope)
+            quota = state["snapshots"].get(key)
             if (saved != task or now >= task["next_check_at"] or not quota
+                    or saved.get("dispatch") is not None
                     or not 0 <= now - quota["observed_at"] < self.config.quota_freshness):
                 return None
             snapshot = QuotaSnapshot(**{
@@ -318,14 +423,15 @@ class Scheduler:
             if snapshot.scope != original.scope or decision.status != "ready":
                 return None
             request_id = uuid4().hex
-            saved.update(status="dispatching", simulation=True,
-                         dispatch={"request_id": request_id, "claimed_at": now})
-        try:
-            accepted = fixture_sender(original, request_id)
-        except Exception:
-            self.record_simulation(task_id, request_id, "uncertain")
-            return request_id
-        self.record_simulation(task_id, request_id, "accepted" if accepted is True else "failed")
+            saved.update(status="dispatching", simulation=simulation,
+                         dispatch={"request_id": request_id, "claimed_at": now,
+                                   "deadline_at": now + self.config.confirmation_timeout})
+            if not simulation:
+                del state["snapshots"][key]
+                for sibling in state["tasks"].values():
+                    if sibling["status"] == "ready" and sibling["session"]["scope"] == saved["session"]["scope"]:
+                        sibling.update(status="waiting_quota", reason="quota_recheck_after_send",
+                                       next_check_at=now + self.config.launch_interval)
         return request_id
 
     def record_simulation(self, task_id: str, request_id: str, outcome: str) -> bool:

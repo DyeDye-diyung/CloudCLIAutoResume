@@ -1,4 +1,4 @@
-"""Read-only CloudCLI 1.37.11 discovery and live observation."""
+"""CloudCLI discovery, observation, and native Codex resume."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import time
 from collections import Counter
 from http.client import HTTPException
 from dataclasses import dataclass, field
+from typing import Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -24,6 +25,12 @@ _MAX_SEQ = (1 << 53) - 1  # JavaScript's maximum safe integer
 _WS_WINDOW = 0.15
 _WS_FRAME_LIMIT = 1024
 _PROVIDERS = frozenset({"claude", "codex", "cursor", "opencode"})
+_RESUME_SERVER_VERSION = "1.37.11"
+_RESUME_PERMISSIONS = {
+    "default": ("workspace-write", "on-request"),
+    "acceptEdits": ("workspace-write", "never"),
+    "bypassPermissions": ("danger-full-access", "never"),
+}
 
 # The websocket library logs headers and conversation frames at DEBUG level.
 _WS_LOG = logging.Logger("cloudcli-autoresume.transport", level=logging.CRITICAL + 1)
@@ -47,6 +54,12 @@ class ObservationBatch:
     cursors: dict
     events: list[RunEvent]
     discovery: dict
+
+
+@dataclass(frozen=True)
+class ResumeReceipt:
+    status: Literal["accepted", "conflict", "rejected", "not_sent", "ambiguous"]
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -335,6 +348,116 @@ class CloudCLIClient:
         """Read current metadata and activity for one exact app session."""
         return self._session(app_id, self._running())
 
+    def send_resume(self, session: Session, content: str, *, verify_turn=None) -> ResumeReceipt:
+        """Send once on a dedicated socket after rechecking the exact session.
+
+        A Codex event on this sender socket confirms receipt. The caller
+        verifies the corresponding native turn independently.
+        """
+        if not self._user_token:
+            return ResumeReceipt("not_sent", "cloudcli_user_auth_required")
+        if (
+            session.provider != "codex" or not session.provider_id
+            or not session.latest_turn_id or not session.settings_verified
+            or not session.model or not session.effort
+            or session.running is not False or session.background_active is not False
+            or session.archived is not False
+            or not isinstance(content, str) or not content.strip()
+        ):
+            return ResumeReceipt("not_sent", "cloudcli_resume_settings_unverified")
+
+        expected_permissions = _RESUME_PERMISSIONS.get(session.permission_mode)
+        effective = session.effective_options or {}
+        sandbox = effective.get("sandbox_policy")
+        if not isinstance(sandbox, dict) or expected_permissions != (
+            sandbox.get("type"), effective.get("approval_policy"),
+        ):
+            return ResumeReceipt("not_sent", "cloudcli_resume_permission_unverified")
+
+        try:
+            if _object(self._get("/health")).get("version") != _RESUME_SERVER_VERSION:
+                return ResumeReceipt("not_sent", "cloudcli_resume_version_unverified")
+            catalog = self._data("/api/providers/codex/models")
+            models = _list(_object(catalog.get("models")).get("OPTIONS"))
+            matches = [row for row in map(_object, models) if row.get("value") == session.model]
+            if (
+                catalog.get("provider") != "codex" or len(matches) != 1
+                or matches[0].get("isCustom") is not False
+            ):
+                return ResumeReceipt("not_sent", "cloudcli_resume_model_unverified")
+            efforts = _list(_object(matches[0].get("effort")).get("values"))
+            if (
+                session.effort == "default"
+                or not any(_object(option).get("value") == session.effort for option in efforts)
+            ):
+                return ResumeReceipt("not_sent", "cloudcli_resume_effort_unverified")
+            ws = self._open_socket()
+        except (CloudCLIError, OSError, TimeoutError, WebSocketException, ValueError):
+            return ResumeReceipt("not_sent", "cloudcli_resume_preflight_unavailable")
+
+        try:
+            return self._send_resume(ws, session, content, verify_turn)
+        finally:
+            try:
+                ws.close()
+            except (OSError, WebSocketException):
+                pass
+
+    def _send_resume(self, ws: ClientConnection, session: Session, content: str, verify_turn) -> ResumeReceipt:
+        try:
+            current = self._session(session.app_id, {})
+            running = self._running()
+        except CloudCLIError:
+            return ResumeReceipt("not_sent", "cloudcli_resume_recheck_unavailable")
+        if session.app_id in running:
+            return ResumeReceipt("conflict", "cloudcli_run_in_progress")
+        if (
+            current is None or current.provider != session.provider
+            or current.app_id != session.app_id or current.provider_id != session.provider_id
+            or current.project_id != session.project_id or current.project_path != session.project_path
+            or current.archived is not False or current.running is not False
+            or current.model != session.model or current.effort != session.effort
+            or current.permission_mode != session.permission_mode
+        ):
+            return ResumeReceipt("not_sent", "cloudcli_resume_target_changed")
+        if verify_turn is not None and not verify_turn(session):
+            return ResumeReceipt("not_sent", "cloudcli_resume_turn_or_scope_changed")
+
+        payload = json.dumps({
+            "type": "chat.send",
+            "sessionId": session.app_id,
+            "content": content,
+            "options": {
+                "model": session.model,
+                "effort": session.effort,
+                "permissionMode": session.permission_mode,
+            },
+        })
+        try:
+            ws.send(payload)
+            deadline = time.monotonic() + self._timeout
+            for _ in range(_WS_FRAME_LIMIT):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                frame = _object(json.loads(ws.recv(timeout=remaining)))
+                if frame.get("sessionId") != session.app_id:
+                    continue
+                kind = _text(frame.get("kind"))
+                if kind == "protocol_error":
+                    code = frame.get("code")
+                    if code == "RUN_IN_PROGRESS":
+                        return ResumeReceipt("conflict", "cloudcli_run_in_progress")
+                    if code in ("SESSION_NOT_FOUND", "UNSUPPORTED_PROVIDER"):
+                        return ResumeReceipt("rejected", "cloudcli_resume_target_rejected")
+                    break
+                seq = frame.get("seq")
+                if frame.get("provider") == "codex" and type(seq) is int and seq == 1:
+                    return ResumeReceipt("accepted", "cloudcli_resume_receipt_observed")
+        except (CloudCLIError, OSError, TimeoutError, WebSocketException, ValueError, RecursionError):
+            pass
+        return ResumeReceipt("ambiguous", "cloudcli_resume_receipt_unavailable")
+
     def _session(self, app_id: str, running: dict[str, _Running]) -> Session | None:
         path = f"/api/providers/sessions/{_segment(app_id)}"
         try:
@@ -425,21 +548,24 @@ class CloudCLIClient:
         if ws is not None:
             ws.close()
 
+    def _open_socket(self) -> ClientConnection:
+        return connect(
+            self._ws_url,
+            additional_headers=self._user_headers,
+            open_timeout=self._timeout,
+            close_timeout=0.5,
+            proxy=None,
+            max_size=_MAX_HTTP_BYTES,
+            logger=_WS_LOG,
+        )
+
     def _connect(self) -> bool:
         if self._ws is not None:
             return True
         if time.monotonic() < self._next_connect:
             return False
         try:
-            self._ws = connect(
-                self._ws_url,
-                additional_headers=self._user_headers,
-                open_timeout=self._timeout,
-                close_timeout=0.5,
-                proxy=None,
-                max_size=_MAX_HTTP_BYTES,
-                logger=_WS_LOG,
-            )
+            self._ws = self._open_socket()
         except InvalidStatus as exc:
             status = exc.response.status_code
             if status in {401, 403}:

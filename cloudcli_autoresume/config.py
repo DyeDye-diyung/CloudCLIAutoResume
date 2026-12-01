@@ -9,6 +9,13 @@ import os
 
 
 CONFIG_PATH = Path("~/.config/cloudcli-autoresume/config.json").expanduser()
+DEFAULT_RESUME_PROMPT = (
+    "此前本会话正在执行的任务因 AI 服务商额度限制而中断，现在相关额度已恢复可用。"
+    "请根据本会话原始任务要求、历史上下文和当前实际执行进度，从尚未完成的步骤继续执行。"
+    "先核对已有文件、运行中的外部作业及实际状态，避免重复执行已经完成的工作。"
+    "继续遵循原有项目规则、全局规则、权限及资源限制，不引入无关任务。"
+    "如果原任务实际上已经完成，则直接说明并结束；如果仍需要用户提供信息或进行授权，按照原有机制处理。"
+)
 
 
 class ConfigError(ValueError):
@@ -26,6 +33,12 @@ class Config:
     codex_executable: str = "codex"
     codex_auth_file: str = "~/.codex/auth.json"
     codex_model_buckets: dict[str, list[str]] = field(default_factory=dict)
+    codex_binding_file: str = "~/.config/cloudcli-autoresume/codex-binding.json"
+    resume_session_ids: list[str] = field(default_factory=list)
+    resume_prompt: str = DEFAULT_RESUME_PROMPT
+    launch_interval: float = 30
+    confirmation_timeout: float = 120
+    wechat_enabled: bool = True
     quota_timeout: float = 12
     quota_freshness: float = 120
     idle_quota_interval: float = 900
@@ -59,16 +72,26 @@ def load(path: Path, *, required: bool = False) -> Config:
     for field in fields(Config):
         value = getattr(config, field.name)
         default = field.default
+        if isinstance(default, bool) and type(value) is not bool:
+            raise ConfigError(f"config_invalid_{field.name}")
         if isinstance(default, str) and (not isinstance(value, str) or not value.strip()):
             raise ConfigError(f"config_invalid_{field.name}")
-        if isinstance(default, (int, float)):
+        if type(default) in (int, float):
             integral = field.name in {"max_checks", "terminal_limit", "notification_attempts"}
             minimum = 0 if field.name in {"reset_buffer", "notification_delay"} else 1
             if (type(value) not in (int, float) or not math.isfinite(value) or value < minimum
                     or (integral and type(value) is not int)):
                 raise ConfigError(f"config_invalid_{field.name}")
-    if config.mode not in {"observe", "dry-run"}:
-        raise ConfigError("mode_observe_or_dry_run_only")
+    if config.mode not in {"observe", "dry-run", "resume"}:
+        raise ConfigError("config_invalid_mode")
+    if (not isinstance(config.resume_session_ids, list) or any(
+            not isinstance(item, str) or not 1 <= len(item) <= 128
+            or not all(c.isascii() and (c.isalnum() or c in "_-") for c in item)
+            for item in config.resume_session_ids
+    )):
+        raise ConfigError("config_invalid_resume_session_ids")
+    if len(config.resume_prompt) > 8000:
+        raise ConfigError("config_invalid_resume_prompt")
     if (not isinstance(config.codex_model_buckets, dict) or any(
             not isinstance(model, str) or not model.strip() or not isinstance(buckets, list) or not buckets
             or any(not isinstance(bucket, str) or not bucket.strip() for bucket in buckets)

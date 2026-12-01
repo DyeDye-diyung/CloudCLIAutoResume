@@ -1,6 +1,6 @@
 # CloudCLIAutoResume
 
-CloudCLI 1.37.11 的 Python 只读侧车。它观察当前用户可访问的项目、会话与运行，从 Codex App Server 读取额度，并按已验证的证据维护等待队列。第二阶段仅支持 `observe` 和 `dry-run`。两个模式都进行只读观察、调度和本地模拟通知。模拟派发通过测试替身运行。
+面向 CloudCLI 的 Python 侧车。默认只读观察，使用 Codex App Server 额度和原会话的结构化 rollout 证据。显式同意的会话可在计量绑定成功后通过 CloudCLI 原生 WebSocket 续跑。
 
 ## 安装与运行
 
@@ -43,14 +43,28 @@ cd ~/workspace/projects/CloudCLIAutoResume
 
 CloudCLI 1.37.11 签发 7 天 JWT。认证请求越过半程时服务端可通过 `X-Refreshed-Token` 续期。侧车复用该响应头，更新下一次连接和私有文件。CloudCLI 也有需有效 JWT 的 `POST /api/auth/refresh`。已过期时重新执行 `login`，再重启观察进程。 [本机版本认证实现](https://github.com/siteboon/claudecodeui/blob/v1.37.11/server/modules/auth/auth.middleware.ts)
 
-缺少有效 JWT 时独立额度观察仍可运行。CloudCLI 1.37.11 的归一化事件缺少可直接用于恢复的失败轮次和实际权限证据。证据不足的原生事件留在 `observed`。
+缺少有效 JWT 时独立额度观察仍可运行。CloudCLI 1.37.11 的归一化事件由已知 Provider UUID 的结构化 rollout 补证。失败轮次、权限或计量证据不足时，任务保留为 `observed` 或转入人工处理。
+
+## 有范围的恢复与微信
+
+默认 `observe` 及 `dry-run` 只建立观察及队列。显式配置 `resume_session_ids`，并先取得本机的 `codex_binding_file` 后，可对这些会话启动前台恢复。
+
+```bash
+python -m cloudcli_autoresume --config /path/to/local-config.json run --mode resume
+```
+
+`resume_session_ids` 填真实 CloudCLI app 会话 ID，默认空列表。宿主校验可用 `python -m cloudcli_autoresume.providers.binding --help`，适用已有的隔离测试。只给验证过的模型填写 `codex_model_buckets`，例如隔离测试模型 `gpt-6.1-terra` 对应 `["codex"]`。首次绑定与变更后复核的步骤见 [第三阶段报告](PHASE3REPORT.md)。绑定状态保留在仓库外。当前测试范围覆盖 CloudCLI 1.37.11 和 Codex 0.166.0。
+
+`resume_prompt` 可全局调整，程序会附上单次请求号用于事后关联。`launch_interval` 默认 30 秒，发送后会对共享范围的待办重新查询额度。`confirmation_timeout` 默认 120 秒。接纳与实际运行分开记录，发送结果不明确时等待证据，到期后提示人工。原生接口仍有最终预检与发送之间的竞争窗口。
+
+`resume` 下 `wechat_enabled` 允许使用现有微信 Hook 的开关及私有配置。单条测试命令为 `python -m cloudcli_autoresume notify-test`。
 
 ## 配置与状态含义
 
 - `poll_interval` 默认 5 秒，用于轻量运行列表检查。项目与会话分页发现默认每 45 秒执行一次。短任务可能在轮询间完成。
 - `idle_quota_interval` 默认 900 秒。到期任务按账号和计量范围共享一批只读额度查询。实际重置时间来自服务商。`reset_buffer` 和重试参数只调节查询时机。
 - `codex_executable` 可指定安装的原生 Codex 二进制。识别到 OpenAI npm 包入口时，自动定位其 Linux 原生二进制。`codex_auth_file` 默认为 `~/.codex/auth.json`。额度探针结果默认标为会话身份待验证。`codex_model_buckets` 可登记已经验证的模型与桶映射，默认留空。
-- `observed` 表示已观察到中断或缺口，证据尚不完整。`waiting_quota` 等待可确认的额度。`ready` 是只读候选。`needs_attention` 需要人工核对。`accepted`、`resumed` 在本阶段只来自合成测试。
-- 常规查询和普通会话结束不触发通知。额度事件可按窗口合并，通知走本地日志替身。默认使用北京时间。
+- `observed` 表示已观察到中断或缺口，证据尚不完整。`waiting_quota` 等待可确认的额度。`ready` 是只读候选。`needs_attention` 需要人工核对。`accepted` 表示已观察到原生接纳，`resumed` 表示已有同线程新轮次的运行证据。
+- 常规查询和普通会话结束不触发通知。额度事件按窗口合并，观察模式使用本地日志，默认使用北京时间。
 
-[阶段 2.5 报告](PHASE_2_5_REPORT.md) · [第二阶段实现报告](PHASE_2_IMPLEMENTATION_REPORT.md) · [第二阶段测试报告](PHASE_2_TEST_REPORT.md) · [项目架构](ARCHITECTURE.md)
+[第三阶段报告](PHASE3REPORT.md) · [阶段 2.5 报告](PHASE_2_5_REPORT.md) · [第二阶段实现报告](PHASE_2_IMPLEMENTATION_REPORT.md) · [第二阶段测试报告](PHASE_2_TEST_REPORT.md) · [项目架构](ARCHITECTURE.md)

@@ -1,4 +1,4 @@
-"""Durable notification batching with a local simulation sink."""
+"""Durable notification batching and the existing WeChat hook."""
 
 from datetime import UTC, datetime
 import json
@@ -15,6 +15,7 @@ _NOTICE_TITLES = {
     "reset_changed": "预计刷新时间变更",
     "resumed": "已确认恢复",
     "needs_attention": "需要人工处理",
+    "authentication": "CloudCLI 登录失效",
 }
 _STATUS_TITLES = {
     "observed": "已观察",
@@ -79,7 +80,12 @@ def _format_time(value, zone):
     return f"{local:%Y-%m-%d %H:%M:%S} {name}（{timestamp:%Y-%m-%d %H:%M:%S} UTC）"
 
 
-def _summary(state, group_id, kinds, zone):
+def _summary(state, group_id, kinds, zone, now, *, live):
+    heading = "CloudCLIAutoResume 通知" if live else "CloudCLI 模拟通知"
+    if kinds == ["authentication"]:
+        return (f"{heading}｜CloudCLI 登录失效\n"
+                f"检测时间：{_format_time(now, zone)}\n"
+                "恢复已暂停。请在 VPS 运行 cloudcli_autoresume login 后重启观察。")
     tasks = [task for task in state["tasks"].values() if task.get("group_id") == group_id]
     sessions = [task["session"] for task in tasks]
     interruptions = [task["interruption"] for task in tasks]
@@ -101,7 +107,7 @@ def _summary(state, group_id, kinds, zone):
     buckets = [bucket for item in interruptions for bucket in item.get("bucket_ids", [])]
     buckets += [window["bucket_id"] for window in windows]
     lines = [
-        f"CloudCLI 模拟通知｜{title}",
+        f"{heading}｜{title}",
         f"Provider：{_values(session.get('provider') for session in sessions)}",
         f"模型：{_values(session.get('model') for session in sessions)}",
         f"额度类型：{kinds_display}",
@@ -126,6 +132,8 @@ def _summary(state, group_id, kinds, zone):
         lines.append(line)
     if len(tasks) > 12:
         lines.append(f"另有 {len(tasks) - 12} 个任务")
+    if "needs_attention" in kinds:
+        lines.append("请在 CloudCLI 检查最新一轮及当前运行状态，再决定是否人工继续。")
     return "\n".join(lines)
 
 
@@ -139,7 +147,7 @@ def _finish(group, status, now):
     }
 
 
-def _claim(state, group_id, now, zone):
+def _claim(state, group_id, now, zone, *, live):
     group = state["notification_outbox"].get(group_id, {})
     delivery = group.get("delivery")
     if delivery and delivery["status"] == "sending":
@@ -151,7 +159,7 @@ def _claim(state, group_id, now, zone):
             return None
         delivery = group.pop("pending")
         delivery["attempts"] = 0
-        delivery["message"] = _summary(state, group_id, delivery["kinds"], zone)
+        delivery["message"] = _summary(state, group_id, delivery["kinds"], zone, now, live=live)
         group["delivery"] = delivery
     if delivery["due_at"] > now:
         return None
@@ -160,7 +168,7 @@ def _claim(state, group_id, now, zone):
     return delivery["message"]
 
 
-def deliver_due(store, sink, now, max_attempts, retry_seconds, timezone):
+def deliver_due(store, sink, now, max_attempts, retry_seconds, timezone, *, live=False):
     """Deliver batched messages. Call only while holding the daemon lock."""
     if max_attempts < 1 or retry_seconds <= 0:
         raise ValueError("notification retry count and delay must be positive")
@@ -168,18 +176,18 @@ def deliver_due(store, sink, now, max_attempts, retry_seconds, timezone):
     delivered = 0
     for group_id in store.read()["notification_outbox"]:
         with store.edit() as state:
-            message = _claim(state, group_id, now, zone)
+            message = _claim(state, group_id, now, zone, live=live)
         if message is None:
             continue
         try:
-            sink(message)
+            result = sink(message)
         except NoticeDeliveryUnknown:
             status = "uncertain"
         except Exception:
             status = "failed"
         else:
-            status = "sent"
-            delivered += 1
+            status = "disabled" if result is False else "sent"
+            delivered += status == "sent"
         with store.edit() as state:
             group = state["notification_outbox"][group_id]
             delivery = group["delivery"]

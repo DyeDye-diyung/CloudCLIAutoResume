@@ -223,6 +223,60 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(self.store.read()["cursors"], {})
         self.assertFalse(self.tasks())
 
+    def test_native_send_has_durable_intent_and_confirms_after_restart(self):
+        first, second = self.event(1), self.event(2, 2)
+        self.record(first, second)
+        self.scheduler.tick()
+        sends = []
+
+        def send(session, message):
+            sends.append((session.app_id, message))
+            task = self.tasks()[0]
+            self.assertEqual(task["status"], "dispatching")
+            self.assertIn(task["dispatch"]["request_id"], message)
+            return "accepted"
+
+        request = self.scheduler.dispatch_next(lambda _: True, send)
+        self.assertIsNotNone(request)
+        self.assertEqual([task["status"] for task in self.tasks()], ["accepted", "waiting_quota"])
+        self.assertEqual(len(self.provider.calls), 1)
+        self.scheduler = self.make_scheduler()
+        self.scheduler.recover_simulated_claims()
+        self.scheduler.confirm_dispatches(lambda *_: None)
+        self.assertEqual(self.tasks()[0]["status"], "accepted")
+        self.assertIsNone(self.scheduler.dispatch_next(lambda _: True, send))
+        self.scheduler.confirm_dispatches(lambda session, at, message: at if sends == [(session.app_id, message)] else None)
+        self.assertEqual(self.tasks()[0]["status"], "resumed")
+        self.record(first)
+        self.assertIsNone(self.scheduler.dispatch_next(lambda _: True, send))
+        self.now += self.config.launch_interval
+        self.provider.decision = Decision("wait", "still_limited", self.now + 10)
+        self.scheduler.tick()
+        self.assertEqual(len(self.provider.calls), 2)
+        self.assertIsNone(self.scheduler.dispatch_next(lambda _: True, send))
+        self.assertEqual(len(sends), 1)
+
+    def test_ambiguous_native_send_never_retries_and_conflict_never_interrupts(self):
+        a, b = self.event(1), self.event(2)
+        self.config = replace(self.config, confirmation_timeout=3, launch_interval=2)
+        self.scheduler = self.make_scheduler()
+        self.record(a, b)
+        self.scheduler.tick()
+        self.assertIsNone(self.scheduler.dispatch_next(lambda _: False, lambda *_: self.fail("target outside scope")))
+        self.scheduler.dispatch_next(lambda s: s.app_id == a.session.app_id, lambda *_: "ambiguous")
+        self.now += 4
+        self.scheduler = self.make_scheduler()
+        self.scheduler.confirm_dispatches(lambda *_: None)
+        self.assertEqual(self.tasks()[0]["status"], "needs_attention")
+        self.record(a)
+        self.scheduler.tick()
+        self.assertIsNone(self.scheduler.dispatch_next(
+            lambda s: s.app_id == a.session.app_id, lambda *_: self.fail("retry of ambiguous send"),
+        ))
+        self.scheduler.dispatch_next(lambda s: s.app_id == b.session.app_id, lambda *_: "conflict")
+        self.assertEqual(self.tasks()[1]["reason"], "native_session_busy")
+        self.assertIsNone(self.scheduler.dispatch_next(lambda _: True, lambda *_: self.fail("retry after conflict")))
+
     def test_codex_wait_restart_candidate_and_confirmed_simulation(self):
         event = self.event(scope=AccountScope("codex", "fixture-account", "chatgpt"))
         original = replace(event.session, effective_options={

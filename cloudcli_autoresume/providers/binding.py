@@ -1,0 +1,546 @@
+"""Fail-closed, host-local binding for a verified CloudCLI Codex meter."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+from datetime import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import stat
+from tempfile import NamedTemporaryFile
+import tomllib
+import time
+from typing import Callable
+from urllib.parse import urlsplit
+
+from .base import AccountScope, Session
+from .rollout import CodexRollout
+
+DEFAULT_BINDING_FILE = Path("~/.config/cloudcli-autoresume/codex-binding.json").expanduser()
+_AUTH_CLAIM = "https://api.openai.com/auth"
+_OPENAI_ISSUER = "https://auth.openai.com"
+_CODEX_CLI = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}")
+_THREAD_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+_UNSUPPORTED_ENV = {
+    "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "CODEX_AUTH_TOKEN",
+    "OPENAI_BASE_URL", "CODEX_BASE_URL", "CHATGPT_BASE_URL",
+    "OPENAI_ORGANIZATION", "OPENAI_PROJECT", "CODEX_CONFIG",
+    "CODEX_PROFILE", "CODEX_MODEL", "CODEX_MODEL_PROVIDER",
+}
+_UNSUPPORTED_CONFIG = {
+    "model_provider", "model_providers", "openai_base_url", "chatgpt_base_url",
+    "forced_chatgpt_workspace_id", "forced_login_method", "profile", "profiles",
+    "model_catalog_json", "experimental_context_compaction_model_provider",
+}
+_METADATA_LIMIT = 128 * 1024
+_ROLLOUT_READ_LIMIT = 4 * 1024 * 1024
+
+
+class _Unverified(ValueError):
+    """A fixed diagnostic suitable for host acceptance output."""
+
+
+def _private_json(path: Path) -> dict:
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if info.st_uid != os.getuid() or info.st_mode & 0o077 or not stat.S_ISREG(info.st_mode):
+            raise _Unverified("private_metadata_permissions")
+        data = stream.read(_METADATA_LIMIT + 1)
+    if len(data) > _METADATA_LIMIT:
+        raise _Unverified("private_metadata_size")
+    result = json.loads(data)
+    if not isinstance(result, dict):
+        raise _Unverified("private_metadata_format")
+    return result
+
+
+def _token_claims(token: str) -> dict:
+    if not isinstance(token, str):
+        raise _Unverified("auth_claims_missing")
+    header, data, signature = token.split(".")
+    if not header or not signature:
+        raise _Unverified("auth_claims_missing")
+    result = json.loads(base64.urlsafe_b64decode(data + "=" * (-len(data) % 4)))
+    if not isinstance(result, dict):
+        raise _Unverified("auth_claims_missing")
+    return result
+
+
+def _identity(auth_file: Path) -> tuple[str, str, str]:
+    # Claims correlate two local sources. The quota RPC subsequently confirms
+    # the workspace against the server, using these same file credentials.
+    auth = _private_json(auth_file)
+    if auth.get("auth_mode") not in (None, "chatgpt") or auth.get("OPENAI_API_KEY"):
+        raise _Unverified("chatgpt_file_auth_required")
+    tokens = auth["tokens"]
+    if not isinstance(tokens, dict):
+        raise _Unverified("auth_claims_missing")
+    payloads = [_token_claims(tokens[name]) for name in ("id_token", "access_token")]
+    if any(not isinstance(item.get("iss"), str) or item["iss"].rstrip("/") != _OPENAI_ISSUER for item in payloads):
+        raise _Unverified("auth_issuer_unverified")
+    provenance = tokens.get("oauth_provenance")
+    if provenance is not None and (
+        not isinstance(provenance, dict) or not isinstance(provenance.get("issuer"), str)
+        or provenance["issuer"].rstrip("/") != _OPENAI_ISSUER
+    ):
+        raise _Unverified("auth_issuer_unverified")
+    claims = [item[_AUTH_CLAIM] for item in payloads]
+    account = tokens["account_id"]
+    user = claims[0]["chatgpt_user_id"]
+    plan = claims[0]["chatgpt_plan_type"]
+    if not all(isinstance(value, str) and value for value in (account, user, plan)):
+        raise _Unverified("auth_claims_missing")
+    if any(
+        not isinstance(item, dict) or (
+            item.get("chatgpt_account_id"), item.get("chatgpt_user_id"), item.get("chatgpt_plan_type")
+        ) != (account, user, plan)
+        for item in claims
+    ):
+        raise _Unverified("auth_claims_conflict")
+    return account, user, plan
+
+
+def _identity_ref(identity: tuple[str, str, str]) -> str:
+    # Keep neither tokens nor account/user identifiers in the private binding.
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def _process(pid: int) -> tuple[int, int]:
+    if type(pid) is not int or pid <= 1:
+        raise _Unverified("cloudcli_process_unavailable")
+    data = (Path("/proc") / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()
+    return int(data[1]), int(data[19])  # PPID and start time in clock ticks.
+
+
+def _environment(pid: int) -> dict[str, str]:
+    env = {}
+    for item in (Path("/proc") / str(pid) / "environ").read_bytes().decode(errors="surrogateescape").split("\0"):
+        key, _, value = item.partition("=")
+        if key in _UNSUPPORTED_ENV and value:
+            raise _Unverified("runtime_environment_override")
+        if key in {"HOME", "CODEX_HOME", "PATH", "CODEX_INTERNAL_ORIGINATOR_OVERRIDE"}:
+            env[key] = value
+    return env
+
+
+def _codex_home(env: dict[str, str]) -> Path:
+    home = Path(env.get("HOME") or ".")
+    root = Path(env["CODEX_HOME"]) if env.get("CODEX_HOME") else home / ".codex"
+    if not home.is_absolute() or not root.is_absolute():
+        raise _Unverified("runtime_home_unverified")
+    return root.resolve(strict=True)
+
+
+def _args(pid: int) -> list[str]:
+    args = (Path("/proc") / str(pid) / "cmdline").read_bytes().decode(errors="surrogateescape")
+    return args.removesuffix("\0").split("\0")
+
+
+def _boot() -> str:
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+def _file_version(path: Path) -> list[int]:
+    info = path.stat()
+    return [info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size]
+
+
+def _safe_config(root: Path, project: Path) -> None:
+    # Standard OpenAI ChatGPT file auth is the only verified path. Reject
+    # extra configuration layers whose precedence could alter this selection.
+    for path in (Path("/etc/codex"), root / "config.local.toml", root / "config.d",
+                 root / "managed_config.toml", root / "requirements.toml"):
+        if path.exists():
+            raise _Unverified("runtime_config_layer_unverified")
+    for directory in (project, *project.parents):
+        layer = directory / ".codex" / "config.toml"
+        if layer.exists() and layer.resolve() != root / "config.toml":
+            raise _Unverified("project_config_layer_unverified")
+    config = root / "config.toml"
+    if not config.exists():
+        return
+    with config.open("rb") as stream:
+        data = stream.read(_METADATA_LIMIT + 1)
+    if len(data) > _METADATA_LIMIT:
+        raise _Unverified("runtime_config_size")
+    settings = tomllib.loads(data.decode())
+    if _UNSUPPORTED_CONFIG.intersection(settings) or settings.get("cli_auth_credentials_store") not in (None, "file"):
+        raise _Unverified("runtime_config_override")
+
+
+def _port(url: str) -> int:
+    origin = urlsplit(url)
+    if (origin.scheme != "http" or origin.hostname != "127.0.0.1" or not origin.port
+            or origin.username or origin.password or origin.path not in ("", "/")
+            or origin.query or origin.fragment):
+        raise _Unverified("cloudcli_loopback_required")
+    return origin.port
+
+
+def _service(pid: int, port: int) -> tuple[dict[str, str], list]:
+    """Identify this service, its launch generation, and its local HTTP socket."""
+    proc = Path("/proc") / str(pid)
+    if proc.stat().st_uid != os.getuid():
+        raise _Unverified("cloudcli_process_unavailable")
+    env = _environment(pid)
+    entry = shutil.which("cloudcli", path=env.get("PATH", ""))
+    if not entry or len(args := _args(pid)) < 2 or not Path(args[1]).samefile(entry):
+        raise _Unverified("cloudcli_launch_unverified")
+    binary = Path(os.readlink(proc / "exe"))
+    if binary.name not in {"node", "nodejs"}:
+        raise _Unverified("cloudcli_launch_unverified")
+    sockets = set()
+    for fd in (proc / "fd").iterdir():
+        try:
+            target = os.readlink(fd)
+        except FileNotFoundError:
+            continue
+        if target.startswith("socket:["):
+            sockets.add(target[8:-1])
+    for family, addresses in (
+        ("tcp", {"00000000", "0100007F"}),
+        ("tcp6", {"00000000000000000000000000000000", "0000000000000000FFFF00000100007F"}),
+    ):
+        with (proc / "net" / family).open() as stream:
+            next(stream)
+            for row in stream:
+                fields = row.split()
+                address, local_port = fields[1].split(":")
+                if (fields[3] == "0A" and fields[9] in sockets
+                        and int(local_port, 16) == port and address in addresses):
+                    return env, [_boot(), pid, _process(pid)[1], _file_version(Path(entry))]
+    raise _Unverified("cloudcli_listener_unverified")
+
+
+def _quota_matches(response: dict, identity: tuple[str, str, str], bucket: str) -> bool:
+    main = response.get("rateLimits")
+    multi = response.get("rateLimitsByLimitId")
+    return (
+        response.get("accountId") == identity[0] and isinstance(main, dict)
+        and main.get("limitId") == bucket and main.get("planType") == identity[2]
+        and (multi is None or isinstance(multi, dict) and set(multi) == {bucket})
+    )
+
+
+class CodexBinding:
+    def __init__(
+        self, path: Path, auth_file: Path, executable: str,
+        cloudcli_url: str = "http://127.0.0.1:3001",
+    ):
+        self.path = Path(path).expanduser()
+        self.auth_file = Path(auth_file).expanduser()
+        self.executable = executable
+        self.cloudcli_url = cloudcli_url
+
+    def _verify(self, metadata: dict) -> tuple[tuple[str, str, str], AccountScope]:
+        from .codex import _ProbeFailure, _probe_binary
+
+        if metadata.get("version") != 1 or metadata.get("origin") != self.cloudcli_url:
+            raise _Unverified("binding_configuration_changed")
+        auth_file = self.auth_file.resolve(strict=True)
+        root = auth_file.parent
+        if auth_file.name != "auth.json" or str(root) != metadata["codex_home"]:
+            raise _Unverified("binding_auth_source_changed")
+        project = Path(metadata["project"])
+        if not project.is_dir() or project != project.resolve():
+            raise _Unverified("binding_project_changed")
+        _safe_config(root, project)
+        config_file = root / "config.toml"
+        config_version = _file_version(config_file) if config_file.exists() else None
+        if config_version != metadata["config_version"]:
+            raise _Unverified("binding_config_changed")
+        env, generation = _service(metadata["service"][1], _port(self.cloudcli_url))
+        if generation != metadata["service"] or _codex_home(env) != root:
+            raise _Unverified("binding_service_changed")
+        try:
+            binary = _probe_binary(self.executable).resolve(strict=True)
+        except _ProbeFailure:
+            raise _Unverified("binding_probe_unavailable") from None
+        if str(binary) != metadata["binary"] or _file_version(binary) != metadata["binary_version"]:
+            raise _Unverified("binding_executable_changed")
+        identity = _identity(auth_file)
+        if _identity_ref(identity) != metadata["identity_ref"]:
+            raise _Unverified("binding_identity_changed")
+        ref = metadata["account_ref"]
+        if not isinstance(ref, str) or re.fullmatch(r"local-[0-9a-f]{24}", ref) is None:
+            raise _Unverified("binding_scope_invalid")
+        return identity, AccountScope("codex", ref, "chatgpt")
+
+    def check(
+        self, model: str | None, *, project_path: str,
+        creator_matches: Callable[[str, str], bool] | None = None,
+        turn_started_at: float | None = None,
+    ) -> AccountScope | None:
+        try:
+            meta = _private_json(self.path)
+            if (model != meta["model"] or Path(project_path).resolve(strict=True) != Path(meta["project"])
+                    or (turn_started_at is not None and turn_started_at < meta["captured_at"])):
+                return None
+            identity, scope = self._verify(meta)
+            if creator_matches is None or creator_matches(identity[0], identity[1]):
+                return scope
+        except (OSError, ValueError, KeyError, IndexError, TypeError, RecursionError):
+            pass
+        return None
+
+    def check_quota(self, response: dict) -> AccountScope | None:
+        try:
+            meta = _private_json(self.path)
+            identity, scope = self._verify(meta)
+            if _quota_matches(response, identity, meta["bucket"]):
+                return scope
+        except (OSError, ValueError, KeyError, IndexError, TypeError, RecursionError):
+            pass
+        return None
+
+
+def _descendants(pid: int):
+    pending = [pid]
+    seen = set(pending)
+    while pending:
+        parent = pending.pop()
+        task = Path("/proc") / str(parent) / "task"
+        for child_list in task.glob("*/children"):
+            try:
+                children = child_list.read_text().split()
+            except FileNotFoundError:
+                continue
+            for name in children:
+                child = int(name)
+                if child not in seen:
+                    seen.add(child)
+                    pending.append(child)
+                    yield child
+
+
+def _argv_matches(argv: list[str], model: str, project: Path, thread: str) -> bool:
+    if argv[1:3] != ["exec", "--experimental-json"]:
+        return False
+    flags = {}
+    args = iter(argv[3:])
+    for flag in args:
+        if flag == "--skip-git-repo-check":
+            continue
+        if flag in {"--model", "--sandbox", "--cd", "resume"} and flag not in flags:
+            flags[flag] = next(args, "")
+        elif flag == "--config":
+            override = next(args, "")
+            if not re.fullmatch(r'(?:approval_policy|model_reasoning_effort)="[a-z]+"', override):
+                return False
+        else:
+            return False
+    return (flags.get("--model") == model and flags.get("--cd") == str(project)
+            and flags.get("resume") == thread)
+
+
+def _children_for_run(
+    service: int, root: Path, binary: Path, model: str, project: Path, thread: str,
+) -> list[tuple[int, int]]:
+    candidates = []
+    for pid in _descendants(service):
+        try:
+            proc = Path("/proc") / str(pid)
+            if (proc.stat().st_uid != os.getuid() or not (proc / "exe").samefile(binary)
+                    or not _argv_matches(_args(pid), model, project, thread)):
+                continue
+            env = _environment(pid)
+            if _codex_home(env) != root or env.get("CODEX_INTERNAL_ORIGINATOR_OVERRIDE") != "codex_sdk_ts":
+                raise _Unverified("runtime_home_or_origin_unverified")
+            candidates.append((pid, _process(pid)[1]))
+        except FileNotFoundError:
+            continue
+    return candidates
+
+
+def _rollout_bucket(
+    root: Path, session: Session, started_ms: int, identity: tuple[str, str, str],
+) -> str:
+    rollout = CodexRollout(root)
+    with rollout._open(session) as source:
+        meta = rollout._header(source, session)
+        if (meta.get("originator"), meta.get("model_provider"),
+                meta.get("creator_account_id"), meta.get("creator_user_id")) != (
+            "codex_sdk_ts", "openai", identity[0], identity[1],
+        ):
+            raise _Unverified("runtime_rollout_identity_unverified")
+        start = source.tell()
+        end = os.fstat(source.fileno()).st_size
+        if end - start > _ROLLOUT_READ_LIMIT:
+            source.seek(end - _ROLLOUT_READ_LIMIT - 1)
+            if source.read(1) != b"\n":
+                source.readline(_ROLLOUT_READ_LIMIT)
+        frames = source.read(end - source.tell())
+    current_turn = None
+    picked_model = None
+    buckets = set()
+    for frame in frames.split(b"\n")[:-1]:
+        data = json.loads(frame)
+        if not isinstance(data, dict):
+            raise _Unverified("runtime_rollout_frame_invalid")
+        if data.get("type") not in {"turn_context", "event_msg"}:
+            continue
+        stamp = datetime.fromisoformat(data["timestamp"])
+        if stamp.tzinfo is None:
+            raise _Unverified("runtime_rollout_timestamp_invalid")
+        if stamp.timestamp() * 1000 < started_ms:
+            continue
+        payload = data["payload"]
+        if not isinstance(payload, dict):
+            raise _Unverified("runtime_rollout_frame_invalid")
+        if data["type"] == "turn_context" and current_turn and payload.get("turn_id") == current_turn:
+            picked_model = payload.get("model")
+        elif payload.get("type") == "task_started":
+            current_turn = payload.get("turn_id")
+            picked_model = None
+            buckets.clear()
+        elif payload.get("type") == "token_count" and picked_model == session.model:
+            meter = payload.get("rate_limits")
+            if isinstance(meter, dict):
+                if meter.get("plan_type") != identity[2]:
+                    raise _Unverified("runtime_rollout_plan_unverified")
+                buckets.add(meter.get("limit_id"))
+        elif payload.get("type") in {"task_complete", "turn_aborted"} and current_turn:
+            raise _Unverified("runtime_turn_already_ended")
+    if not session.model or picked_model != session.model or buckets != {"codex"}:
+        raise _Unverified("runtime_model_bucket_unverified")
+    return "codex"
+
+
+def _capture(binding: CodexBinding, service_pid: int, app_id: str) -> dict:
+    from ..auth import user_credential
+    from ..cloudcli import CloudCLIClient
+    from .codex import _probe_binary, _run_probe
+
+    _process(service_pid)
+    env, generation = _service(service_pid, _port(binding.cloudcli_url))
+    root = _codex_home(env)
+    auth_file = binding.auth_file.resolve(strict=True)
+    if auth_file != root / "auth.json":
+        raise _Unverified("runtime_home_differs_from_probe")
+    binary = _probe_binary(binding.executable).resolve(strict=True)
+    binary_version = _file_version(binary)
+    token, _ = user_credential()
+    if not token:
+        raise _Unverified("cloudcli_user_auth_required")
+    client = CloudCLIClient(binding.cloudcli_url, token)
+    client.check()
+    running = client._running().get(app_id)
+    session = client.session_state(app_id)
+    if (not running or running.provider != "codex" or not running.started_ms
+            or running.background_only or running.background_active or running.external
+            or not session or session.provider != "codex" or not session.running
+            or not _THREAD_ID.fullmatch(session.provider_id or "")
+            or not _CODEX_CLI.fullmatch(session.model or "")):
+        raise _Unverified("exact_foreground_codex_run_required")
+    project = Path(session.project_path).resolve(strict=True)
+    _safe_config(root, project)
+    identity = _identity(auth_file)
+    children = _children_for_run(service_pid, root, binary, session.model, project, session.provider_id)
+    if len(children) != 1:
+        raise _Unverified("exact_resumed_codex_child_required")
+    child, started = children[0]
+    # Record only id/route observations. If credentials or config files change
+    # during the observed run, the on-disk auth cannot describe its launch.
+    boot_age = float(Path("/proc/uptime").read_text().split()[0])
+    now = time.time()
+    child_start = now - boot_age + started / os.sysconf("SC_CLK_TCK")
+    auth_version = _file_version(auth_file)
+    if auth_file.stat().st_ctime > child_start - 1:
+        raise _Unverified("auth_changed_since_child_launch")
+    config_file = root / "config.toml"
+    config_version = _file_version(config_file) if config_file.exists() else None
+    if config_version and config_file.stat().st_ctime > child_start - 1:
+        raise _Unverified("config_changed_since_child_launch")
+    bucket = _rollout_bucket(root, session, running.started_ms, identity)
+    result = _run_probe(binding.executable, auth_file, 8.0)
+    if not _quota_matches(result, identity, bucket):
+        raise _Unverified("probe_workspace_plan_or_bucket_differs")
+    updated = client._running().get(app_id)
+    if (not updated or updated.started_ms != running.started_ms or _process(child)[1] != started
+            or _file_version(auth_file) != auth_version or _file_version(binary) != binary_version
+            or _service(service_pid, _port(binding.cloudcli_url))[1] != generation
+            or (_file_version(config_file) if config_file.exists() else None) != config_version):
+        raise _Unverified("runtime_changed_during_capture")
+    _safe_config(root, project)
+    return {
+        "version": 1, "origin": binding.cloudcli_url, "project": str(project),
+        "model": session.model, "bucket": bucket, "codex_home": str(root),
+        "service": generation, "binary": str(binary), "binary_version": binary_version,
+        "config_version": config_version,
+        "identity_ref": _identity_ref(identity), "account_ref": "local-" + secrets.token_hex(12),
+        "captured_at": time.time(),
+    }
+
+
+def _save(path: Path, metadata: dict) -> None:
+    if path.resolve().is_relative_to(Path(__file__).resolve().parents[2]):
+        raise _Unverified("binding_must_be_outside_repository")
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with NamedTemporaryFile("w", dir=path.parent) as stream:
+        json.dump(metadata, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+        # A fresh validation can invalidate pending jobs. Preserve the old
+        # evidence if the operator has not removed it explicitly.
+        os.link(stream.name, path)
+
+
+def main(argv: list[str] | None = None) -> int:
+    from ..cloudcli import CloudCLIError
+    from .codex import _ProbeFailure
+
+    parser = argparse.ArgumentParser(description="Check one active CloudCLI Codex subscription meter.")
+    parser.add_argument("--service-pid", required=True, type=int)
+    parser.add_argument("--app-id", required=True)
+    parser.add_argument("--cloudcli-url", default="http://127.0.0.1:3001")
+    parser.add_argument("--binding", type=Path, default=DEFAULT_BINDING_FILE)
+    parser.add_argument("--auth-file", type=Path, default=Path.home() / ".codex" / "auth.json")
+    parser.add_argument("--executable", default="codex")
+    parser.add_argument("--write", action="store_true")
+    parser.add_argument("--wait-seconds", type=int, default=0, metavar="0-60")
+    args = parser.parse_args(argv)
+    if not 0 <= args.wait_seconds <= 60:
+        parser.error("--wait-seconds must be between 0 and 60")
+    binding = CodexBinding(args.binding, args.auth_file, args.executable, args.cloudcli_url)
+    deadline = time.monotonic() + args.wait_seconds
+    while True:
+        try:
+            metadata = _capture(binding, args.service_pid, args.app_id)
+        except _Unverified as error:
+            reason = str(error)
+        except _ProbeFailure as error:
+            reason = error.reason
+        except (OSError, ValueError, CloudCLIError, KeyError, IndexError, TypeError, OverflowError, RecursionError):
+            reason = "local_runtime_evidence_unavailable"
+        else:
+            break
+        wait = min(1, deadline - time.monotonic())
+        if wait <= 0:
+            print("unverified", reason)
+            return 1
+        time.sleep(wait)
+    if args.write:
+        try:
+            _save(binding.path, metadata)
+        except FileExistsError:
+            print("unverified binding_already_exists")
+            return 1
+        except _Unverified as error:
+            print("unverified", str(error))
+            return 1
+        except OSError:
+            print("unverified binding_write_unavailable")
+            return 1
+    print("verified codex_chatgpt_workspace_plan_model_bucket", "saved" if args.write else "read_only")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

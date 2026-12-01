@@ -1,4 +1,4 @@
-"""Command-line entry point for the read-only MVP."""
+"""Command-line entry point for observation and opt-in exact-session resume."""
 import argparse
 from dataclasses import asdict
 from datetime import UTC, datetime
@@ -15,9 +15,11 @@ from zoneinfo import ZoneInfo
 from .auth import interactive_login, save_token, user_credential
 from .cloudcli import CloudCLIClient, CloudCLIError
 from .config import CONFIG_PATH, ConfigError, credential, load
-from .notify import deliver_due, log_notice
+from .notify import NoticeDeliveryUnknown, deliver_due, log_notice, queue_notice, send_wechat
 from .providers.base import provider_capability
+from .providers.binding import CodexBinding
 from .providers.codex import CodexAdapter
+from .providers.recovery import CodexRecovery
 from .scheduler import Scheduler, cancel_task
 from .state import StateError, StateStore
 
@@ -30,23 +32,32 @@ def _parser():
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("login", help="交互登录本机 CloudCLI，将 JWT 保存在私有文件")
     run = commands.add_parser("run", help="观察会话和额度")
-    run.add_argument("--mode", choices=("observe", "dry-run"))
+    run.add_argument("--mode", choices=("observe", "dry-run", "resume"))
     run.add_argument("--once", action="store_true", help="只运行一次观察循环")
     commands.add_parser("status", help="读取本地状态").add_argument("--json", action="store_true")
     commands.add_parser("cancel", help="取消本地候选").add_argument("task_id")
     commands.add_parser("check", help="检查只读连接和配置").add_argument(
         "--quota", action="store_true", help="执行一次真实的 Codex 只读查询",
     )
+    commands.add_parser("notify-test", help="通过既有微信 Hook 发送一条明确标记的测试消息")
     return parser
 
 
-def _adapter(config):
+def _binding(config):
+    return CodexBinding(
+        Path(config.codex_binding_file).expanduser(), Path(config.codex_auth_file).expanduser(),
+        config.codex_executable, cloudcli_url=config.cloudcli_url,
+    )
+
+
+def _adapter(config, binding=None):
     return CodexAdapter(
         executable=config.codex_executable,
         auth_file=Path(config.codex_auth_file).expanduser(),
         timeout=config.quota_timeout,
         freshness=config.quota_freshness,
         model_buckets=config.codex_model_buckets,
+        binding=binding,
     )
 
 
@@ -124,23 +135,30 @@ def _label(value):
     return "".join(char for char in value if char.isprintable())[:120]
 
 
-def _observe(config, store, once):
+def _observe(config, store, once, mode):
+    allowed = frozenset(config.resume_session_ids)
+    if mode == "resume" and not allowed:
+        raise ConfigError("resume_requires_explicit_session_ids")
     stop = Event()
     old_handlers = {sig: signal.signal(sig, lambda *_: stop.set()) for sig in (signal.SIGINT, signal.SIGTERM)}
     client = _client(config)
+    binding = _binding(config)
+    recovery = CodexRecovery(client, Path(config.codex_auth_file).expanduser(), binding)
+    scheduler = Scheduler(
+        store, config, {"codex": _adapter(config, binding)}, recovery.session,
+        manual_review=(lambda session: session.app_id in allowed) if mode == "resume" else None,
+    )
+    live_notice = mode == "resume" and config.wechat_enabled
 
-    def session_state(app_id):
-        try:
-            return client.session_state(app_id)
-        except CloudCLIError:
-            return None
+    def send_notice(content):
+        return send_wechat("CloudCLIAutoResume", content)
 
-    scheduler = Scheduler(store, config, {"codex": _adapter(config)}, session_state)
     previous_error = None
     try:
         with store.daemon_lock():
             scheduler.recover_simulated_claims()
             while not stop.is_set():
+                observed = False
                 try:
                     batch = client.poll(store.read()["cursors"])
                 except CloudCLIError as error:
@@ -150,13 +168,27 @@ def _observe(config, store, once):
                     previous_error = reason
                     with store.edit() as state:
                         state["discovery"]["connection"] = reason
+                        if live_notice and error.status in {401, 403} and not state["discovery"].get("auth_alert"):
+                            state["discovery"]["auth_alert"] = True
+                            queue_notice(state, "cloudcli_auth", "authentication", time.time(), 0)
                 else:
                     previous_error = None
-                    scheduler.record_observations(batch)
+                    scheduler.record_observations(recovery.enrich(batch))
+                    observed = True
+                scheduler.confirm_dispatches(recovery.confirm)
                 scheduler.tick()
-                scheduler.refresh_unbound("codex")
-                deliver_due(store, log_notice, time.time(), config.notification_attempts,
-                            config.notification_retry, config.timezone)
+                if mode == "resume" and observed and not stop.is_set():
+                    scheduler.dispatch_next(
+                        lambda session: session.app_id in allowed,
+                        lambda session, content: client.send_resume(
+                            session, content, verify_turn=recovery.verify_turn,
+                        ).status,
+                    )
+                elif mode != "resume":
+                    scheduler.refresh_unbound("codex")
+                deliver_due(store, send_notice if live_notice else log_notice, time.time(),
+                            config.notification_attempts, config.notification_retry,
+                            config.timezone, live=live_notice)
                 if once:
                     break
                 stop.wait(config.poll_interval)
@@ -180,7 +212,7 @@ def _check(config, store, query_quota):
     result = {"mode": config.mode, "state": "readable",
               "cloudcli": cloud, "codex_cli_available": shutil.which(config.codex_executable) is not None}
     if query_quota:
-        result["codex"] = asdict(_adapter(config).read_quota(None))
+        result["codex"] = asdict(_adapter(config, _binding(config)).read_quota(None))
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 
@@ -190,6 +222,15 @@ def main(argv=None):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     try:
         config = load(args.config or CONFIG_PATH, required=args.config is not None)
+        if args.command == "notify-test":
+            when = _display_time(time.time(), ZoneInfo("Asia/Shanghai"))
+            message = (f"CloudCLIAutoResume 真实投递测试\n{when}\n"
+                       "Provider：Codex，模型：验收样本\n"
+                       "额度类型：合成样本，受影响任务：0，等待：0，成功：0，失败：0\n"
+                       "状态：仅验证通知通道，无实际额度中断或恢复。")
+            delivered = send_wechat("CloudCLIAutoResume 测试", message)
+            print("微信测试已由服务接收。" if delivered else "现有 Hook 已关闭微信通知。")
+            return 0 if delivered else 1
         if args.command == "login":
             client = CloudCLIClient(config.cloudcli_url, timeout=config.cloudcli_timeout)
             try:
@@ -210,8 +251,8 @@ def main(argv=None):
             print("已取消本地等待任务。")
         else:
             LOG.info("观察程序启动 [%s]", args.mode or config.mode)
-            _observe(config, store, args.once)
-    except (CloudCLIError, ConfigError, StateError) as error:
+            _observe(config, store, args.once, args.mode or config.mode)
+    except (CloudCLIError, ConfigError, NoticeDeliveryUnknown, StateError) as error:
         LOG.error("操作暂停 [%s]", error)
         return 2
     except (KeyError, TypeError, ValueError, OverflowError):
