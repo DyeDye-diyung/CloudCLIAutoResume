@@ -15,22 +15,22 @@
 
 ## 认证与计量范围
 
-JWT 通过真实原生发现、发送及历史查询。真实 App Server 的额度响应包含可与探针认证文件对应的工作区，计划和 `codex` 桶也相符。已将生产 CloudCLI 的活动 app ID 精确关联到 rollout，创建者账号和用户、`model_provider=openai`、模型和额度桶均取得同源证据。创建者信息描述线程创建身份。当前沙箱看不到实际 PM2 宿主 Codex 子进程，仍无法验证实际运行的认证覆盖项。本轮绑定命令返回 `unverified local_runtime_evidence_unavailable`，**生产计量范围保持未绑定**。
+JWT 已通过真实 CloudCLI 会话发现、发送及历史查询。CloudCLI 活动会话的 app ID 可精确关联到原 rollout，线程创建身份、`model_provider=openai`、模型和额度桶均取得同源证据。宿主 Codex 子进程的认证信息须在 SSH 环境核验。
 
-宿主验证只检查指定活动隔离会话的子进程、认证来源、实际工作区和计划、模型及额度桶。绑定范围限定到已验证的项目和模型。CloudCLI 进程重建、运行配置、模型路径、账户或计费范围变更会使相应绑定失效。当前宿主绑定仅针对已观测的 `codex` 桶，模型专项桶逻辑有模拟验收，新增实际桶需要补证。
+**宿主计量绑定已通过。** 2026 年 12 月 2 日，用户以 `research` 经 SSH 对 `AutoResume-Test-01` 执行核验，返回 `verified codex_chatgpt_workspace_plan_model_bucket saved`。该次核验将 PM2 CloudCLI 服务实际启动的 Codex 子进程和精确轮次，与额度探针的认证来源、ChatGPT 工作区、订阅计划及额度桶相互印证。已只读确认仓库外绑定文件的权限为 `0600`，覆盖 CloudCLIAutoResume 项目、`gpt-6.1-terra` 和 `codex` 桶。模型专项桶已通过模拟验收，扩大实际范围前需要补证。CloudCLI 进程重建、相关配置、运行时、账户或计费范围变更时需要重新核验。
 
 首次 SSH 尝试返回 `unverified exact_foreground_codex_run_required`。隔离会话实际执行了 `sleep 15` 并正常结束。首条可用的额度记录距该轮结束约 1.4 秒。旧核验器在读取该记录后还要求额度查询完成时原子进程仍在运行，后续发现会话空闲时也会覆盖此前的诊断，因此无法追溯首次尝试的具体失败点。
 
-修复后，核验器在轮次运行时采集精确的子进程和轮次证据，并允许在同一轮正常结束后确认额度桶。保存前再次核对会话、轮次、服务进程和配置。9 项绑定测试通过，已用实际结束的隔离轮次只读确认 `codex` 桶。宿主进程与额度探针的完整绑定仍待重新执行下方命令验证。
+修复后，核验器在轮次运行时采集精确的子进程和轮次证据，同一轮正常结束后仍可确认额度桶。保存前再次核对会话、轮次、服务进程和配置。9 项绑定回归测试通过，实际结束的隔离轮次也通过了 `codex` 桶的只读核对。
 
-下一步以 `research` 通过 SSH 启动一次核验。将隔离会话的 app ID 传给 `--app-id`，保持 `AutoResume-Test-01` 使用原设定。
+绑定失效后，以 `research` 通过 SSH 复核。由操作者先移走旧文件，将隔离会话的 app ID 传给 `--app-id`，保持 `AutoResume-Test-01` 使用原设定。
 
 ```bash
 cd ~/workspace/projects/CloudCLIAutoResume
 .venv/bin/python -m cloudcli_autoresume.providers.binding --service-pid "$(pm2 pid cloudcli-ui)" --app-id '<隔离会话 app ID>' --wait-seconds 60 --write
 ```
 
-命令等待时，在这一个隔离会话发送“执行一次 `sleep 15` 后只回复 `BINDING-CHECK`，不要修改文件或访问网络”，以便采集活进程证据。命令只输出固定核验结论。验证通过输出 `verified codex_chatgpt_workspace_plan_model_bucket saved`，并写入仓库外的 `0600` 文件。已有绑定需要重新验证时，先由操作者移走旧文件。完成后告知结果即可。
+命令等待时，在这一个隔离会话发送“执行一次 `sleep 15` 后只回复 `BINDING-CHECK`，不要修改文件或访问网络”，以便采集活进程证据。命令只输出固定核验结论。验证通过时写入仓库外的 `0600` 文件。
 
 ## 本地回归和微信
 
@@ -44,4 +44,4 @@ cd ~/workspace/projects/CloudCLIAutoResume
 
 本阶段基线在 GitAutomation 授权的 `dev/phase-3-resume` 分支同步，远端状态以交付的 `--verify` 回执为准。 [GitHub 开发分支](https://github.com/DyeDye-diyung/CloudCLIAutoResume/tree/dev/phase-3-resume)
 
-第四阶段在宿主计量核验通过后，先填一个实际允许列表和模型桶，用现有 PM2 进行最小前台等效启动及停机验收，再观察自然额度中断。验证状态恢复和真实通知后再做正式发布与全局能力登记。
+第三阶段开发和验收完成。第四阶段经用户授权后，填入获准会话的允许列表与已验证的模型桶，用现有 PM2 验证启动及停机，再观察自然额度中断，验收复查、原会话恢复及业务通知。完成这些验收后再做正式发布与全局能力登记。
