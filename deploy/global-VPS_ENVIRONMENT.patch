@@ -1,0 +1,20 @@
+--- a/VPS_ENVIRONMENT.md
++++ b/VPS_ENVIRONMENT.md
+@@ -338,2 +338,17 @@
+ 长任务可能受模型额度、会话中断或进程重启影响；额度恢复不保证已终止任务自动恢复。应通过项目已有进度文档和状态机制核对实际完成情况后接续；需要重新发起对话时，在对应项目发送“继续开发”即可请求恢复，仍受原授权和审批边界约束。普通开发的自动提交推送通道为GitAutomation（见本文“全局 GitAutomation”）；不新增未经批准的常驻续跑服务。
++
++### 5.3.1 CloudCLI 自动恢复
++
++项目目录为 `/home/research/workspace/projects/CloudCLIAutoResume`，由 `research` 通过现有 PM2 管理单实例 `cloudcli-autoresume`。启动和运行参数以仓库的 `ecosystem.config.cjs` 为准。当前恢复能力限已核验的 Codex / ChatGPT 单订阅账号，跨项目与模型共享 5 小时及周额度。侧车使用精确的 CloudCLI 和 Provider 会话映射，发送和实际运行分开核验，并复用现有 Codex Hook 的 Go-WXPush。其他 Provider 仅观察。
++
++```bash
++cd ~/workspace/projects/CloudCLIAutoResume
++pm2 start ecosystem.config.cjs --only cloudcli-autoresume --env auto
++pm2 stop cloudcli-autoresume
++pm2 restart cloudcli-autoresume
++pm2 status cloudcli-autoresume
++.venv/bin/python -m cloudcli_autoresume status
++```
++
++私有配置和认证在 `~/.config/cloudcli-autoresume/`，队列和滚动日志在 `~/.local/state/cloudcli-autoresume/`。登录过期时以 `research` 执行 `.venv/bin/python -m cloudcli_autoresume login` 后重启侧车。宿主计量校验失败时按项目 README 复核。用 `pm2 restart ecosystem.config.cjs --only cloudcli-autoresume --env observe` 保留观察并暂停自动发送。需要开机保留相应服务模式时执行 `pm2 save`，由 `pm2-research.service` 恢复。
+ 

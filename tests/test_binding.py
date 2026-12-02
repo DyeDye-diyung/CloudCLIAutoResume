@@ -94,6 +94,48 @@ class CodexBindingTest(unittest.TestCase):
         self.assertIsNone(self.binding.check_quota({"rateLimits": self.response["rateLimits"]}))
         self.assertIsNone(self.binding.check_quota({**self.response, "rateLimitsByLimitId": {"other": {}}}))
 
+    def instance_binding(self):
+        files = [["resolver", [1, 2, 3, 4]]]
+        self.start_patch("binding._instance_facts", return_value=files)
+        self.metadata.update(version=2, instance_files=files)
+        self.metadata.pop("project")
+        self.metadata.pop("model")
+        self.attestation.write_text(json.dumps(self.metadata))
+
+    def test_instance_binding_shares_projects_and_models_only_with_matching_meter_and_origin(self):
+        self.instance_binding()
+        second_project = self.directory / "second"
+        second_project.mkdir()
+        facts = {"creator_matches": lambda *identity: identity == ("workspace-a", "user-a"),
+                 "turn_started_at": 1001, "reported_bucket": "codex", "reported_plan": "plus"}
+        first = self.binding.check("model-a", project_path=str(self.project), **facts)
+        self.assertIsNotNone(first)
+        self.assertEqual(first, self.binding.check("model-b", project_path=str(second_project), **facts))
+        for change in ({"reported_bucket": None}, {"reported_plan": "other"}, {"creator_matches": None}):
+            self.assertIsNone(self.binding.check("model-b", project_path=str(second_project), **(facts | change)))
+        (second_project / ".codex").mkdir()
+        (second_project / ".codex/config.toml").write_text('model_provider = "other"\n')
+        self.assertIsNone(self.binding.check("model-b", project_path=str(second_project), **facts))
+
+    def test_instance_boot_reuse_requires_same_service_and_runtime(self):
+        self.instance_binding()
+        pids = self.directory / ".pm2/pids"
+        pids.mkdir(parents=True)
+        (pids / "cloudcli-ui-1.pid").write_text("4\n")
+        self.start_patch("binding.Path.home", return_value=self.directory)
+        env = {"HOME": str(self.directory)}
+        launches = {4: ["new-boot", 4, 2, self.generation[3]]}
+
+        def service(pid, _):
+            if pid not in launches:
+                raise FileNotFoundError
+            return env, launches[pid]
+
+        self.start_patch("binding._service", side_effect=service)
+        self.assertEqual(self.binding.instance_status(), "verified")
+        launches[4] = ["new-boot", 4, 2, [0]]
+        self.assertEqual(self.binding.instance_status(), "binding_service_changed")
+
     def test_auth_user_change_inside_same_workspace_invalidates(self):
         self.write_auth("workspace-a", "user-b")
         self.assertIsNone(self.check())

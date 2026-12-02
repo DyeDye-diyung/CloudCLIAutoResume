@@ -151,7 +151,7 @@ class CodexProbeTest(unittest.TestCase):
         (self.directory / "scenario").write_text(scenario)
         snapshot = CodexAdapter(
             str(self.fake), self.auth_file, timeout=timeout,
-            model_buckets={"model-other": ("codex-other",)}, clock=lambda: 1234,
+            clock=lambda: 1234,
         ).read_quota(AccountScope("codex", "local-label", "chatgpt"))
         self.assertNotIn("secret", json.dumps(asdict(snapshot)))
         self.assertNotIn("fake-account-ref", repr(snapshot))
@@ -175,7 +175,7 @@ class CodexProbeTest(unittest.TestCase):
             [(w.bucket_id, w.duration_minutes, w.used_percent, w.resets_at) for w in snapshot.windows],
             [("codex", 300, 40, 6000), ("codex", 10080, 56, 9500), ("codex-other", 60, 87, 1300)],
         )
-        self.assertEqual(snapshot.windows[-1].applies_to, ("model-other",))
+        self.assertTrue(all(not window.applies_to for window in snapshot.windows))
         self.assertEqual(snapshot.windows[-1].reached_type, "workspace_member_usage_limit_reached")
 
     def test_auth_and_rate_limit_failures_are_redacted(self):
@@ -243,9 +243,7 @@ class CodexDecisionTest(unittest.TestCase):
         self.primary = QuotaWindow("codex", "primary", "five_hour", 300, 100, resets_at=1200)
         self.secondary = QuotaWindow("codex", "secondary", "weekly", 10080, 100, resets_at=5600)
         self.snapshot = QuotaSnapshot("codex", self.scope, 1000, "available", (self.primary, self.secondary))
-        self.adapter = CodexAdapter(
-            model_buckets={"example-model": ("codex",)}, probe=lambda _: self.snapshot,
-        )
+        self.adapter = CodexAdapter(probe=lambda _: self.snapshot)
         self.event = RunEvent(
             self.session, "failed", 900, "run", "turn", True, "usageLimitExceeded",
             ("codex",), confirmed=True,
@@ -282,14 +280,23 @@ class CodexDecisionTest(unittest.TestCase):
         self.assertEqual(decision(weekly_blocked).next_check_at, 5600)
         self.assertEqual(decision(five_hour_blocked).next_check_at, 1200)
         self.assertEqual(decision(weekly_blocked).blocking_windows[0].kind, "weekly")
+        reported = replace(five_hour_blocked, windows=tuple(
+            replace(window, reached_type="rate_limit_reached") for window in five_hour_blocked.windows
+        ))
+        self.assertEqual(decision(reported).next_check_at, 1200)
+        self.assertEqual(tuple(w.kind for w in decision(reported).blocking_windows), ("five_hour",))
         recovered = replace(self.snapshot, windows=(
             replace(self.primary, used_percent=0), replace(self.secondary, used_percent=99),
         ))
         self.assertEqual(decision(recovered).status, "ready")
+        unclear = replace(recovered, windows=tuple(
+            replace(window, reached_type="rate_limit_reached") for window in recovered.windows
+        ))
+        self.assertEqual((decision(unclear).status, decision(unclear).next_check_at), ("wait", 1200))
         self.assertEqual(decision(replace(recovered, scope=None)).reason, "quota_scope_unverified")
         self.assertEqual(decision(recovered, now=1121).reason, "quota_snapshot_stale")
         self.assertEqual(decision(replace(recovered, windows=(self.primary,))).reason, "quota_windows_incomplete")
-        self.assertEqual(decision(recovered, session=replace(self.session, model="other")).reason, "model_bucket_unverified")
+        self.assertEqual(decision(recovered, session=replace(self.session, model="other")).status, "ready")
         self.assertEqual(
             decision(replace(recovered, reason="ordinary_usage_unverified")).status,
             "unknown",
@@ -298,18 +305,31 @@ class CodexDecisionTest(unittest.TestCase):
         self.assertEqual(decision(unknown_reset).status, "wait")
         self.assertIsNone(decision(unknown_reset).next_check_at)
 
-    def test_model_bucket_participates_in_readiness(self):
-        adapter = CodexAdapter(model_buckets={"example-model": ("codex", "model-only")})
+    def test_distinct_quota_scope_cannot_release_the_shared_account(self):
         general = replace(self.snapshot, windows=(
             replace(self.primary, used_percent=0), replace(self.secondary, used_percent=0),
         ))
-        model_window = QuotaWindow("model-only", "primary", "rolling", 60, 100, resets_at=4400)
-        indication = replace(self.interruption, bucket_ids=("model-only",))
-        decision = adapter.decide_readiness(
-            indication, replace(general, windows=(*general.windows, model_window)), self.session, 1000,
+        distinct = QuotaWindow("other-meter", "primary", "rolling", 60, 0, resets_at=4400)
+        unknown = self.adapter.decide_readiness(
+            self.interruption, replace(general, windows=(*general.windows, distinct)), self.session, 1000,
         )
-        self.assertEqual(decision.next_check_at, 4400)
-        self.assertEqual(decision.blocking_windows, (model_window,))
+        self.assertEqual((unknown.status, unknown.reason), ("unknown", "quota_meter_unverified"))
+        decision = self.adapter.decide_readiness(
+            replace(self.interruption, bucket_ids=("other-meter",)), general, self.session, 1000,
+        )
+        self.assertEqual((decision.status, decision.reason), ("attention", "quota_interruption_scope_unverified"))
+
+    def test_another_provider_or_meter_cannot_share_codex_quota(self):
+        for other in (AccountScope("gemini", self.scope.account_ref, "chatgpt"),
+                      AccountScope("codex", self.scope.account_ref, "api")):
+            with self.subTest(scope=other):
+                self.assertEqual(self.adapter.read_quota(other).status, "unsupported")
+                self.assertEqual(
+                    self.adapter.decide_readiness(
+                        self.interruption, replace(self.snapshot, scope=other),
+                        replace(self.session, scope=other, provider=other.provider), 1000,
+                    ).reason, "quota_scope_unverified",
+                )
 
     def test_temporary_retry_requires_a_new_same_scope_read(self):
         interruption = self.adapter.classify_terminal(
@@ -327,12 +347,13 @@ class CodexDecisionTest(unittest.TestCase):
         unknown_bucket = replace(interruption, bucket_ids=())
         self.assertEqual(
             self.adapter.decide_readiness(unknown_bucket, replace(self.snapshot, observed_at=1100),
-                                          self.session, 1100).reason,
-            "temporary_rate_limit_bucket_unverified",
+                                          self.session, 1100).status, "wait",
         )
 
     def test_resume_requires_a_supported_explicit_permission_mode_and_settings(self):
-        self.assertEqual(self.adapter.validate_resume(self.session).status, "ready")
+        for effort in ("high", "medium", "low"):
+            with self.subTest(effort=effort):
+                self.assertEqual(self.adapter.validate_resume(replace(self.session, effort=effort)).status, "ready")
         for changes in (
             {"provider_id": None}, {"settings_verified": False},
             {"permission_mode": "default"}, {"permission_mode": "unexpected"},
@@ -342,6 +363,10 @@ class CodexDecisionTest(unittest.TestCase):
                 self.assertEqual(
                     self.adapter.validate_resume(replace(self.session, **changes)).status, "attention",
                 )
+        missing_effort = replace(self.session, effort=None)
+        self.assertEqual(self.adapter.validate_resume(missing_effort).reason, "original_effort_unverified")
+        mismatched = replace(self.session, settings_verified=False, settings_reason="original_effort_mismatch")
+        self.assertEqual(self.adapter.validate_resume(mismatched).reason, "original_effort_mismatch")
 
 
 if __name__ == "__main__":

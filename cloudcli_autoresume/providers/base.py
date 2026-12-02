@@ -63,6 +63,7 @@ class Session:
     archived: bool | None = None
     background_active: bool | None = None
     settings_verified: bool = False
+    settings_reason: str | None = None
 
 
 @dataclass(frozen=True)

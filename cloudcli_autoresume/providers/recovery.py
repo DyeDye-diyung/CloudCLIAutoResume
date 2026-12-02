@@ -3,7 +3,7 @@ from dataclasses import replace
 from pathlib import Path
 import time
 
-from ..cloudcli import CloudCLIError
+from ..cloudcli import CloudCLIError, _RESUME_PERMISSIONS
 from .rollout import CodexRollout
 
 
@@ -26,28 +26,43 @@ class CodexRecovery:
         return self._session_with_turn(session, turn) if turn else session
 
     def _session_with_turn(self, session, turn):
+        scope = self._scope(session, turn)
+        policy = turn.sandbox_policy
+        observed_mode = next((
+            mode for mode, proof in _RESUME_PERMISSIONS.items()
+            if isinstance(policy, dict) and proof == (policy.get("type"), turn.approval_policy)
+        ), None)
+        reason = turn.runtime_issue()
+        if reason is None:
+            if session.model != turn.model:
+                reason = "resume_model_selection_changed"
+            elif session.effort != turn.effort:
+                reason = "resume_effort_selection_changed"
+            elif observed_mode is None or session.permission_mode != observed_mode:
+                reason = "resume_permission_selection_unverified"
         return replace(
             session, latest_turn_id=turn.turn_id, latest_status=turn.status,
-            scope=self.binding.check(
-                session.model, project_path=session.project_path, turn_started_at=turn.started_at,
-                creator_matches=lambda account, user: self.rollout.creator_matches(session, account, user),
-            ),
+            model=turn.model, effort=turn.effort, permission_mode=observed_mode, scope=scope,
             effective_options=turn.effective_options or None,
-            settings_verified=bool(
-                session.model and session.effort and session.permission_mode
-                and session.model == turn.model and session.effort == turn.effort
-                and turn.effective_options
-            ),
+            settings_verified=reason is None, settings_reason=reason,
+        )
+
+    def _scope(self, session, turn):
+        return self.binding.check(
+            turn.model, project_path=session.project_path, turn_started_at=turn.started_at,
+            creator_matches=lambda account, user: self.rollout.creator_matches(session, account, user, cloudcli=True),
+            reported_bucket=turn.meter_bucket, reported_plan=turn.meter_plan,
         )
 
     def verify_turn(self, original):
         turn = self.rollout.latest(original)
         if (not turn or turn.turn_id != original.latest_turn_id or turn.status != "failed"
+                or turn.runtime_issue() is not None
                 or (turn.model, turn.effort, turn.effective_options) !=
                    (original.model, original.effort, original.effective_options)):
             return False
-        scoped = self._session_with_turn(original, turn)
-        return scoped.scope is not None and scoped.scope == original.scope
+        scope = self._scope(original, turn)
+        return scope is not None and scope == original.scope
 
     def enrich(self, batch):
         events = list(batch.events)
@@ -70,22 +85,27 @@ class CodexRecovery:
                 continue
             if not native or native.running is not False or native.background_active is not False:
                 continue
-            turn = self.rollout.latest(native)
-            if not turn or turn.status == "running":
-                continue
-            del self.awaiting_terminal[app_id]
             try:
                 prefix, started = event.run_id.split(":", 1)
                 run_at = int(started) / 1000
             except (ValueError, AttributeError):
+                del self.awaiting_terminal[app_id]
                 continue
             if (
-                prefix != "cloudcli" or not turn.error_code or turn.status != "failed"
-                or native.archived is not False or native.provider_id != event.session.provider_id
+                prefix != "cloudcli" or native.archived is not False
+                or native.app_id != app_id or native.provider != event.session.provider
+                or native.provider_id != event.session.provider_id
+                or native.project_id != event.session.project_id
                 or native.project_path != event.session.project_path
-                or not -2 <= turn.started_at - run_at <= 120
-                or turn.finished_at is None or not run_at <= turn.finished_at <= now + 2
             ):
+                del self.awaiting_terminal[app_id]
+                continue
+            turn = self.rollout.terminal_for_run(native, run_at, event.observed_at)
+            if not turn:
+                continue
+            del self.awaiting_terminal[app_id]
+            baseline = batch.cursors.get("baseline_ms", 0) / 1000
+            if turn.status != "failed" or not turn.error_code or not baseline < turn.finished_at:
                 continue
             enriched = self._session_with_turn(native, turn)
             events.append(replace(
@@ -100,17 +120,34 @@ class CodexRecovery:
             current = self.client.session_state(session.app_id)
         except CloudCLIError:
             return None
-        if not current or current.provider_id != session.provider_id or current.archived is not False:
+        if not current or current.archived is not False:
             return None
-        if (
-            current.project_path != session.project_path or current.provider != session.provider
-            or (current.model, current.effort, current.permission_mode) !=
-               (session.model, session.effort, session.permission_mode)
-        ):
+        for name in ("app_id", "provider_id", "provider", "project_id", "project_path"):
+            if getattr(current, name) != getattr(session, name):
+                return "resume_session_identity_mismatch"
+        turn = self.rollout.match_resume(session, session.latest_turn_id, sent_after, message)
+        if not turn:
             return None
-        turn = self.rollout.confirm(session, session.latest_turn_id, sent_after, message)
-        if not turn or (turn.model, turn.effort, turn.effective_options) != (
-            session.model, session.effort, session.effective_options,
-        ):
+        if turn.settings_issue:
+            return turn.settings_issue
+        if turn.model is not None and turn.model != session.model:
+            return "resume_model_mismatch"
+        if turn.effort is not None and turn.effort != session.effort:
+            return "resume_effort_mismatch"
+        issue = turn.runtime_issue()
+        if issue:
+            # Codex can emit the input event before the context arrives.
+            return issue if turn.work_started or turn.status != "running" else None
+        if turn.effective_options != session.effective_options:
+            return "resume_effective_options_mismatch"
+        for name in ("model", "effort", "permission_mode"):
+            if getattr(current, name) != getattr(session, name):
+                return f"resume_{name}_selection_mismatch"
+        if turn.status in ("failed", "cancelled"):
+            return f"resume_turn_{turn.status}"
+        if not turn.work_started:
             return None
+        scope = self._scope(current, turn)
+        if scope is None or scope != session.scope:
+            return "resume_account_scope_unverified" if turn.status == "completed" else None
         return turn.started_at

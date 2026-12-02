@@ -49,6 +49,14 @@ class Scheduler:
         self.session_state: Callable[[str], Session | None] = session_state
         self.clock = clock
         self.manual_review = manual_review
+        self.auto_since = None
+
+    def start_auto(self):
+        with self.store.edit() as state:
+            self.auto_since = state.setdefault("auto_since", self.clock())
+            for task in state["tasks"].values():
+                if task["status"] in {"waiting_quota", "ready"} and task["interrupted_at"] < self.auto_since:
+                    task.update(status="observed", reason="before_auto_activation", next_check_at=None)
 
     def record_observations(self, batch) -> None:
         with self.store.edit() as state:
@@ -75,6 +83,8 @@ class Scheduler:
 
         adapter = self.adapters.get(session.provider)
         if event.kind not in {"failed", "observed"}:
+            return
+        if self.auto_since is not None and event.observed_at < self.auto_since:
             return
         limit = adapter.classify_terminal(event) if adapter else None
         if limit is None:
@@ -132,22 +142,25 @@ class Scheduler:
         if (not adapter or not limit.confirmed or not limit.resumable
                 or not event.coverage_complete or not event.turn_id or not event.run_id):
             return False, limit.kind
-        if not session.scope or not session.provider_id or not session.project_path or not session.project_id:
-            return False, "identity_or_session_unverified"
         settings = adapter.validate_resume(session)
         if settings.status != "ready":
             return False, settings.reason
+        if not session.scope or not session.provider_id or not session.project_path or not session.project_id:
+            return False, "identity_or_session_unverified"
         return True, "quota_interruption_confirmed"
 
     def _attach_group(self, state, task, now) -> None:
         session = session_from_record(task["session"])
-        signature = [scope_key(session.provider, session.scope), sorted(task["interruption"]["bucket_ids"])]
+        signature = [scope_key(session.provider, session.scope), []]
         active_groups = {
             other["group_id"] for other in state["tasks"].values()
             if other["status"] == "waiting_quota" and other is not task
         }
+        active_groups.update(other["group_id"] for other in state["tasks"].values()
+                             if other["status"] == "needs_attention" and not other["check_count"]
+                             and state["notification_outbox"].get(other["group_id"], {}).get("pending"))
         group_id = next((key for key, row in state["quota_groups"].items()
-                         if row["signature"] == signature and key in active_groups), None)
+                         if row["signature"][0] == signature[0] and key in active_groups), None)
         kind = "affected_added" if group_id else "interrupted"
         if group_id is None:
             group_id = uuid4().hex
@@ -157,15 +170,22 @@ class Scheduler:
 
     def refresh_unbound(self, provider: str, *, force: bool = False) -> QuotaSnapshot | None:
         key = scope_key(provider, None)
-        previous = self.store.read()["snapshots"].get(key)
-        if not force and previous and previous["observed_at"] + self.config.idle_quota_interval > self.clock():
+        state = self.store.read()
+        recent = state["snapshots"].values()
+        if not force and any(item["provider"] == provider
+                             and item["observed_at"] + self.config.idle_quota_interval > self.clock()
+                             for item in recent):
+            return None
+        if not force and any(task["session"]["provider"] == provider and task["status"] == "waiting_quota"
+                             and task["resets_at"] is not None and task["next_check_at"] > self.clock()
+                             for task in state["tasks"].values()):
             return None
         snapshot = self.adapters[provider].read_quota(None)
         with self.store.edit() as state:
             state["snapshots"][key] = asdict(snapshot)
         return snapshot
 
-    def tick(self) -> None:
+    def tick(self, should_stop=None) -> None:
         now = self.clock()
         due = [
             task for task in self.store.read()["tasks"].values()
@@ -174,6 +194,8 @@ class Scheduler:
         # Read each account/meter at most once per due batch, even across buckets.
         readings = {}
         for task in sorted(due, key=lambda item: (item["next_check_at"], item["interrupted_at"])):
+            if should_stop is not None and should_stop():
+                return
             original = session_from_record(task["session"])
             if self.clock() >= task["retry_deadline_at"]:
                 self._update(task, attention="retry_deadline_reached")
@@ -186,6 +208,9 @@ class Scheduler:
             if session_action == "unknown":
                 self._update(task, retry="session_state_unverified")
                 continue
+            if session_action != "match":
+                self._update(task, attention=session_action)
+                continue
             key = scope_key(original.provider, original.scope)
             adapter = self.adapters[original.provider]
             if key not in readings:
@@ -194,7 +219,9 @@ class Scheduler:
             decision = adapter.decide_readiness(
                 Interruption(**task["interruption"]), snapshot, original, self.clock(),
             )
-            if (snapshot.provider != original.provider or not original.scope
+            if snapshot.provider == original.provider and snapshot.status == "auth_required":
+                self._update(task, attention="quota_authentication_required", snapshot=snapshot)
+            elif (snapshot.provider != original.provider or not original.scope
                     or snapshot.scope != original.scope):
                 self._update(task, retry="quota_scope_unverified")
             elif not 0 <= self.clock() - snapshot.observed_at < self.config.quota_freshness:
@@ -214,16 +241,20 @@ class Scheduler:
     def _reconcile(original: Session, current: Session | None) -> str:
         if current is None:
             return "unknown"
-        # Current metadata may be partial. Known differences invalidate the candidate.
-        if any(getattr(current, name) is not None and getattr(current, name) != getattr(original, name)
-               for name in COMPATIBLE_SETTINGS):
-            return "superseded"
         if current.archived is True or current.running is True or current.background_active is True:
             return "superseded"
         if current.latest_turn_id and current.latest_turn_id != original.latest_turn_id:
             return "superseded"
         if current.latest_status in {"completed", "cancelled", "approval"}:
             return "superseded"
+        for name in ("app_id", "provider", "project_id", "project_path", "provider_id"):
+            if getattr(current, name) is not None and getattr(current, name) != getattr(original, name):
+                return "superseded"
+        for name in ("model", "effort", "permission_mode", "effective_options", "scope"):
+            if getattr(current, name) is not None and getattr(current, name) != getattr(original, name):
+                return f"original_{name}_changed"
+        if current.latest_turn_id == original.latest_turn_id and current.settings_reason:
+            return current.settings_reason
         if (not current.settings_verified or current.latest_status != "failed"
                 or current.latest_turn_id != original.latest_turn_id or current.running is not False
                 or current.archived is not False or current.background_active is not False
@@ -267,8 +298,7 @@ class Scheduler:
                     saved.update(noticed_reset=reset, reset_noticed=True)
                 saved.update(
                     status="waiting_quota", reason="quota_still_limited", resets_at=reset, retry_count=0,
-                    next_check_at=min(reset + self.config.reset_buffer,
-                                      now + self.config.idle_quota_interval, saved["retry_deadline_at"]),
+                    next_check_at=min(reset + self.config.reset_buffer, saved["retry_deadline_at"]),
                 )
 
     def _defer(self, state, task, reason, now):
@@ -301,25 +331,32 @@ class Scheduler:
         """Persist one send attempt per launch interval before touching the transport."""
         now = self.clock()
         tasks = self.store.read()["tasks"].values()
-        if any(
-            not task.get("simulation") and (task["dispatch"] or {}).get(
+        cooling = {
+            scope_key(session.provider, session.scope)
+            for task in tasks if not task.get("simulation") and (task["dispatch"] or {}).get(
                 "claimed_at", float("-inf"),
             ) > now - self.config.launch_interval
-            for task in tasks
-        ):
-            return None
+            for session in (session_from_record(task["session"]),)
+        }
         for task in sorted(tasks, key=lambda row: row["interrupted_at"]):
             if task["status"] != "ready":
                 continue
+            if self.auto_since is not None and task["interrupted_at"] < self.auto_since:
+                continue
             original = session_from_record(task["session"])
+            if scope_key(original.provider, original.scope) in cooling:
+                continue
             if not eligible(original):
                 continue
             action = self._reconcile(original, self.session_state(original.app_id))
             if action == "superseded":
                 self._update(task, close="superseded")
                 continue
-            if action != "match":
+            if action == "unknown":
                 self._update(task, retry="session_state_unverified")
+                continue
+            if action != "match":
+                self._update(task, attention=action)
                 continue
             request_id = self._claim(task, original, simulation=False)
             if request_id is None:
@@ -333,6 +370,8 @@ class Scheduler:
         return None
 
     def _record_native_send(self, task_id, request_id, result):
+        reason = getattr(result, "reason", None)
+        result = getattr(result, "status", result)
         now = self.clock()
         with self.store.edit() as state:
             task = state["tasks"][task_id]
@@ -341,13 +380,13 @@ class Scheduler:
             if result == "conflict":
                 task.update(status="superseded", reason="native_session_busy", closed_at=now)
             elif result in {"rejected", "not_sent"}:
-                self._attention(state, task, f"native_{result}", now)
+                self._attention(state, task, reason or f"native_{result}", now)
             elif result == "accepted":
                 task.update(status="accepted", reason="native_awaiting_run_evidence")
             else:
                 task["reason"] = "native_outcome_uncertain"
 
-    def confirm_dispatches(self, confirm):
+    def confirm_dispatches(self, confirm, should_stop=None):
         """Resolve persisted sends, including after a process restart."""
         now = self.clock()
         pending = [
@@ -355,6 +394,8 @@ class Scheduler:
             if task["status"] in {"dispatching", "accepted"} and not task.get("simulation")
         ]
         for task in pending:
+            if should_stop is not None and should_stop():
+                return
             dispatch = task["dispatch"]
             try:
                 started_at = confirm(
@@ -365,7 +406,8 @@ class Scheduler:
                 started_at = None
             verified = (type(started_at) in (float, int) and
                         dispatch["claimed_at"] - 1 <= started_at <= now + 1)
-            if not verified and now < dispatch["deadline_at"]:
+            mismatch = started_at if isinstance(started_at, str) else None
+            if not verified and not mismatch and now < dispatch["deadline_at"]:
                 continue
             with self.store.edit() as state:
                 saved = state["tasks"].get(task["task_id"])
@@ -376,7 +418,7 @@ class Scheduler:
                                  resumed_at=started_at, closed_at=now)
                     queue_notice(state, saved["group_id"], "resumed", now, self.config.notification_delay)
                 else:
-                    self._attention(state, saved, "dispatch_outcome_uncertain", now)
+                    self._attention(state, saved, mismatch or "dispatch_outcome_uncertain", now)
 
     def simulate(self, task_id: str, fixture_sender: Callable[[Session, str], bool]) -> str | None:
         """Claim and submit to an injected in-memory sender. The CLI cannot reach this method."""
@@ -385,7 +427,7 @@ class Scheduler:
             return None
         original = session_from_record(task["session"])
         action = self._reconcile(original, self.session_state(original.app_id))
-        if action == "superseded":
+        if action not in {"match", "unknown"}:
             self._update(task, close="superseded")
             return None
         if action != "match":

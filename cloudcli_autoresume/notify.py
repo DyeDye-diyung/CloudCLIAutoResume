@@ -16,6 +16,8 @@ _NOTICE_TITLES = {
     "resumed": "已确认恢复",
     "needs_attention": "需要人工处理",
     "authentication": "CloudCLI 登录失效",
+    "binding": "Codex 计量绑定失效",
+    "quota_authentication": "Codex 额度认证失效",
 }
 _STATUS_TITLES = {
     "observed": "已观察",
@@ -86,6 +88,15 @@ def _summary(state, group_id, kinds, zone, now, *, live):
         return (f"{heading}｜CloudCLI 登录失效\n"
                 f"检测时间：{_format_time(now, zone)}\n"
                 "恢复已暂停。请在 VPS 运行 cloudcli_autoresume login 后重启观察。")
+    if kinds == ["binding"]:
+        reason = _field(state["discovery"].get("codex_instance_binding"))
+        return (f"{heading}｜Codex 计量绑定失效\n"
+                f"检测时间：{_format_time(now, zone)}\n"
+                f"状态：{reason}。Codex 保留观察。请在宿主重新核对实例绑定。")
+    if kinds == ["quota_authentication"]:
+        return (f"{heading}｜Codex 额度认证失效\n"
+                f"检测时间：{_format_time(now, zone)}\n"
+                "ChatGPT 额度查询未获授权。恢复已暂停，请在 VPS 检查 Codex 的 ChatGPT 登录，再运行 check --auto-ready。")
     tasks = [task for task in state["tasks"].values() if task.get("group_id") == group_id]
     sessions = [task["session"] for task in tasks]
     interruptions = [task["interruption"] for task in tasks]

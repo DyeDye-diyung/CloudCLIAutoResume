@@ -87,6 +87,34 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(set(pending["kinds"]), {"interrupted", "affected_added"})
         self.assertEqual(self.store.read()["cursors"], {"boundary": self.now})
 
+    def test_auto_starts_at_activation_and_recovers_new_targets_with_original_settings(self):
+        self.record(self.event(1))
+        self.scheduler.tick()
+        self.now += 1
+        self.scheduler.start_auto()
+        new = []
+        for index, effort in enumerate(("high", "medium", "low"), start=2):
+            event = self.event(index, index)
+            session = replace(event.session, model=f"model-{index}", effort=effort)
+            self.current[session.app_id] = session
+            new.append(replace(event, session=session))
+        self.record(*new)
+        self.scheduler = self.make_scheduler()
+        self.now += 1
+        self.scheduler.start_auto()
+        self.scheduler.tick()
+        self.assertEqual(self.tasks()[0]["reason"], "before_auto_activation")
+        self.assertEqual([row["status"] for row in self.tasks()[1:]], ["ready"] * 3)
+        self.assertEqual(self.provider.calls, [self.scope, self.scope])
+        self.assertEqual([(row["session"]["model"], row["session"]["effort"]) for row in self.tasks()[1:]],
+                         [(event.session.model, event.session.effort) for event in new])
+        sent = []
+        self.scheduler.dispatch_next(lambda _: True, lambda session, _: sent.append(session) or "accepted")
+        self.assertEqual(sent, [new[0].session])
+        self.scheduler.confirm_dispatches(lambda *_: "resume_effort_mismatch")
+        self.assertEqual(self.tasks()[1]["status"], "needs_attention")
+        self.assertEqual(self.tasks()[1]["reason"], "resume_effort_mismatch")
+
     def test_unknown_identity_incomplete_coverage_and_retry_not_candidates(self):
         e = self.event()
         others = (replace(self.event(2), coverage_complete=False),
@@ -136,6 +164,16 @@ class SchedulerTests(unittest.TestCase):
         self.now += 2
         self.scheduler.tick()
         self.assertEqual({task["reason"] for task in self.tasks()}, {"quota_scope_unverified"})
+
+    def test_launch_cooldown_is_independent_for_each_provider(self):
+        chatgpt = self.event(1)
+        other = self.event(2, scope=AccountScope("other", "local-1", "subscription"))
+        self.record(chatgpt, other)
+        self.scheduler.tick()
+        sent = []
+        for _ in range(2):
+            self.scheduler.dispatch_next(lambda _: True, lambda session, _msg: sent.append(session) or "accepted")
+        self.assertEqual(sent, [chatgpt.session, other.session])
 
     def test_backoff_attempt_budget_and_long_deadline(self):
         self.record(self.event())
@@ -291,7 +329,7 @@ class SchedulerTests(unittest.TestCase):
         def read(scope):
             return QuotaSnapshot("codex", scope, self.now, "available", windows, "fixture")
 
-        codex = CodexAdapter(model_buckets={"fixture-model": ("codex",)}, probe=read)
+        codex = CodexAdapter(probe=read)
 
         def reload():
             return Scheduler(StateStore(self.directory), self.config, {"codex": codex},

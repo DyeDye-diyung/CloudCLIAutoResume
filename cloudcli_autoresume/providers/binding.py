@@ -13,6 +13,7 @@ import re
 import secrets
 import shutil
 import stat
+import subprocess
 from tempfile import NamedTemporaryFile
 import tomllib
 import time
@@ -30,8 +31,10 @@ _THREAD_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _UNSUPPORTED_ENV = {
     "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "CODEX_AUTH_TOKEN",
     "OPENAI_BASE_URL", "CODEX_BASE_URL", "CHATGPT_BASE_URL",
-    "OPENAI_ORGANIZATION", "OPENAI_PROJECT", "CODEX_CONFIG",
+    "OPENAI_ORGANIZATION", "OPENAI_ORG_ID", "OPENAI_PROJECT", "OPENAI_PROJECT_ID",
+    "OPENAI_API_BASE", "AZURE_OPENAI_ENDPOINT", "AZURE_OPENAI_API_KEY", "CODEX_CONFIG",
     "CODEX_PROFILE", "CODEX_MODEL", "CODEX_MODEL_PROVIDER",
+    "NODE_OPTIONS", "NODE_PATH",
 }
 _UNSUPPORTED_CONFIG = {
     "model_provider", "model_providers", "openai_base_url", "chatgpt_base_url",
@@ -160,14 +163,14 @@ def _file_version(path: Path) -> list[int]:
     return [info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size]
 
 
-def _safe_config(root: Path, project: Path) -> None:
+def _safe_config(root: Path, project: Path | None) -> None:
     # Standard OpenAI ChatGPT file auth is the only verified path. Reject
     # extra configuration layers whose precedence could alter this selection.
     for path in (Path("/etc/codex"), root / "config.local.toml", root / "config.d",
                  root / "managed_config.toml", root / "requirements.toml"):
         if path.exists():
             raise _Unverified("runtime_config_layer_unverified")
-    for directory in (project, *project.parents):
+    for directory in (project, *project.parents) if project is not None else ():
         layer = directory / ".codex" / "config.toml"
         if layer.exists() and layer.resolve() != root / "config.toml":
             raise _Unverified("project_config_layer_unverified")
@@ -181,6 +184,67 @@ def _safe_config(root: Path, project: Path) -> None:
     settings = tomllib.loads(data.decode())
     if _UNSUPPORTED_CONFIG.intersection(settings) or settings.get("cli_auth_credentials_store") not in (None, "file"):
         raise _Unverified("runtime_config_override")
+
+
+_RESOLVER = Path("dist-server/server/modules/providers/list/codex/codex-cli.js")
+
+
+def _instance_environment(env: dict[str, str]) -> Path:
+    from ..cloudcli import _RESUME_SERVER_VERSION
+
+    entry = shutil.which("cloudcli", path=env.get("PATH", ""))
+    if not entry:
+        raise _Unverified("cloudcli_launch_unverified")
+    launcher = Path(entry).resolve(strict=True)
+    if launcher.parts[-5:] != ("dist-server", "server", "modules", "cli", "cli.js"):
+        raise _Unverified("cloudcli_launch_unverified")
+    package = launcher.parents[4]
+    with (package / "package.json").open(encoding="utf-8") as stream:
+        manifest = json.load(stream)
+    if (manifest.get("name"), manifest.get("version")) != ("@cloudcli-ai/cloudcli", _RESUME_SERVER_VERSION):
+        raise _Unverified("cloudcli_instance_version_unverified")
+    if os.path.lexists(package / ".env"):
+        raise _Unverified("cloudcli_environment_layer_unverified")
+    return package
+
+
+def _instance_facts(env: dict[str, str]) -> list:
+    from .codex import _ProbeFailure, _probe_binary
+
+    package = _instance_environment(env)
+    bundled = package / "node_modules/@openai/codex/bin/codex.js"
+    search = os.pathsep.join(item for item in env.get("PATH", "").split(os.pathsep)
+                             if item and Path(item).parts[-2:] != ("node_modules", ".bin"))
+    launcher = shutil.which("codex", path=search)
+    try:
+        binaries = [_probe_binary(str(bundled)).resolve(strict=True)]
+        if launcher:
+            binaries.append(_probe_binary(launcher).resolve(strict=True))
+    except _ProbeFailure:
+        raise _Unverified("cloudcli_codex_selection_unverified") from None
+    files = [package / _RESOLVER, package / _RESOLVER.with_name("codex-runtime.provider.js"),
+             package / "node_modules/@openai/codex-sdk/dist/index.js", *binaries]
+    return [[str(path), _file_version(path)] for path in files]
+
+
+def _verify_resolver(env: dict[str, str], pid: int, binary: Path) -> list:
+    facts = _instance_facts(env)
+    resolver = Path(facts[0][0]).as_uri()
+    safe_env = {key: value for key, value in env.items() if key in {"HOME", "PATH", "CODEX_HOME"}}
+    try:
+        result = subprocess.run(
+            [str(Path(f"/proc/{pid}/exe").resolve(strict=True)), "--input-type=module", "-e",
+             "const {resolveCodexCli} = await import(process.argv[1]);"
+             "process.stdout.write(resolveCodexCli()?.executablePath ?? '');", resolver],
+            env=safe_env, capture_output=True, check=True, timeout=8,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise _Unverified("cloudcli_codex_selection_unverified") from None
+    if not result.stdout or not Path(os.fsdecode(result.stdout)).samefile(binary):
+        raise _Unverified("cloudcli_codex_selection_unverified")
+    if _instance_facts(env) != facts:
+        raise _Unverified("cloudcli_runtime_files_changed")
+    return facts
 
 
 def _port(url: str) -> int:
@@ -240,33 +304,64 @@ def _quota_matches(response: dict, identity: tuple[str, str, str], bucket: str) 
 class CodexBinding:
     def __init__(
         self, path: Path, auth_file: Path, executable: str,
-        cloudcli_url: str = "http://127.0.0.1:3001",
+        cloudcli_url: str = "http://127.0.0.1:3001", *, instance_only: bool = False,
     ):
         self.path = Path(path).expanduser()
         self.auth_file = Path(auth_file).expanduser()
         self.executable = executable
         self.cloudcli_url = cloudcli_url
+        self.instance_only = instance_only
+
+    def _bound_service(self, metadata: dict, version: int) -> tuple[dict, list]:
+        original = metadata["service"]
+        port = _port(self.cloudcli_url)
+        try:
+            current = _service(original[1], port)
+            if current[1] == original:
+                return current
+        except (OSError, _Unverified):
+            if version == 1:
+                raise
+        if version == 2:
+            # PID numbers can be reused after a reboot. Accept only an owned
+            # CloudCLI listener started from the same verified installation.
+            for pid_file in (Path.home() / ".pm2/pids").glob("cloudcli-ui-*.pid"):
+                try:
+                    candidate = int(pid_file.read_text().strip())
+                    env, generation = _service(candidate, port)
+                except (OSError, ValueError, IndexError):
+                    continue
+                if generation[3] == original[3]:
+                    return env, generation
+        raise _Unverified("binding_service_changed")
 
     def _verify(self, metadata: dict) -> tuple[tuple[str, str, str], AccountScope]:
         from .codex import _ProbeFailure, _probe_binary
 
-        if metadata.get("version") != 1 or metadata.get("origin") != self.cloudcli_url:
+        version = metadata.get("version")
+        if type(version) is not int or version not in (1, 2) or metadata.get("origin") != self.cloudcli_url:
             raise _Unverified("binding_configuration_changed")
+        if self.instance_only and version != 2:
+            raise _Unverified("instance_binding_required")
         auth_file = self.auth_file.resolve(strict=True)
         root = auth_file.parent
         if auth_file.name != "auth.json" or str(root) != metadata["codex_home"]:
             raise _Unverified("binding_auth_source_changed")
-        project = Path(metadata["project"])
-        if not project.is_dir() or project != project.resolve():
-            raise _Unverified("binding_project_changed")
+        project = None
+        if version == 1:
+            project = Path(metadata["project"])
+            if not project.is_dir() or project != project.resolve():
+                raise _Unverified("binding_project_changed")
         _safe_config(root, project)
         config_file = root / "config.toml"
         config_version = _file_version(config_file) if config_file.exists() else None
         if config_version != metadata["config_version"]:
             raise _Unverified("binding_config_changed")
-        env, generation = _service(metadata["service"][1], _port(self.cloudcli_url))
-        if generation != metadata["service"] or _codex_home(env) != root:
+        env, _ = self._bound_service(metadata, version)
+        if _codex_home(env) != root:
             raise _Unverified("binding_service_changed")
+        if version == 2 and _instance_facts(env) != metadata["instance_files"]:
+            raise _Unverified("cloudcli_runtime_files_changed")
         try:
             binary = _probe_binary(self.executable).resolve(strict=True)
         except _ProbeFailure:
@@ -281,22 +376,74 @@ class CodexBinding:
             raise _Unverified("binding_scope_invalid")
         return identity, AccountScope("codex", ref, "chatgpt")
 
+    def instance_status(self) -> str:
+        try:
+            meta = _private_json(self.path)
+            if meta.get("version") != 2:
+                return "instance_binding_required"
+            self._verify(meta)
+            return "verified"
+        except _Unverified as error:
+            return str(error)
+        except FileNotFoundError:
+            return "instance_binding_or_service_missing"
+        except (OSError, ValueError, KeyError, IndexError, TypeError, RecursionError):
+            return "local_runtime_evidence_unavailable"
+
+    def instance_scope(self) -> AccountScope | None:
+        try:
+            meta = _private_json(self.path)
+            if meta.get("version") == 2:
+                return self._verify(meta)[1]
+        except (OSError, ValueError, KeyError, IndexError, TypeError, RecursionError):
+            pass
+        return None
+
     def check(
         self, model: str | None, *, project_path: str,
         creator_matches: Callable[[str, str], bool] | None = None,
         turn_started_at: float | None = None,
+        reported_bucket: str | None = None,
+        reported_plan: str | None = None,
     ) -> AccountScope | None:
         try:
             meta = _private_json(self.path)
-            if (model != meta["model"] or Path(project_path).resolve(strict=True) != Path(meta["project"])
+            project = Path(project_path).resolve(strict=True)
+            if (not project.is_dir() or not _CODEX_CLI.fullmatch(model or "")
                     or (turn_started_at is not None and turn_started_at < meta["captured_at"])):
                 return None
+            if meta.get("version") == 1 and (model != meta["model"] or project != Path(meta["project"])):
+                return None
             identity, scope = self._verify(meta)
+            if meta["version"] == 2:
+                if (creator_matches is None or turn_started_at is None or reported_bucket != meta["bucket"]
+                        or reported_plan != identity[2]):
+                    return None
+                _safe_config(self.auth_file.resolve(strict=True).parent, project)
             if creator_matches is None or creator_matches(identity[0], identity[1]):
                 return scope
         except (OSError, ValueError, KeyError, IndexError, TypeError, RecursionError):
             pass
         return None
+
+    def promote_instance(self) -> None:
+        """Extend a still-valid host observation, checking the shared account again."""
+        from .codex import _run_probe
+
+        meta = _private_json(self.path)
+        if meta.get("version") == 2:
+            self._verify(meta)
+            return
+        identity, _ = self._verify(meta)
+        env, generation = _service(meta["service"][1], _port(self.cloudcli_url))
+        if generation != meta["service"]:
+            raise _Unverified("binding_service_changed")
+        runtime_files = _verify_resolver(env, generation[1], Path(meta["binary"]))
+        if not _quota_matches(_run_probe(self.executable, self.auth_file, 8.0), identity, meta["bucket"]):
+            raise _Unverified("probe_workspace_plan_or_bucket_differs")
+        self._verify(meta)
+        promoted = {key: value for key, value in meta.items() if key not in {"project", "model"}}
+        _save(self.path, {**promoted, "version": 2, "instance_files": runtime_files}, replace_existing=True)
 
     def check_quota(self, response: dict) -> AccountScope | None:
         try:
@@ -521,26 +668,34 @@ def _capture(binding: CodexBinding, service_pid: int, app_id: str, deadline: flo
     }
 
 
-def _save(path: Path, metadata: dict) -> None:
+def _save(path: Path, metadata: dict, *, replace_existing: bool = False) -> None:
     if path.resolve().is_relative_to(Path(__file__).resolve().parents[2]):
         raise _Unverified("binding_must_be_outside_repository")
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with NamedTemporaryFile("w", dir=path.parent) as stream:
-        json.dump(metadata, stream)
-        stream.flush()
-        os.fsync(stream.fileno())
-        # A fresh validation can invalidate pending jobs. Preserve the old
-        # evidence if the operator has not removed it explicitly.
-        os.link(stream.name, path)
+    with NamedTemporaryFile("w", dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            json.dump(metadata, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+            if replace_existing:
+                os.replace(temporary, path)
+            else:
+                os.link(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def main(argv: list[str] | None = None) -> int:
     from ..cloudcli import CloudCLIError
     from .codex import _ProbeFailure
 
-    parser = argparse.ArgumentParser(description="Check one active CloudCLI Codex subscription meter.")
-    parser.add_argument("--service-pid", required=True, type=int)
-    parser.add_argument("--app-id", required=True)
+    parser = argparse.ArgumentParser(description="Verify the host's CloudCLI Codex subscription account.")
+    parser.add_argument("--service-pid", type=int)
+    parser.add_argument("--app-id")
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--promote-instance", action="store_true", help="Promote a still-valid saved host binding")
+    scope.add_argument("--instance", action="store_true", help="Capture a new instance binding")
     parser.add_argument("--cloudcli-url", default="http://127.0.0.1:3001")
     parser.add_argument("--binding", type=Path, default=DEFAULT_BINDING_FILE)
     parser.add_argument("--auth-file", type=Path, default=Path.home() / ".codex" / "auth.json")
@@ -551,11 +706,35 @@ def main(argv: list[str] | None = None) -> int:
     if not 0 <= args.wait_seconds <= 60:
         parser.error("--wait-seconds must be between 0 and 60")
     binding = CodexBinding(args.binding, args.auth_file, args.executable, args.cloudcli_url)
+    if args.promote_instance:
+        try:
+            binding.promote_instance()
+        except _Unverified as error:
+            print("unverified", str(error))
+            return 1
+        except _ProbeFailure as error:
+            print("unverified", error.reason)
+            return 1
+        except (OSError, ValueError, KeyError, IndexError, TypeError, RecursionError):
+            print("unverified local_runtime_evidence_unavailable")
+            return 1
+        print("verified codex_chatgpt_instance saved")
+        return 0
+    if args.service_pid is None or not args.app_id:
+        parser.error("live capture requires --service-pid and --app-id")
     deadline = time.monotonic() + args.wait_seconds
     evidence_failure = None
     while True:
         try:
             metadata = _capture(binding, args.service_pid, args.app_id, deadline)
+            if args.instance:
+                env, generation = _service(args.service_pid, _port(binding.cloudcli_url))
+                if generation != metadata["service"]:
+                    raise _Unverified("binding_service_changed")
+                runtime_files = _verify_resolver(env, args.service_pid, Path(metadata["binary"]))
+                metadata = {key: value for key, value in metadata.items() if key not in {"project", "model"}}
+                metadata["version"] = 2
+                metadata["instance_files"] = runtime_files
         except _WaitingForRun as error:
             reason = evidence_failure or str(error)
         except _Unverified as error:
@@ -573,7 +752,7 @@ def main(argv: list[str] | None = None) -> int:
         time.sleep(wait)
     if args.write:
         try:
-            _save(binding.path, metadata)
+            _save(binding.path, metadata, replace_existing=args.instance)
         except FileExistsError:
             print("unverified binding_already_exists")
             return 1
@@ -583,7 +762,8 @@ def main(argv: list[str] | None = None) -> int:
         except OSError:
             print("unverified binding_write_unavailable")
             return 1
-    print("verified codex_chatgpt_workspace_plan_model_bucket", "saved" if args.write else "read_only")
+    reason = "codex_chatgpt_instance" if args.instance else "codex_chatgpt_workspace_plan_model_bucket"
+    print("verified", reason, "saved" if args.write else "read_only")
     return 0
 
 

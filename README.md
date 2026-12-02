@@ -1,6 +1,6 @@
 # CloudCLIAutoResume
 
-面向 CloudCLI 的 Python 侧车。默认只读观察，使用 Codex App Server 额度和原会话的结构化 rollout 证据。显式同意的会话可在计量绑定成功后通过 CloudCLI 原生 WebSocket 续跑。
+面向 CloudCLI 的 Python 侧车。全局发现现有和新增项目及会话。默认只读观察。启用 `auto` 并通过宿主账户核验后，Codex 按同一 ChatGPT 订阅的共享额度排队，通过 CloudCLI 原生 WebSocket 恢复满足条件的原会话。
 
 ## 安装与运行
 
@@ -45,26 +45,43 @@ CloudCLI 1.37.11 签发 7 天 JWT。认证请求越过半程时服务端可通�
 
 缺少有效 JWT 时独立额度观察仍可运行。CloudCLI 1.37.11 的归一化事件由已知 Provider UUID 的结构化 rollout 补证。失败轮次、权限或计量证据不足时，任务保留为 `observed` 或转入人工处理。
 
-## 有范围的恢复与微信
+## 全局恢复与微信
 
-默认 `observe` 及 `dry-run` 只建立观察及队列。显式配置 `resume_session_ids`，并先取得本机的 `codex_binding_file` 后，可对这些会话启动前台恢复。
+`observe` 与 `dry-run` 只观察、查询额度和记录候选。`status --json` 的 `discovery` 与 `provider_summary` 分别显示发现统计和各 Provider 的绑定、额度、任务状态及原因。`auto` 对通过验证的 Codex 会话自动判断资格。第一次启动 `auto` 时记录边界，边界前的失败轮次只能观察。重启保留边界、有效等待队列及已发送任务的对账状态。
 
 ```bash
-python -m cloudcli_autoresume --config /path/to/local-config.json run --mode resume
+python -m cloudcli_autoresume run --mode observe --once
+python -m cloudcli_autoresume run --mode dry-run --once
+python -m cloudcli_autoresume status
+python -m cloudcli_autoresume check --auto-ready
 ```
 
-`resume_session_ids` 填真实 CloudCLI app 会话 ID，默认空列表。宿主校验可用 `python -m cloudcli_autoresume.providers.binding --help`，适用已有的隔离测试。只给验证过的模型填写 `codex_model_buckets`，例如隔离测试模型 `gpt-6.1-terra` 对应 `["codex"]`。首次绑定与变更后复核的步骤见 [第三阶段报告](PHASE3REPORT.md)。绑定状态保留在仓库外。当前测试范围覆盖 CloudCLI 1.37.11 和 Codex 0.166.0。
+宿主上可用 `python -m cloudcli_autoresume.providers.binding --promote-instance` 将仍有效的第三阶段绑定升级为实例绑定。已失效时，选择 `AutoResume-Test-01` 按[第三阶段宿主采集步骤](PHASE3REPORT.md)重新核对，并在命令增加 `--instance`。绑定状态保留在仓库外。同安装的 CloudCLI 重启可复用已验证的身份和运行时证据。运行时、认证、计费范围变化时暂停恢复并通知。不同项目或模型共用经验证的一个账户额度快照。服务商若报告无法确认的独立计量范围，相关任务转人工。Claude Code、OpenCode、Cursor 仅观测。当前 CloudCLI 未注册 Gemini 或 Antigravity。
 
-`resume_prompt` 可全局调整，程序会附上单次请求号用于事后关联。`launch_interval` 默认 30 秒，发送后会对共享范围的待办重新查询额度。`confirmation_timeout` 默认 120 秒。接纳与实际运行分开记录，发送结果不明确时等待证据，到期后提示人工。原生接口仍有最终预检与发送之间的竞争窗口。
+每个任务独立保存实际失败轮次的模型、推理等级、原权限及其它有效选项。恢复前复核双 ID、路径、活动状态、原参数、计量和所有阻塞窗口，发送时明确指定原模型、推理等级和权限。项目或 Provider 映射由 CloudCLI 根据精确 app ID 解析。候选与实际恢复使用相同资格条件。模型不可用或参数缺失、变化、恢复后无法确认时，保留状态并提示人工。第三阶段隔离模式 `resume` 仍可通过 `resume_session_ids` 指定测试会话。`auto` 无需填写此项。
 
-`resume` 下 `wechat_enabled` 允许使用现有微信 Hook 的开关及私有配置。单条测试命令为 `python -m cloudcli_autoresume notify-test`。
+`resume_prompt` 可全局调整，程序附上单次请求号用于对账。`launch_interval` 默认 30 秒，同一账户按间隔启动恢复，并在下一次发送前重查额度。`confirmation_timeout` 默认 120 秒。原生接纳后仍需匹配原线程的新运行轮次及原运行设置。发送结果不明确时只对账，超时提示人工。原生接口的最终预检与发送之间仍有竞争窗口。
+
+`auto` 和 `resume` 可通过 `wechat_enabled` 复用现有 Go-WXPush Hook。单条验证命令为 `python -m cloudcli_autoresume notify-test`。常规查询和普通会话结束无通知。
+
+## PM2 管理
+
+在 `research` 的 SSH 会话内，完成实例绑定和上述检查后，可启动单实例侧车。
+
+```bash
+pm2 start ecosystem.config.cjs --only cloudcli-autoresume --env auto
+pm2 status
+pm2 save
+```
+
+`pm2 save` 将当前进程清单交给现有 `pm2-research.service` 在开机时恢复。服务日志在 `~/.local/state/cloudcli-autoresume/service.log`，滚动保留 4 个最多 1 MiB 的文件。要临时停用发送并继续观察，用 `pm2 restart ecosystem.config.cjs --only cloudcli-autoresume --env observe`。完全停止用 `pm2 stop cloudcli-autoresume`。需要跨重启保留变更时再次执行 `pm2 save`。
 
 ## 配置与状态含义
 
 - `poll_interval` 默认 5 秒，用于轻量运行列表检查。项目与会话分页发现默认每 45 秒执行一次。短任务可能在轮询间完成。
 - `idle_quota_interval` 默认 900 秒。到期任务按账号和计量范围共享一批只读额度查询。实际重置时间来自服务商。`reset_buffer` 和重试参数只调节查询时机。
-- `codex_executable` 可指定安装的原生 Codex 二进制。识别到 OpenAI npm 包入口时，自动定位其 Linux 原生二进制。`codex_auth_file` 默认为 `~/.codex/auth.json`。额度探针结果默认标为会话身份待验证。`codex_model_buckets` 可登记已经验证的模型与桶映射，默认留空。
+- `codex_executable` 可指定安装的原生 Codex 二进制。识别到 OpenAI npm 包入口时，自动定位其 Linux 原生二进制。`codex_auth_file` 默认为 `~/.codex/auth.json`。历史配置里的 `codex_model_buckets` 已废弃，由宿主账号核验及本轮额度证据确定适用范围。
 - `observed` 表示已观察到中断或缺口，证据尚不完整。`waiting_quota` 等待可确认的额度。`ready` 是只读候选。`needs_attention` 需要人工核对。`accepted` 表示已观察到原生接纳，`resumed` 表示已有同线程新轮次的运行证据。
 - 常规查询和普通会话结束不触发通知。额度事件按窗口合并，观察模式使用本地日志，默认使用北京时间。
 
-[第三阶段报告](PHASE3REPORT.md) · [阶段 2.5 报告](PHASE_2_5_REPORT.md) · [第二阶段实现报告](PHASE_2_IMPLEMENTATION_REPORT.md) · [第二阶段测试报告](PHASE_2_TEST_REPORT.md) · [项目架构](ARCHITECTURE.md)
+[第四阶段报告](PHASE_4_REPORT.md) · [第三阶段报告](PHASE3REPORT.md) · [阶段 2.5 报告](PHASE_2_5_REPORT.md) · [第二阶段实现报告](PHASE_2_IMPLEMENTATION_REPORT.md) · [第二阶段测试报告](PHASE_2_TEST_REPORT.md) · [项目架构](ARCHITECTURE.md)

@@ -64,6 +64,24 @@ class NativeResumeTest(unittest.TestCase):
                 self.assertEqual(self.client.send_resume(self.session, "continue").status, "not_sent")
         self.socket.send.assert_not_called()
 
+    def test_native_options_keep_model_and_each_explicit_effort_without_fallback(self):
+        self.socket.recv.return_value = json.dumps({
+            "kind": "text", "sessionId": self.session.app_id, "provider": "codex", "seq": 1,
+        })
+        for effort in ("high", "medium", "low"):
+            with self.subTest(effort=effort):
+                session = replace(self.session, model=f"model-{effort}", effort=effort)
+                self.model.update(value=session.model, effort={"values": [{"value": effort}]})
+                self.client._session.return_value = session
+                self.assertEqual(self.client.send_resume(session, "continue").status, "accepted")
+                options = json.loads(self.socket.send.call_args.args[0])["options"]
+                self.assertEqual(options, {"model": session.model, "effort": effort, "permissionMode": "default"})
+        self.socket.send.reset_mock()
+        for changed in (replace(session, effort=None), replace(session, provider="gemini"),
+                        replace(session, model="unknown")):
+            self.assertEqual(self.client.send_resume(changed, "continue").status, "not_sent")
+        self.socket.send.assert_not_called()
+
     def test_fresh_preflight_rejects_invalid_permission_effort_and_version(self):
         invalid = replace(self.session, permission_mode="bypassPermissions")
         self.assertEqual(self.client.send_resume(invalid, "continue").status, "not_sent")

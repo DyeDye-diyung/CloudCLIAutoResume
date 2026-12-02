@@ -1,7 +1,8 @@
 {
   "enabled": true,
   "repository": "DyeDye-diyung/CloudCLIAutoResume",
-  "branch": "dev/phase-3-resume",
+  "branch": "dev/phase-4-production",
   "create_branch": true,
-  "allowed_branches": ["dev/phase-3-resume"]
+  "allowed_branches": ["dev/phase-3-resume", "dev/phase-4-production", "main"],
+  "allow_protected_branches": ["main"]
 }

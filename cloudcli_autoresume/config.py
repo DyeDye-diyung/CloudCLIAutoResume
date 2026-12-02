@@ -32,7 +32,6 @@ class Config:
     discovery_interval: float = 45
     codex_executable: str = "codex"
     codex_auth_file: str = "~/.codex/auth.json"
-    codex_model_buckets: dict[str, list[str]] = field(default_factory=dict)
     codex_binding_file: str = "~/.config/cloudcli-autoresume/codex-binding.json"
     resume_session_ids: list[str] = field(default_factory=list)
     resume_prompt: str = DEFAULT_RESUME_PROMPT
@@ -66,7 +65,12 @@ def load(path: Path, *, required: bool = False) -> Config:
         values = {}
     except (OSError, ValueError):
         raise ConfigError("config_unreadable") from None
-    if not isinstance(values, dict) or set(values) - {field.name for field in fields(Config)}:
+    if not isinstance(values, dict):
+        raise ConfigError("config_unknown_field")
+    # The previous release used a per-model quota mapping. Existing private
+    # configurations can still load, and binding now supplies the shared scope.
+    values.pop("codex_model_buckets", None)
+    if set(values) - {field.name for field in fields(Config)}:
         raise ConfigError("config_unknown_field")
     config = Config(**values)
     for field in fields(Config):
@@ -82,7 +86,7 @@ def load(path: Path, *, required: bool = False) -> Config:
             if (type(value) not in (int, float) or not math.isfinite(value) or value < minimum
                     or (integral and type(value) is not int)):
                 raise ConfigError(f"config_invalid_{field.name}")
-    if config.mode not in {"observe", "dry-run", "resume"}:
+    if config.mode not in {"observe", "dry-run", "auto", "resume"}:
         raise ConfigError("config_invalid_mode")
     if (not isinstance(config.resume_session_ids, list) or any(
             not isinstance(item, str) or not 1 <= len(item) <= 128
@@ -92,12 +96,6 @@ def load(path: Path, *, required: bool = False) -> Config:
         raise ConfigError("config_invalid_resume_session_ids")
     if len(config.resume_prompt) > 8000:
         raise ConfigError("config_invalid_resume_prompt")
-    if (not isinstance(config.codex_model_buckets, dict) or any(
-            not isinstance(model, str) or not model.strip() or not isinstance(buckets, list) or not buckets
-            or any(not isinstance(bucket, str) or not bucket.strip() for bucket in buckets)
-            for model, buckets in config.codex_model_buckets.items()
-    )):
-        raise ConfigError("config_invalid_codex_model_buckets")
     if config.retry_max < config.retry_base:
         raise ConfigError("config_invalid_retry_interval")
     try:

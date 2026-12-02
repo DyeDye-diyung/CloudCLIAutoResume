@@ -16,7 +16,7 @@ import stat
 import subprocess
 import tempfile
 import time
-from typing import Callable, Mapping
+from typing import Callable
 
 from .base import (
     AccountScope,
@@ -34,6 +34,7 @@ _AUTH_LIMIT = 128 * 1024
 _FRAME_LIMIT = 1024 * 1024
 _BUCKET_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _ROLLING_PERIODS = {300: "five_hour", 1440: "daily", 10080: "weekly"}
+_SHARED_CODEX_METER = "codex"
 _REQUIRED_CODEX_WINDOWS = {("primary", 300), ("secondary", 10080)}
 _BILLING_FLAGS = {
     "spend_control_reached",
@@ -307,9 +308,7 @@ def _positive_int(value: object, maximum: int) -> int | None:
     return value if type(value) is int and 0 < value <= maximum else None
 
 
-def _normalize_windows(
-    response: dict, model_buckets: Mapping[str, tuple[str, ...]]
-) -> tuple[tuple[QuotaWindow, ...], bool]:
+def _normalize_windows(response: dict) -> tuple[tuple[QuotaWindow, ...], bool]:
     buckets = {}
     invalid = False
     multi = response.get("rateLimitsByLimitId")
@@ -341,7 +340,6 @@ def _normalize_windows(
 
     windows = []
     for bucket_id, bucket in buckets.items():
-        applies_to = tuple(model for model, ids in model_buckets.items() if bucket_id in ids)
         reached_type = bucket.get("rateLimitReachedType")
         if bucket.get("spendControlReached") is True:
             reached_type = "spend_control_reached"
@@ -370,7 +368,6 @@ def _normalize_windows(
                 duration_minutes=duration,
                 used_percent=used_percent,
                 resets_at=resets_at,
-                applies_to=applies_to,
                 reached_type=reached_type,
             ))
         if not has_window:
@@ -385,7 +382,6 @@ class CodexAdapter:
         auth_file: Path | None = None,
         timeout: float = 8,
         freshness: float = 120,
-        model_buckets: Mapping[str, tuple[str, ...]] | None = None,
         clock: Callable[[], float] = time.time,
         probe: Callable[[AccountScope | None], QuotaSnapshot] | None = None,
         binding=None,
@@ -401,7 +397,6 @@ class CodexAdapter:
         ) / "auth.json"
         self.timeout = timeout
         self.freshness = freshness
-        self.model_buckets = dict(model_buckets or {})
         self.clock = clock
         self.probe = probe
         self.binding = binding
@@ -414,7 +409,7 @@ class CodexAdapter:
         )
 
     def read_quota(self, scope: AccountScope | None = None) -> QuotaSnapshot:
-        if scope is not None and scope.provider != "codex":
+        if scope is not None and (scope.provider != "codex" or scope.meter != "chatgpt" or not scope.account_ref):
             return QuotaSnapshot(
                 "codex", None, self.clock(), "unsupported", source=_SOURCE,
                 reason="quota_scope_unsupported",
@@ -424,7 +419,7 @@ class CodexAdapter:
         try:
             result = _run_probe(self.executable, self.auth_file, self.timeout)
             actual_scope = self.binding.check_quota(result) if scope is not None and self.binding is not None else None
-            windows, invalid = _normalize_windows(result, self.model_buckets)
+            windows, invalid = _normalize_windows(result)
             reason = None
             if invalid or not windows:
                 reason = "quota_data_incomplete"
@@ -479,15 +474,16 @@ class CodexAdapter:
             return Decision("unknown", "terminal_evidence_unverified")
         if interruption.kind in ("authentication", "billing"):
             return Decision("attention", interruption.kind)
-        if interruption.kind == "temporary_rate_limit" and interruption.retry_at is not None:
-            if now < interruption.retry_at:
-                return Decision("wait", "rate_limit_retry_pending", interruption.retry_at)
-        elif interruption.kind != "rolling_usage":
+        temporary = interruption.kind == "temporary_rate_limit"
+        if interruption.kind != "rolling_usage" and not (temporary and interruption.retry_at is not None):
             return Decision("unknown", "quota_interruption_unverified")
-        elif interruption.retry_at is not None and now < interruption.retry_at:
-            return Decision("wait", "quota_reset_pending", interruption.retry_at)
+        if any(bucket != _SHARED_CODEX_METER for bucket in interruption.bucket_ids):
+            return Decision("attention", "quota_interruption_scope_unverified")
+        if interruption.retry_at is not None and now < interruption.retry_at:
+            reason = "rate_limit_retry_pending" if temporary else "quota_reset_pending"
+            return Decision("wait", reason, interruption.retry_at)
 
-        if (session.scope is None or not session.scope.account_ref or not session.scope.meter
+        if (session.scope is None or not session.scope.account_ref or session.scope.meter != "chatgpt"
                 or session.provider != "codex" or session.scope.provider != "codex"
                 or snapshot.provider != "codex" or snapshot.scope != session.scope):
             return Decision("unknown", "quota_scope_unverified")
@@ -497,33 +493,23 @@ class CodexAdapter:
             return Decision("unknown", "quota_snapshot_unavailable")
         if not 0 <= now - snapshot.observed_at <= self.freshness:
             return Decision("unknown", "quota_snapshot_stale")
-        if (interruption.kind == "temporary_rate_limit"
-                and snapshot.observed_at < interruption.retry_at):
-            return Decision("unknown", "quota_snapshot_precedes_retry")
-        if interruption.kind == "temporary_rate_limit" and not interruption.bucket_ids:
-            return Decision("unknown", "temporary_rate_limit_bucket_unverified")
-        if (interruption.kind == "rolling_usage" and interruption.retry_at is not None
-                and snapshot.observed_at < interruption.retry_at):
-            return Decision("unknown", "quota_snapshot_precedes_reset")
+        if interruption.retry_at is not None and snapshot.observed_at < interruption.retry_at:
+            reason = "quota_snapshot_precedes_retry" if temporary else "quota_snapshot_precedes_reset"
+            return Decision("unknown", reason)
 
-        expected = set(self.model_buckets.get(session.model, ()))
-        if not expected or not set(interruption.bucket_ids) <= expected:
-            return Decision("unknown", "model_bucket_unverified")
-
-        windows = tuple(w for w in snapshot.windows if w.bucket_id in expected)
-        if {w.bucket_id for w in windows} != expected:
-            return Decision("unknown", "quota_buckets_incomplete")
-        keys = {(w.bucket_id, w.window_id) for w in windows}
+        # A distinct server-reported meter has no verified relationship to this
+        # subscription. The account's shared meter is never filtered by model.
+        windows = snapshot.windows
+        if any(w.bucket_id != _SHARED_CODEX_METER or w.applies_to for w in windows):
+            return Decision("unknown", "quota_meter_unverified")
+        keys = {w.window_id for w in windows}
         if len(keys) != len(windows):
             return Decision("unknown", "quota_windows_ambiguous")
-        if "codex" in expected and not _REQUIRED_CODEX_WINDOWS <= {
-            (w.window_id, w.duration_minutes) for w in windows if w.bucket_id == "codex"
-        }:
+        if not _REQUIRED_CODEX_WINDOWS <= {(w.window_id, w.duration_minutes) for w in windows}:
             return Decision("unknown", "quota_windows_incomplete")
         if any(
             w.used_percent is None or not 0 <= w.used_percent <= 100
             or w.duration_minutes is None or w.duration_minutes <= 0
-            or (w.applies_to and session.model not in w.applies_to)
             for w in windows
         ):
             return Decision("unknown", "quota_windows_incomplete")
@@ -532,10 +518,15 @@ class CodexAdapter:
             return Decision("attention", "quota_billing_limit")
         if any(w.reached_type == "unknown" for w in windows):
             return Decision("unknown", "quota_reached_type_unverified")
-        blocked = tuple(w for w in windows if w.used_percent >= 100 or w.reached_type is not None)
+        # The wire response reports reached type at meter level. Attribute it
+        # to the full windows when identifiable, so a clear weekly window does
+        # not postpone checking a blocked 5-hour window by several days.
+        full = tuple(w for w in windows if w.used_percent >= 100)
+        blocked = full or tuple(w for w in windows if w.reached_type is not None)
         if blocked:
             reset_known = all(w.resets_at is not None and w.resets_at > now for w in blocked)
-            reset_at = max(w.resets_at for w in blocked) if reset_known else None
+            select = max if full else min
+            reset_at = select(w.resets_at for w in blocked) if reset_known else None
             return Decision("wait", "quota_window_blocked", reset_at, blocked)
         if any(w.resets_at is None or not w.resets_at > now for w in windows):
             return Decision("unknown", "quota_window_reset_unverified")
@@ -551,10 +542,14 @@ class CodexAdapter:
             "acceptEdits": ("workspace-write", "never"),
             "bypassPermissions": ("danger-full-access", "never"),
         }
+        if not session.settings_verified:
+            return Decision("attention", session.settings_reason or "effective_settings_unverified")
+        if not session.model:
+            return Decision("attention", "original_model_unverified")
+        if session.effort not in _EFFORTS:
+            return Decision("attention", "original_effort_unverified")
         if session.permission_mode not in policies:
             return Decision("attention", "permission_mode_unsupported")
-        if not session.settings_verified or not session.model or session.effort not in _EFFORTS:
-            return Decision("attention", "effective_settings_unverified")
         sandbox, approval = policies[session.permission_mode]
         effective = session.effective_options or {}
         if "sandbox_policy" in effective:
