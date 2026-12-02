@@ -1,9 +1,0 @@
---- a/.codex/AGENTS.md
-+++ b/.codex/AGENTS.md
-@@ -446,2 +446,6 @@
- 9. 恢复仍遵守系统权限、重大节点审批和资源预算；不因续开发扩大授权。
-+
-+## 全局 CloudCLI 额度恢复
-+
-+`/home/research/workspace/projects/CloudCLIAutoResume` 提供一个由 `research` 运行的全局 PM2 侧车 `cloudcli-autoresume`。它自动发现 CloudCLI 的项目及会话。当前恢复能力限已核验的 Codex / ChatGPT 订阅账号，跨项目和模型共享该账号的额度窗口，恢复时保留原会话、模型、推理等级与权限，使用现有 Go-WXPush 通知。其他 Provider 或证据不足的会话仅观察。各项目直接复用侧车，无需另装 Hook、另建进程或登记 app ID。运行和排障见 VPS 环境说明的 CloudCLI 自动恢复小节。
- 

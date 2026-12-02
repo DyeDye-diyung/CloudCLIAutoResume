@@ -13,14 +13,14 @@
 | 场景 | 结果 |
 | --- | --- |
 | 本机全局 `observe`、`dry-run` | JWT、生产 HTTP 分页及运行事件订阅可用。采样为 8 个项目、33 个 Codex 会话、1 个运行会话。无符合条件的中断或历史待派发候选。新增项目和会话的发现通过隔离接口测试。 |
-| 查询真实额度 | 只读取得 `codex` 实际 300 分钟及 10,080 分钟窗口和服务端重置时刻。第三阶段 SSH 已验证实际工作区、订阅、进程和二进制。当前会话无法访问宿主 `/proc` 或更新私有配置，实例绑定尚待 SSH 升级。 |
+| 查询真实额度 | 只读取得 `codex` 实际 300 分钟及 10,080 分钟窗口和服务端重置时刻。宿主 SSH 已将第三阶段绑定升级为实例级。生产启用核验返回 `auto_ready: true`，确认 CloudCLI JWT、ChatGPT 账号范围及双窗口额度可用。 |
 | 原会话恢复 | 第三阶段已用合成失败触发真实隔离恢复，双 ID、模型、`low`、权限和上下文保留。第四阶段用现有真实 rollout 验证可读取扩充后的运行参数，新增模拟涵盖 `high`、`medium`、`low`、模型及 Provider 保真、历史边界、发送后参数变化与无可用模型。 |
 | 微信 | 第三阶段 Go-WXPush 已接收真实测试；第四阶段沿用该通道，使用模拟测试核对通知合并、异常及北京时间。 |
-| 进程及资源 | 已认证前台侧车接受 SIGTERM 后以 0 退出。空闲 11 秒样本 RSS 29,536 KiB，CPU 在采样分辨率内为 0%。`check --auto-ready` 含一次真实额度探针约 2.08 秒，累计 CPU 时间约 1.13 秒，峰值 RSS 158,340 KiB。核验门槛在仍使用第三阶段绑定时正确返回失败。 |
-| PM2 | 使用独立临时 PM2 目录验证了单实例 fork、关闭 watch、异常 SIGKILL 重启、保存进程清单和优雅停止。宿主现有 `pm2-research.service` 为 enabled、active，启动入口为 `pm2 resurrect`；`cloudcli-ui` online。生产侧车尚未注册，生产侧车资源和开机恢复仍待宿主部署后观察。 |
-| 自然额度耗尽 | 观察窗口内未发生。真实耗尽、刷新、原会话续跑及业务通知的完整链路留给正式运行后的自然验收。 |
+| 进程及资源 | 已认证前台侧车接受 SIGTERM 后以 0 退出。前台空闲样本 RSS 29,536 KiB。生产 PM2 样本为 RSS 27.7 MiB、CPU 0.1%。前台 `check --auto-ready` 含一次真实额度探针约 2.08 秒，峰值 RSS 158,340 KiB。 |
+| PM2 | 生产 `cloudcli-autoresume` 与 `cloudcli-ui` 均为 `online`，侧车为 `research` 用户的单实例 fork，watch 关闭，模式为 `auto`。已核验 PM2 保存清单含两项应用，并保留了侧车的 `auto`。`pm2-research.service` 为 enabled、active，实际开机恢复留待下次自然重启。异常重启和优雅停止已在独立临时 PM2 环境验证。 |
+| 自然额度耗尽 | 截至上线核验，队列中没有等待或恢复任务。真实耗尽、刷新、原会话续跑及业务通知的完整链路留给正式运行后的自然验收。 |
 
-本地回归 **83 项通过，0 项失败**。覆盖多个项目和会话、共享额度、不同厂商独立、状态重启、人工接管、冲突、发送不明和通知故障。此前三个子 Agent 分别完成额度适配、失败轮次证据及只读宿主检查，主 Agent 完成集成及回归。实际交付环境阻止写入宿主 PM2、私有配置及两个全局文档。继续使用已有 `.venv`，保留第三阶段隔离会话和验收记录。
+本地回归 **83 项通过，0 项失败**。覆盖多个项目和会话、共享额度、不同厂商独立、状态重启、人工接管、冲突、发送不明和通知故障。此前三个子 Agent 分别完成额度适配、失败轮次证据及只读宿主检查，主 Agent 完成集成及回归。继续使用已有 `.venv`，保留第三阶段隔离会话和验收记录。
 
 ## 生产前增量验收 · 额度提前恢复
 
@@ -31,26 +31,10 @@
 - 新快照持久化服务端返回的各窗口重置时间。全部窗口恢复后清除任务的等待预计时间，派发后保留快照供查询并标记为待复查，后续派发须取得新快照。重复事件不会使同一失败回合再次派发。
 - 本机真实只读验证在同一条 stdio 连接上成功完成两次查询，取得 5 小时和周额度并释放子进程。5 秒空闲样本未收到主动通知。本次未使用真实重置卡，网页、桌面端或 CLI 手动重置后的跨客户端推送仍待观察。
 
-## 宿主启用和发布
+## 生产上线与发布
 
-用 `research` 登录 SSH。以下命令依次升级旧绑定、运行真实观察和 dry-run、通过自动启用门槛，再启动唯一的侧车。前一步未通过时后续步骤不执行。
+2026 年 12 月 2 日，用户以 `research` 经 SSH 完成实例绑定、`observe`、`dry-run`、启动门槛和 PM2 注册，随后执行 `pm2 save`。侧车状态复核为 `connected`、`auto`、实例绑定 `verified`，发现 8 个项目和 33 个 Codex 会话。状态中「会话身份待验证」标记的是空闲额度快照，其用途为状态展示。实际派发还会核验每个待办的失败轮次和计量范围。
 
-```bash
-cd ~/workspace/projects/CloudCLIAutoResume
-.venv/bin/python -m cloudcli_autoresume.providers.binding --promote-instance &&
-.venv/bin/python -m cloudcli_autoresume run --mode observe --once &&
-.venv/bin/python -m cloudcli_autoresume run --mode dry-run --once &&
-.venv/bin/python -m cloudcli_autoresume status &&
-.venv/bin/python -m cloudcli_autoresume check --auto-ready &&
-pm2 start ecosystem.config.cjs --only cloudcli-autoresume --env auto
-```
+两份全局环境文档已完成最小增补并经只读检查。已应用的一次性补丁从工作区清理。运行维护入口见 [README](README.md)。
 
-若首条命令报告宿主绑定已失效，可用第三阶段 `AutoResume-Test-01` 按[原采集步骤](PHASE3REPORT.md)补证，在命令中加 `--instance`，成功后继续。首次启用后检查 `pm2 status` 和 `.venv/bin/python -m cloudcli_autoresume status`。两项服务同时 online 且侧车状态显示 `auto`、Codex 绑定为 `verified` 时，执行下列保存与登记命令。这样现有开机服务会恢复侧车，生产开机验收可等下一次自然重启。
-
-```bash
-pm2 save
-patch -d "$HOME" -p1 < deploy/global-AGENTS.patch
-patch --binary -d "$HOME" -p1 < deploy/global-VPS_ENVIRONMENT.patch
-```
-
-两份补丁已通过只读试应用，实际全局文档待宿主操作。阶段代码先同步到 `dev/phase-4-production`，生产上线和全局登记确认后再按 GitAutomation 快进主线并核验远端。开发分支清理须以已合并为前提，现有 GitAutomation 版本没有删除分支入口。
+正式发布使用 GitAutomation 从 `dev/phase-4-production` 快进至 `main`，其中包含第三阶段成果。当前工具版本没有删除分支入口，阶段分支保留；主线的推送和远端验收结果以 GitAutomation 回执为准。
