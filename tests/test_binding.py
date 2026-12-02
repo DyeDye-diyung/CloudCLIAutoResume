@@ -1,19 +1,29 @@
 import base64
+from contextlib import redirect_stdout
+from dataclasses import replace
 from datetime import datetime
+from io import StringIO
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from cloudcli_autoresume.providers.base import Session
 from cloudcli_autoresume.providers.binding import (
     CodexBinding,
+    _capture,
     _argv_matches,
     _file_version,
     _identity_ref,
     _rollout_bucket,
     _Unverified,
+    _WaitingForMeter,
+    _WaitingForRun,
+    main,
 )
 
 
@@ -144,8 +154,68 @@ class CodexBindingTest(unittest.TestCase):
         ]
         path.write_text("".join(json.dumps(item) + "\n" for item in frames))
         args = (self.home, session)
-        self.assertEqual(_rollout_bucket(*args, 0, ("workspace-a", "user-a", "plus")), "codex")
+        identity = ("workspace-a", "user-a", "plus")
+        self.assertEqual(_rollout_bucket(*args, 0, "turn-a", identity), "codex")
         with self.assertRaisesRegex(_Unverified, "runtime_rollout_identity_unverified"):
-            _rollout_bucket(*args, 0, ("workspace-a", "other-user", "plus"))
-        with self.assertRaisesRegex(_Unverified, "runtime_model_bucket_unverified"):
-            _rollout_bucket(*args, 1800000000000, ("workspace-a", "user-a", "plus"))
+            _rollout_bucket(*args, 0, "turn-a", ("workspace-a", "other-user", "plus"))
+        with self.assertRaisesRegex(_WaitingForMeter, "runtime_rollout_meter_pending"):
+            _rollout_bucket(*args, 1800000000000, "turn-a", identity)
+        with self.assertRaisesRegex(_Unverified, "runtime_rollout_turn_changed"):
+            _rollout_bucket(*args, 0, "turn-b", identity)
+        with path.open("a") as stream:
+            stream.write(json.dumps(frame("event_msg", type="task_complete", turn_id="turn-a")) + "\n")
+        self.assertEqual(_rollout_bucket(*args, 0, "turn-a", identity), "codex")
+        with path.open("a") as stream:
+            stream.write(json.dumps(frame("event_msg", type="task_started", turn_id="turn-b")) + "\n")
+        with self.assertRaisesRegex(_Unverified, "runtime_rollout_turn_changed"):
+            _rollout_bucket(*args, 0, "turn-a", identity)
+
+    def test_capture_reads_meter_after_captured_child_has_exited(self):
+        now = time.time()
+        uptime = float(Path("/proc/uptime").read_text().split()[0])
+        ticks = int(uptime * os.sysconf("SC_CLK_TCK"))
+        started_ms = int(now * 1000)
+        child = 23
+        session = Session(
+            "app", "codex", "project", "Project", str(self.project), "Test",
+            "018cc251-f400-7000-8000-000000000000", model="gpt-model", running=True, archived=False,
+        )
+        run = SimpleNamespace(provider="codex", started_ms=started_ms, background_only=False,
+                              background_active=False, external=False)
+        client = Mock()
+        client._running.return_value = {"app": run}
+        client._session.return_value = session
+        client.session_state.return_value = replace(session, running=False)
+        self.start_patch("binding.time.time", return_value=now + 5)
+        self.start_patch("binding.time.sleep")
+        self.start_patch("binding._children_for_run", return_value=[(child, ticks)])
+        process = self.start_patch("binding._process", return_value=(3, ticks))
+        self.start_patch("binding.CodexRollout", return_value=SimpleNamespace(latest=lambda _: SimpleNamespace(
+            status="running", model=session.model, started_at=now, turn_id="turn-a",
+        )))
+        meter = self.start_patch("binding._rollout_bucket", side_effect=[
+            _WaitingForMeter("runtime_rollout_meter_pending"), "codex", "codex",
+        ])
+        with patch("cloudcli_autoresume.auth.user_credential", return_value=("fixture", None)):
+            with patch("cloudcli_autoresume.cloudcli.CloudCLIClient", return_value=client):
+                def final_probe(*_):
+                    process.side_effect = FileNotFoundError
+                    client._running.return_value = {}
+                    return self.response
+
+                with patch("cloudcli_autoresume.providers.codex._run_probe", side_effect=final_probe):
+                    result = _capture(self.binding, 3, "app", time.monotonic() + 1)
+        self.assertEqual(result["bucket"], "codex")
+        self.assertEqual([call.args[3] for call in meter.call_args_list], ["turn-a"] * 3)
+
+    def test_timeout_retains_the_last_validation_failure_when_turn_becomes_idle(self):
+        self.start_patch("binding._capture", side_effect=[
+            _Unverified("exact_resumed_codex_child_required"),
+            _WaitingForRun("awaiting_foreground_codex_run"),
+        ])
+        self.start_patch("binding.time.monotonic", side_effect=[0, 0.1, 3])
+        self.start_patch("binding.time.sleep")
+        output = StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(main(["--service-pid", "3", "--app-id", "app", "--wait-seconds", "2"]), 1)
+        self.assertEqual(output.getvalue().strip(), "unverified exact_resumed_codex_child_required")

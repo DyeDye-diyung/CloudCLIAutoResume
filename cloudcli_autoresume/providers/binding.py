@@ -46,6 +46,14 @@ class _Unverified(ValueError):
     """A fixed diagnostic suitable for host acceptance output."""
 
 
+class _WaitingForRun(_Unverified):
+    pass
+
+
+class _WaitingForMeter(_Unverified):
+    pass
+
+
 def _private_json(path: Path) -> dict:
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
     with os.fdopen(fd, "rb") as stream:
@@ -360,7 +368,7 @@ def _children_for_run(
 
 
 def _rollout_bucket(
-    root: Path, session: Session, started_ms: int, identity: tuple[str, str, str],
+    root: Path, session: Session, started_ms: int, turn_id: str, identity: tuple[str, str, str],
 ) -> str:
     rollout = CodexRollout(root)
     with rollout._open(session) as source:
@@ -377,7 +385,8 @@ def _rollout_bucket(
             if source.read(1) != b"\n":
                 source.readline(_ROLLOUT_READ_LIMIT)
         frames = source.read(end - source.tell())
-    current_turn = None
+    seen_turn = False
+    completed = False
     picked_model = None
     buckets = set()
     for frame in frames.split(b"\n")[:-1]:
@@ -394,26 +403,34 @@ def _rollout_bucket(
         payload = data["payload"]
         if not isinstance(payload, dict):
             raise _Unverified("runtime_rollout_frame_invalid")
-        if data["type"] == "turn_context" and current_turn and payload.get("turn_id") == current_turn:
+        if data["type"] == "event_msg" and payload.get("type") == "task_started":
+            if seen_turn or payload.get("turn_id") != turn_id:
+                raise _Unverified("runtime_rollout_turn_changed")
+            seen_turn = True
+        elif not seen_turn or completed:
+            continue
+        elif data["type"] == "turn_context" and payload.get("turn_id") == turn_id:
             picked_model = payload.get("model")
-        elif payload.get("type") == "task_started":
-            current_turn = payload.get("turn_id")
-            picked_model = None
-            buckets.clear()
-        elif payload.get("type") == "token_count" and picked_model == session.model:
+        elif data["type"] == "event_msg" and payload.get("type") == "token_count" and picked_model == session.model:
             meter = payload.get("rate_limits")
             if isinstance(meter, dict):
                 if meter.get("plan_type") != identity[2]:
                     raise _Unverified("runtime_rollout_plan_unverified")
                 buckets.add(meter.get("limit_id"))
-        elif payload.get("type") in {"task_complete", "turn_aborted"} and current_turn:
-            raise _Unverified("runtime_turn_already_ended")
-    if not session.model or picked_model != session.model or buckets != {"codex"}:
-        raise _Unverified("runtime_model_bucket_unverified")
-    return "codex"
+        elif data["type"] == "event_msg" and payload.get("type") in {"task_complete", "turn_aborted"}:
+            if payload.get("turn_id") != turn_id:
+                raise _Unverified("runtime_rollout_turn_changed")
+            if payload.get("type") == "turn_aborted" or payload.get("error") is not None:
+                raise _Unverified("runtime_turn_unsuccessful")
+            completed = True
+    if session.model and picked_model == session.model and buckets == {"codex"}:
+        return "codex"
+    if not completed and not buckets:
+        raise _WaitingForMeter("runtime_rollout_meter_pending")
+    raise _Unverified("runtime_model_bucket_unverified")
 
 
-def _capture(binding: CodexBinding, service_pid: int, app_id: str) -> dict:
+def _capture(binding: CodexBinding, service_pid: int, app_id: str, deadline: float) -> dict:
     from ..auth import user_credential
     from ..cloudcli import CloudCLIClient
     from .codex import _probe_binary, _run_probe
@@ -430,10 +447,13 @@ def _capture(binding: CodexBinding, service_pid: int, app_id: str) -> dict:
     if not token:
         raise _Unverified("cloudcli_user_auth_required")
     client = CloudCLIClient(binding.cloudcli_url, token)
-    client.check()
-    running = client._running().get(app_id)
-    session = client.session_state(app_id)
-    if (not running or running.provider != "codex" or not running.started_ms
+    client._authenticated_user()
+    active = client._running()
+    running = active.get(app_id)
+    if running is None:
+        raise _WaitingForRun("awaiting_foreground_codex_run")
+    session = client._session(app_id, active)
+    if (running.provider != "codex" or not running.started_ms
             or running.background_only or running.background_active or running.external
             or not session or session.provider != "codex" or not session.running
             or not _THREAD_ID.fullmatch(session.provider_id or "")
@@ -441,6 +461,7 @@ def _capture(binding: CodexBinding, service_pid: int, app_id: str) -> dict:
         raise _Unverified("exact_foreground_codex_run_required")
     project = Path(session.project_path).resolve(strict=True)
     _safe_config(root, project)
+    auth_version = _file_version(auth_file)
     identity = _identity(auth_file)
     children = _children_for_run(service_pid, root, binary, session.model, project, session.provider_id)
     if len(children) != 1:
@@ -451,23 +472,44 @@ def _capture(binding: CodexBinding, service_pid: int, app_id: str) -> dict:
     boot_age = float(Path("/proc/uptime").read_text().split()[0])
     now = time.time()
     child_start = now - boot_age + started / os.sysconf("SC_CLK_TCK")
-    auth_version = _file_version(auth_file)
     if auth_file.stat().st_ctime > child_start - 1:
         raise _Unverified("auth_changed_since_child_launch")
     config_file = root / "config.toml"
     config_version = _file_version(config_file) if config_file.exists() else None
     if config_version and config_file.stat().st_ctime > child_start - 1:
         raise _Unverified("config_changed_since_child_launch")
-    bucket = _rollout_bucket(root, session, running.started_ms, identity)
+    # Capture the exact live child and turn while they still exist. Quota
+    # telemetry can arrive in the final frames of that very same turn.
+    turn = CodexRollout(root).latest(session)
+    if (not turn or turn.status != "running" or turn.model != session.model
+            or not 0 <= turn.started_at - running.started_ms / 1000 <= 120):
+        raise _Unverified("live_rollout_turn_unverified")
+    updated = client._running().get(app_id)
+    if not updated or updated.started_ms != running.started_ms or _process(child)[1] != started:
+        raise _Unverified("runtime_changed_before_turn_capture")
+    while True:
+        try:
+            bucket = _rollout_bucket(root, session, running.started_ms, turn.turn_id, identity)
+        except _WaitingForMeter:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(0.25, remaining))
+        else:
+            break
+
     result = _run_probe(binding.executable, auth_file, 8.0)
     if not _quota_matches(result, identity, bucket):
         raise _Unverified("probe_workspace_plan_or_bucket_differs")
-    updated = client._running().get(app_id)
-    if (not updated or updated.started_ms != running.started_ms or _process(child)[1] != started
+    current = client.session_state(app_id)
+    if (current is None or current.archived is not False
+            or (current.provider, current.provider_id, current.project_path, current.model) !=
+                (session.provider, session.provider_id, session.project_path, session.model)
             or _file_version(auth_file) != auth_version or _file_version(binary) != binary_version
             or _service(service_pid, _port(binding.cloudcli_url))[1] != generation
             or (_file_version(config_file) if config_file.exists() else None) != config_version):
         raise _Unverified("runtime_changed_during_capture")
+    _rollout_bucket(root, session, running.started_ms, turn.turn_id, identity)
     _safe_config(root, project)
     return {
         "version": 1, "origin": binding.cloudcli_url, "project": str(project),
@@ -510,15 +552,18 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--wait-seconds must be between 0 and 60")
     binding = CodexBinding(args.binding, args.auth_file, args.executable, args.cloudcli_url)
     deadline = time.monotonic() + args.wait_seconds
+    evidence_failure = None
     while True:
         try:
-            metadata = _capture(binding, args.service_pid, args.app_id)
+            metadata = _capture(binding, args.service_pid, args.app_id, deadline)
+        except _WaitingForRun as error:
+            reason = evidence_failure or str(error)
         except _Unverified as error:
-            reason = str(error)
+            evidence_failure = reason = str(error)
         except _ProbeFailure as error:
-            reason = error.reason
+            evidence_failure = reason = error.reason
         except (OSError, ValueError, CloudCLIError, KeyError, IndexError, TypeError, OverflowError, RecursionError):
-            reason = "local_runtime_evidence_unavailable"
+            evidence_failure = reason = "local_runtime_evidence_unavailable"
         else:
             break
         wait = min(1, deadline - time.monotonic())

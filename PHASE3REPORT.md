@@ -19,6 +19,10 @@ JWT 通过真实原生发现、发送及历史查询。真实 App Server 的额�
 
 宿主验证只检查指定活动隔离会话的子进程、认证来源、实际工作区和计划、模型及额度桶。绑定范围限定到已验证的项目和模型。CloudCLI 进程重建、运行配置、模型路径、账户或计费范围变更会使相应绑定失效。当前宿主绑定仅针对已观测的 `codex` 桶，模型专项桶逻辑有模拟验收，新增实际桶需要补证。
 
+首次 SSH 尝试返回 `unverified exact_foreground_codex_run_required`。隔离会话实际执行了 `sleep 15` 并正常结束。首条可用的额度记录距该轮结束约 1.4 秒。旧核验器在读取该记录后还要求额度查询完成时原子进程仍在运行，后续发现会话空闲时也会覆盖此前的诊断，因此无法追溯首次尝试的具体失败点。
+
+修复后，核验器在轮次运行时采集精确的子进程和轮次证据，并允许在同一轮正常结束后确认额度桶。保存前再次核对会话、轮次、服务进程和配置。9 项绑定测试通过，已用实际结束的隔离轮次只读确认 `codex` 桶。宿主进程与额度探针的完整绑定仍待重新执行下方命令验证。
+
 下一步以 `research` 通过 SSH 启动一次核验。将隔离会话的 app ID 传给 `--app-id`，保持 `AutoResume-Test-01` 使用原设定。
 
 ```bash
@@ -26,7 +30,7 @@ cd ~/workspace/projects/CloudCLIAutoResume
 .venv/bin/python -m cloudcli_autoresume.providers.binding --service-pid "$(pm2 pid cloudcli-ui)" --app-id '<隔离会话 app ID>' --wait-seconds 60 --write
 ```
 
-命令等待时，在这一个隔离会话发送“执行一次 `sleep 15` 后只回复 `BINDING-CHECK`，不要修改文件或访问网络”，让子进程保持足够长的核验窗口。命令只输出固定核验结论。验证通过才会写入仓库外的 `0600` 文件。已有绑定需要重新验证时，先由操作者移走旧文件。完成后告知结果即可。
+命令等待时，在这一个隔离会话发送“执行一次 `sleep 15` 后只回复 `BINDING-CHECK`，不要修改文件或访问网络”，以便采集活进程证据。命令只输出固定核验结论。验证通过输出 `verified codex_chatgpt_workspace_plan_model_bucket saved`，并写入仓库外的 `0600` 文件。已有绑定需要重新验证时，先由操作者移走旧文件。完成后告知结果即可。
 
 ## 本地回归和微信
 
