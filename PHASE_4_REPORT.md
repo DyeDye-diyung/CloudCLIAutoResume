@@ -37,4 +37,4 @@
 
 两份全局环境文档已完成最小增补并经只读检查。已应用的一次性补丁从工作区清理。运行维护入口见 [README](README.md)。
 
-正式发布使用 GitAutomation 从 `dev/phase-4-production` 快进至 `main`，其中包含第三阶段成果。当前工具版本没有删除分支入口，阶段分支保留；主线的推送和远端验收结果以 GitAutomation 回执为准。
+第三、四阶段成果已通过 GitAutomation 快进发布至 GitHub `main` 并通过远端核验。GitAutomation 核实两个阶段分支均已合入默认分支，随后删除 GitHub 上的 `dev/phase-3-resume` 和 `dev/phase-4-production`，并确认这两条远端引用均已消失。本地分支按默认策略保留。
