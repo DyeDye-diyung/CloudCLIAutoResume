@@ -12,6 +12,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+import cloudcli_autoresume.__main__ as app
+from cloudcli_autoresume.cloudcli import ObservationBatch
+from cloudcli_autoresume.config import Config
 from cloudcli_autoresume.providers.base import Session
 from cloudcli_autoresume.providers.binding import (
     CodexBinding,
@@ -25,6 +28,7 @@ from cloudcli_autoresume.providers.binding import (
     _WaitingForRun,
     main,
 )
+from cloudcli_autoresume.state import StateStore
 
 
 class CodexBindingTest(unittest.TestCase):
@@ -117,11 +121,14 @@ class CodexBindingTest(unittest.TestCase):
         facts, resolver, probe = self.updated_runtime()
         self.assertEqual(self.binding.instance_status(), "cloudcli_runtime_files_changed")
         probe.assert_not_called()
-        self.assertEqual(self.binding.refresh_instance_runtime(8), "verified")
+        status, refreshed_at = self.binding.check_instance(refresh_timeout=8)
+        self.assertEqual(status, "verified")
+        self.assertGreater(refreshed_at, self.metadata["captured_at"])
         resolver.assert_called_once_with({"HOME": str(self.directory)}, self.generation[1], self.binary)
         probe.assert_called_once_with(str(self.binary), self.auth, 8)
         self.assertEqual(json.loads(self.attestation.read_text()), dict(
             self.metadata, instance_files=facts.return_value, binary_version=_file_version(self.binary),
+            refreshed_at=refreshed_at,
         ))
         self.assertEqual(self.binding.instance_status(), "verified")
         self.assertEqual(self.binding.check_quota(self.response), self.binding.instance_scope())
@@ -130,22 +137,22 @@ class CodexBindingTest(unittest.TestCase):
         facts, resolver, probe = self.updated_runtime()
         updated = facts.return_value
         facts.return_value = [["resolver", [1, 2, 3, 5]], *updated[1:]]
-        self.assertEqual(self.binding.refresh_instance_runtime(8), "cloudcli_runtime_files_changed")
+        self.assertEqual(self.binding.check_instance(refresh_timeout=8), ("cloudcli_runtime_files_changed", None))
         facts.return_value = updated
         self.write_auth("workspace-a", "user-b")
-        self.assertEqual(self.binding.refresh_instance_runtime(8), "binding_identity_changed")
+        self.assertEqual(self.binding.check_instance(refresh_timeout=8), ("binding_identity_changed", None))
         resolver.assert_not_called()
         probe.assert_not_called()
         self.assertEqual(json.loads(self.attestation.read_text()), self.metadata)
 
     def test_runtime_update_requires_matching_resolver_and_server_meter(self):
-        facts, resolver, probe = self.updated_runtime()
+        _, resolver, probe = self.updated_runtime()
         resolver.side_effect = _Unverified("cloudcli_codex_selection_unverified")
-        self.assertEqual(self.binding.refresh_instance_runtime(8), "cloudcli_codex_selection_unverified")
+        self.assertEqual(self.binding.check_instance(refresh_timeout=8), ("cloudcli_codex_selection_unverified", None))
         probe.assert_not_called()
         resolver.side_effect = None
         probe.return_value = dict(self.response, rateLimitsByLimitId={"other": {}})
-        self.assertEqual(self.binding.refresh_instance_runtime(8), "probe_workspace_plan_or_bucket_differs")
+        self.assertEqual(self.binding.check_instance(refresh_timeout=8), ("probe_workspace_plan_or_bucket_differs", None))
         self.assertEqual(json.loads(self.attestation.read_text()), self.metadata)
 
     def test_runtime_update_does_not_replace_a_concurrent_binding(self):
@@ -157,8 +164,65 @@ class CodexBindingTest(unittest.TestCase):
             return self.response
 
         probe.side_effect = probe_during_rebind
-        self.assertEqual(self.binding.refresh_instance_runtime(8), "binding_changed_during_refresh")
+        self.assertEqual(self.binding.check_instance(refresh_timeout=8), ("binding_changed_during_refresh", None))
         self.assertEqual(json.loads(self.attestation.read_text()), manual)
+
+    def test_config_change_rejects_unrecognized_keys_and_auth_overrides(self):
+        self.instance_binding()
+        probe = self.start_patch("codex._run_probe", return_value=self.response)
+        config = self.home / "config.toml"
+        config.write_text('unrecognized_setting = true\n')
+        self.assertEqual(self.binding.check_instance(refresh_timeout=8), ("binding_config_changed", None))
+        config.write_text('model_provider = "other"\n')
+        self.assertEqual(self.binding.check_instance(refresh_timeout=8), ("runtime_config_override", None))
+        probe.assert_not_called()
+        self.assertEqual(json.loads(self.attestation.read_text()), self.metadata)
+
+    def test_auto_refreshes_config_and_reports_one_durable_success(self):
+        facts = self.instance_binding()
+        config_file = self.home / "config.toml"
+        config_file.write_text(f'[projects."{self.project}"]\ntrust_level = "trusted"\n')
+        resolver = self.start_patch("binding._verify_resolver", return_value=facts.return_value)
+        probe = self.start_patch("codex._run_probe", return_value=self.response)
+        config = Config(codex_auth_file=str(self.auth), codex_binding_file=str(self.attestation),
+                        codex_executable=str(self.binary))
+        store = StateStore(self.directory / "state")
+        client = Mock()
+        client.poll.side_effect = lambda _: ObservationBatch(discovery={}, events=[], cursors={})
+        with (patch.object(app, "_client", return_value=client),
+              patch.object(app, "Scheduler", autospec=True) as scheduler,
+              patch.object(app, "send_wechat", return_value=True) as webhook):
+            scheduler.return_value.refresh_unbound.return_value = None
+            app._observe(config, store, True, "observe")
+            self.assertEqual(store.read()["discovery"]["codex_instance_binding"], "binding_config_changed")
+            webhook.assert_not_called()
+            probe.assert_not_called()
+            config_file.write_text('unrecognized_setting = true\n')
+            app._observe(config, store, True, "auto")
+            self.assertEqual(store.read()["discovery"]["codex_instance_binding"], "binding_config_changed")
+            webhook.assert_not_called()
+            probe.assert_not_called()
+            config_file.write_text(f'[projects."{self.project}"]\ntrust_level = "trusted"\n')
+            app._observe(config, store, True, "auto")
+            app._observe(config, StateStore(store.directory), True, "auto")
+            self.assertEqual(store.read()["discovery"]["codex_instance_binding"], "verified")
+            webhook.assert_called_once()
+            self.assertIn("Codex 实例绑定已自动恢复", webhook.call_args.args[1])
+            self.assertIn("完成时间", webhook.call_args.args[1])
+            client.send_resume.assert_not_called()
+
+        resolver.assert_called_once()
+        probe.assert_called_once()
+        saved = json.loads(self.attestation.read_text())
+        self.assertEqual(saved["account_ref"], self.metadata["account_ref"])
+        self.assertEqual(saved["config_version"], _file_version(config_file))
+        self.assertEqual(saved["captured_at"], saved["refreshed_at"])
+        self.assertEqual(store.read()["notification_outbox"]["codex_binding_refreshed"]["last"]["status"], "sent")
+        turn = {"creator_matches": lambda *_: True, "reported_bucket": "codex", "reported_plan": "plus"}
+        self.assertIsNone(self.binding.check("gpt-model", project_path=str(self.project),
+                                             turn_started_at=saved["captured_at"] - 1, **turn))
+        self.assertEqual(self.binding.check("gpt-model", project_path=str(self.project),
+                                            turn_started_at=saved["captured_at"] + 1, **turn), self.binding.instance_scope())
 
     def test_instance_binding_shares_projects_and_models_only_with_matching_meter_and_origin(self):
         self.instance_binding()

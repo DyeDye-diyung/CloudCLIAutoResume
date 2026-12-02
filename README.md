@@ -56,9 +56,9 @@ python -m cloudcli_autoresume status
 python -m cloudcli_autoresume check --auto-ready
 ```
 
-在 `auto` 模式下，原路径上的 Codex 可执行文件更新后，侧车会自动复核实例绑定。只有 CloudCLI 的选择逻辑与 SDK、认证配置、ChatGPT 身份及计量范围通过核对，才更新私有绑定并恢复自动续跑。复核使用 Codex 的只读额度接口，无需发送测试会话消息。复核失败时继续观察并按现有规则通知。
+在 `auto` 模式下，原路径上的 Codex 可执行文件更新或已识别的本地设置变动后，侧车会自动复核实例绑定。项目受信任状态、默认模型和沙箱为此类本地设置。侧车使用 Codex 的只读额度接口检查原 ChatGPT 账号及计量范围，并核对 CloudCLI 选择的实际可执行文件。绑定保存成功后通过现有微信 webhook 通知一次。复核期间或证据不足时，侧车继续观察，原因可用 `status` 查看。配置变动后，只有重新核验完成后开始的轮次具备自动续跑资格。
 
-首次绑定或 CloudCLI 运行组件、可执行路径、认证配置及计量范围变更时，选择 `AutoResume-Test-01` 按[第三阶段宿主采集步骤](PHASE3REPORT.md)重新核对，并在命令增加 `--instance`。宿主上可用 `python -m cloudcli_autoresume.providers.binding --promote-instance` 将仍有效的第三阶段绑定升级为实例绑定。绑定状态保留在仓库外。同安装的 CloudCLI 重启可复用已验证的身份和运行时证据。不同项目或模型共用经验证的一个账户额度快照。服务商若报告无法确认的独立计量范围，相关任务转人工。Claude Code、OpenCode、Cursor 仅观测。当前 CloudCLI 未注册 Gemini 或 Antigravity。
+首次绑定或变动超出自动复核范围时，选择 `AutoResume-Test-01` 按[第三阶段宿主采集步骤](PHASE3REPORT.md)重新核对，并在命令增加 `--instance`。宿主上可用 `python -m cloudcli_autoresume.providers.binding --promote-instance` 将仍有效的第三阶段绑定升级为实例绑定。绑定状态保留在仓库外。同安装的 CloudCLI 重启可复用已验证的身份和运行时证据。不同项目或模型共用经验证的一个账户额度快照。服务商若报告无法确认的独立计量范围，相关任务转人工。Claude Code、OpenCode、Cursor 仅观测。当前 CloudCLI 未注册 Gemini 或 Antigravity。
 
 每个任务独立保存实际失败轮次的模型、推理等级、原权限及其它有效选项。恢复前复核双 ID、路径、活动状态、原参数、计量和所有阻塞窗口，发送时明确指定原模型、推理等级和权限。项目或 Provider 映射由 CloudCLI 根据精确 app ID 解析。候选与实际恢复使用相同资格条件。模型不可用或参数缺失、变化、恢复后无法确认时，保留状态并提示人工。第三阶段隔离模式 `resume` 仍可通过 `resume_session_ids` 指定测试会话。`auto` 无需填写此项。
 

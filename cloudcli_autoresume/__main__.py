@@ -211,18 +211,24 @@ def _observe(config, store, once, mode, *, service_log=False):
             quota_changed = False
             while not stop.is_set():
                 if time.monotonic() >= next_binding_check:
-                    binding_status = binding.instance_status()
-                    if mode == "auto" and binding_status == "cloudcli_runtime_files_changed":
-                        binding_status = binding.refresh_instance_runtime(config.quota_timeout)
-                        if binding_status == "verified":
-                            codex.watch_quota(False)
-                            LOG.info("Codex 实例绑定已通过运行时复核")
+                    binding_status, refreshed_at = binding.check_instance(
+                        refresh_timeout=config.quota_timeout if mode == "auto" else None,
+                    )
                     with store.edit() as state:
                         discovery = state["discovery"]
                         previous = discovery.get("codex_instance_binding")
-                        if mode == "auto" and live_notice and binding_status != "verified" and previous != binding_status:
-                            queue_notice(state, "codex_binding", "binding", time.time(), 0)
+                        refreshed = (mode == "auto" and refreshed_at is not None
+                                     and refreshed_at != state.get("codex_binding_refreshed_at"))
+                        if refreshed:
+                            state["codex_binding_refreshed_at"] = refreshed_at
+                            if live_notice:
+                                queue_notice(state, "codex_binding_refreshed", "binding_refreshed", refreshed_at, 0)
                         discovery["codex_instance_binding"] = binding_status
+                    if refreshed:
+                        codex.watch_quota(False)
+                        LOG.info("Codex 实例绑定已自动复核并保存")
+                    elif mode == "auto" and binding_status != "verified" and previous != binding_status:
+                        LOG.info("Codex 实例绑定待复核 [%s]", binding_status)
                     next_binding_check = time.monotonic() + min(config.idle_quota_interval, 60)
                 observed = False
                 try:

@@ -17,6 +17,7 @@ _NOTICE_TITLES = {
     "needs_attention": "需要人工处理",
     "authentication": "CloudCLI 登录失效",
     "binding": "Codex 计量绑定失效",
+    "binding_refreshed": "Codex 实例绑定已自动恢复",
     "quota_authentication": "Codex 额度认证失效",
 }
 _STATUS_TITLES = {
@@ -93,6 +94,10 @@ def _summary(state, group_id, kinds, zone, now, *, live):
         return (f"{heading}｜Codex 计量绑定失效\n"
                 f"检测时间：{_format_time(now, zone)}\n"
                 f"状态：{reason}。Codex 保留观察。请在宿主重新核对实例绑定。")
+    if kinds == ["binding_refreshed"]:
+        return (f"{heading}｜Codex 实例绑定已自动恢复\n"
+                f"完成时间：{_format_time(state.get('codex_binding_refreshed_at'), zone)}\n"
+                "已核验原 ChatGPT 账号及计量范围，并保存实例绑定。Codex 自动续跑已启用。")
     if kinds == ["quota_authentication"]:
         return (f"{heading}｜Codex 额度认证失效\n"
                 f"检测时间：{_format_time(now, zone)}\n"
