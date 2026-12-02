@@ -14,6 +14,7 @@
   "wechat_enabled": true,
   "quota_timeout": 12,
   "quota_freshness": 120,
+  "waiting_quota_interval": 60,
   "idle_quota_interval": 900,
   "reset_buffer": 60,
   "retry_base": 60,

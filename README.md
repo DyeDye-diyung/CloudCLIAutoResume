@@ -79,7 +79,8 @@ pm2 save
 ## 配置与状态含义
 
 - `poll_interval` 默认 5 秒，用于轻量运行列表检查。项目与会话分页发现默认每 45 秒执行一次。短任务可能在轮询间完成。
-- `idle_quota_interval` 默认 900 秒。到期任务按账号和计量范围共享一批只读额度查询。实际重置时间来自服务商。`reset_buffer` 和重试参数只调节查询时机。
+- `waiting_quota_interval` 默认 60 秒。有 Codex 待办时复用一条 App Server 连接，收到 `account/rateLimits/updated` 就唤醒队列并重新读取额度；通知缺失或连接断开时按该间隔复查。以最新快照中的全部阻塞窗口为准，因此手动使用重置卡或服务商提前刷新都可以提前恢复。原生临时限流的重试时间继续生效。
+- `idle_quota_interval` 默认 900 秒。无待办时关闭额度事件连接并降低查询频率。同一账号的到期任务共享只读查询。`reset_buffer` 和重试参数只影响计划复查的时间。
 - `codex_executable` 可指定安装的原生 Codex 二进制。识别到 OpenAI npm 包入口时，自动定位其 Linux 原生二进制。`codex_auth_file` 默认为 `~/.codex/auth.json`。历史配置里的 `codex_model_buckets` 已废弃，由宿主账号核验及本轮额度证据确定适用范围。
 - `observed` 表示已观察到中断或缺口，证据尚不完整。`waiting_quota` 等待可确认的额度。`ready` 是只读候选。`needs_attention` 需要人工核对。`accepted` 表示已观察到原生接纳，`resumed` 表示已有同线程新轮次的运行证据。
 - 常规查询和普通会话结束不触发通知。额度事件按窗口合并，观察模式使用本地日志，默认使用北京时间。

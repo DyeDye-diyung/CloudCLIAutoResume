@@ -185,7 +185,7 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual((final["status"], final["retry_count"]), ("needs_attention", 3))
         second = self.event(2)
         self.record(replace(second, retry_at=self.now + 999))
-        self.assertEqual(self.tasks()[1]["next_check_at"], self.now + self.config.max_wait_age)
+        self.assertEqual(self.tasks()[1]["next_check_at"], self.now + self.config.waiting_quota_interval)
         self.now += self.config.max_wait_age
         self.scheduler.tick()
         self.assertEqual(self.tasks()[1]["reason"], "retry_deadline_reached")
@@ -360,6 +360,91 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(self.tasks()[0]["status"], "accepted")
         self.scheduler.record_simulation(first["task_id"], request_id, "running")
         self.assertEqual(self.tasks()[0]["status"], "resumed")
+
+    def early_reset_fixture(self, count=1, *, five_hour=100, weekly=100):
+        self.calls = []
+        self.config = replace(self.config, max_wait_age=8 * 86400)
+        self.windows = (
+            QuotaWindow("codex", "primary", "five_hour", 300, five_hour, resets_at=self.now + 5 * 3600),
+            QuotaWindow("codex", "secondary", "weekly", 10080, weekly, resets_at=self.now + 7 * 86400),
+        )
+        scope = AccountScope("codex", "fixture-account", "chatgpt")
+
+        def read(scope):
+            self.calls.append(self.now)
+            return QuotaSnapshot("codex", scope, self.now, "available", self.windows, "fixture")
+
+        self.scheduler = Scheduler(self.store, self.config, {"codex": CodexAdapter(probe=read)},
+                                   self.current.get, lambda: self.now)
+        old_reset = max(window.resets_at for window in self.windows if window.used_percent == 100)
+        events = []
+        for index in range(1, count + 1):
+            event = self.event(index, index, scope)
+            session = replace(event.session, effective_options={
+                "sandbox_mode": "workspace-write", "approval_policy": "never",
+            })
+            self.current[session.app_id] = session
+            events.append(replace(event, session=session, retry_at=old_reset,
+                                  error_code="usageLimitExceeded", bucket_ids=("codex",)))
+        self.record(*events)
+        return old_reset
+
+    def test_five_hour_card_event_wakes_all_tasks_and_keeps_launch_spacing(self):
+        old_reset = self.early_reset_fixture(2, weekly=20)
+        first_check = self.now + 60
+        self.assertEqual(self.scheduler.next_quota_check("codex"), first_check)
+        self.now += 10
+        new_reset = old_reset + 10
+        self.windows = (replace(self.windows[0], used_percent=0, resets_at=new_reset), self.windows[1])
+        self.scheduler.tick(quota_changed="codex")
+        self.assertEqual(self.calls, [self.now])
+        self.assertEqual([task["status"] for task in self.tasks()], ["ready", "ready"])
+        self.assertTrue(all(task["resets_at"] is None for task in self.tasks()))
+
+        sent = []
+        def send(session, _message):
+            sent.append(session.app_id)
+            return "accepted"
+
+        self.scheduler.dispatch_next(lambda _: True, send)
+        snapshot = next(iter(self.store.read()["snapshots"].values()))
+        self.assertEqual(snapshot["windows"][0]["resets_at"], new_reset)
+        self.assertTrue(snapshot["recheck_after_dispatch"])
+        self.scheduler.tick(quota_changed="codex")
+        self.scheduler.dispatch_next(lambda _: True, send)
+        self.assertEqual(sent, ["app-1"])
+        self.now += self.config.launch_interval
+        self.scheduler.tick(quota_changed="codex")
+        self.scheduler.dispatch_next(lambda _: True, send)
+        self.assertEqual(sent, ["app-1", "app-2"])
+        self.assertLess(self.now, old_reset)
+
+    def test_lost_events_and_lagging_snapshot_wait_for_every_window(self):
+        old_reset = self.early_reset_fixture()
+        self.now += 1
+        self.scheduler.tick(quota_changed="codex")
+        self.assertEqual(self.calls, [self.now])
+        self.assertEqual(self.tasks()[0]["status"], "waiting_quota")
+        # Some backends continue to report the old limits just after the event.
+        # A partial reset at the first fallback poll must also stay queued.
+        self.windows = (replace(self.windows[0], used_percent=0), self.windows[1])
+        self.now += 59
+        self.scheduler.tick()
+        self.assertEqual(len(self.calls), 1)
+        self.now += 1
+        self.scheduler.tick()
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.tasks()[0]["status"], "waiting_quota")
+        self.assertEqual([w["kind"] for w in self.tasks()[0]["blocking_windows"]], ["weekly"])
+        self.assertIsNone(self.scheduler.dispatch_next(lambda _: True, lambda *_: self.fail("weekly is blocked")))
+        self.windows = (self.windows[0], replace(self.windows[1], used_percent=25, resets_at=old_reset + 61))
+        self.now += 60
+        self.scheduler.tick()
+        self.assertEqual(len(self.calls), 3)
+        self.assertLess(self.now, old_reset)
+        self.assertEqual(self.tasks()[0]["status"], "ready")
+        snapshot = next(iter(self.store.read()["snapshots"].values()))
+        self.assertEqual(snapshot["windows"][1]["resets_at"], old_reset + 61)
 
 
 class ConfigTests(unittest.TestCase):

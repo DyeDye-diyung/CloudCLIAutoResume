@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from itertools import islice
 import fcntl
 import json
 import math
@@ -131,6 +133,10 @@ class _AccountRPC:
         self.output = process.stdout.fileno()
         self.deadline = deadline
         self.buffer = bytearray()
+        self.next_id = 3
+        self.last_notice = None
+        self.notice_pending = False
+        self.last_limits = {}
         os.set_blocking(self.input, False)
 
     def _remaining(self) -> float:
@@ -151,11 +157,11 @@ class _AccountRPC:
                 except BlockingIOError:
                     continue
 
-    def _frames(self):
+    def _frames(self, deadline=None):
         with selectors.DefaultSelector() as selector:
             selector.register(self.output, selectors.EVENT_READ)
             while True:
-                remaining = self._remaining()
+                remaining = self._remaining() if deadline is None else max(0, deadline - time.monotonic())
                 end = self.buffer.find(b"\n")
                 if end >= 0:
                     if end > _FRAME_LIMIT:
@@ -170,20 +176,48 @@ class _AccountRPC:
                 if len(self.buffer) > _FRAME_LIMIT:
                     raise _ProbeFailure("unknown", "account_rpc_frame_too_large")
                 if not selector.select(remaining):
+                    if deadline is not None:
+                        return
                     raise _ProbeFailure("timeout", "quota_probe_timeout")
                 chunk = os.read(self.output, 65536)
                 if not chunk:
                     raise _ProbeFailure("unknown", "account_rpc_closed")
                 self.buffer.extend(chunk)
 
+    def _accept_notification(self, frame: dict) -> bool:
+        if "method" not in frame:
+            return False
+        if "id" in frame:
+            if frame["method"] == "account/chatgptAuthTokens/refresh":
+                raise _ProbeFailure("auth_required", "account_refresh_required")
+            raise _ProbeFailure("unknown", "unexpected_account_rpc_request")
+        if frame["method"] == "account/rateLimits/updated":
+            payload = _as_object(frame.get("params"))
+            if payload != self.last_notice:
+                self.last_notice = payload
+                self.notice_pending = not self._notice_matches_read()
+        return True
+
+    def _notice_matches_read(self) -> bool:
+        limits = _as_object(_as_object(self.last_notice).get("rateLimits"))
+        meter = limits.get("limitId")
+        return isinstance(meter, str) and limits == self.last_limits.get(meter)
+
+    def wait_for_quota_change(self, timeout: float) -> bool:
+        if not self.notice_pending:
+            for frame in islice(self._frames(time.monotonic() + timeout), 128):
+                if not self._accept_notification(frame):
+                    raise _ProbeFailure("unknown", "unexpected_account_rpc_reply")
+                if self.notice_pending:
+                    break
+        changed = self.notice_pending
+        self.notice_pending = False
+        return changed
+
     def _reply(self, request_id: int) -> dict:
         for frame in self._frames():
-            if "method" in frame:
-                if "id" not in frame:
-                    continue
-                if frame["method"] == "account/chatgptAuthTokens/refresh":
-                    raise _ProbeFailure("auth_required", "account_refresh_required")
-                raise _ProbeFailure("unknown", "unexpected_account_rpc_request")
+            if self._accept_notification(frame):
+                continue
             if type(frame.get("id")) is not int or frame["id"] != request_id:
                 raise _ProbeFailure("unknown", "account_rpc_id_mismatch")
             if "error" in frame:
@@ -193,7 +227,7 @@ class _AccountRPC:
             return frame["result"]
         raise _ProbeFailure("unknown", "account_rpc_closed")
 
-    def read_limits(self) -> dict:
+    def initialize(self) -> None:
         self._write({
             "id": 1,
             "method": "initialize",
@@ -213,8 +247,20 @@ class _AccountRPC:
         if _as_object(account).get("type") != "chatgpt":
             raise _ProbeFailure("unsupported", "chatgpt_auth_required")
 
-        self._write({"id": 3, "method": "account/rateLimits/read"})
-        return self._reply(3)
+    def read_limits(self, timeout=None) -> dict:
+        if timeout is not None:
+            self.deadline = time.monotonic() + timeout
+        request_id = self.next_id
+        self.next_id += 1
+        self._write({"id": request_id, "method": "account/rateLimits/read"})
+        result = self._reply(request_id)
+        main = _as_object(result.get("rateLimits"))
+        self.last_limits = _as_object(result.get("rateLimitsByLimitId"))
+        if isinstance(main.get("limitId"), str):
+            self.last_limits = {**self.last_limits, main["limitId"]: main}
+        if self._notice_matches_read():
+            self.notice_pending = False
+        return result
 
 
 def _probe_binary(executable: str) -> Path:
@@ -243,7 +289,8 @@ def _probe_binary(executable: str) -> Path:
     raise _ProbeFailure("unsupported", "codex_native_binary_unavailable")
 
 
-def _run_probe(executable: str, auth_file: Path, timeout: float) -> dict:
+@contextmanager
+def _open_account_rpc(executable: str, auth_file: Path, timeout: float):
     binary = _probe_binary(executable)
     if not hasattr(os, "memfd_create"):
         raise _ProbeFailure("unsupported", "memory_auth_unavailable")
@@ -283,7 +330,9 @@ def _run_probe(executable: str, auth_file: Path, timeout: float) -> dict:
                 start_new_session=True,
             ) as process:
                 try:
-                    return _AccountRPC(process, deadline).read_limits()
+                    rpc = _AccountRPC(process, deadline)
+                    rpc.initialize()
+                    yield rpc
                 finally:
                     try:
                         os.killpg(process.pid, signal.SIGKILL)
@@ -292,6 +341,11 @@ def _run_probe(executable: str, auth_file: Path, timeout: float) -> dict:
                     process.wait()
     finally:
         os.close(fd)
+
+
+def _run_probe(executable: str, auth_file: Path, timeout: float) -> dict:
+    with _open_account_rpc(executable, auth_file, timeout) as rpc:
+        return rpc.read_limits()
 
 
 def _bucket_id(value: object) -> str | None:
@@ -385,6 +439,7 @@ class CodexAdapter:
         clock: Callable[[], float] = time.time,
         probe: Callable[[AccountScope | None], QuotaSnapshot] | None = None,
         binding=None,
+        watch_retry: float = 60,
     ):
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("timeout must be finite and positive")
@@ -400,6 +455,67 @@ class CodexAdapter:
         self.clock = clock
         self.probe = probe
         self.binding = binding
+        self.watch_retry = watch_retry
+        self._watch_enabled = False
+        self._watch_context = None
+        self._watch_rpc = None
+        self._watch_auth_version = None
+        self._watch_retry_at = 0.0
+
+    def watch_quota(self, enabled: bool) -> None:
+        self._watch_enabled = enabled
+        if not enabled:
+            self._close_watch()
+            self._watch_retry_at = 0
+
+    def _close_watch(self) -> None:
+        if self._watch_context is not None:
+            self._watch_context.__exit__(None, None, None)
+            self._watch_context = self._watch_rpc = None
+
+    def _watch_failed(self) -> None:
+        self._close_watch()
+        self._watch_retry_at = time.monotonic() + self.watch_retry
+
+    def _live_rpc(self):
+        if not self._watch_enabled or self.probe is not None or time.monotonic() < self._watch_retry_at:
+            return None
+        # Reopen on credential rotation; the child holds only an in-memory
+        # copy of the access credential and has no refresh token.
+        try:
+            info = self.auth_file.stat()
+        except FileNotFoundError:
+            raise _ProbeFailure("auth_required", "auth_file_unavailable") from None
+        version = (info.st_dev, info.st_ino, info.st_ctime_ns)
+        if self._watch_rpc is None or version != self._watch_auth_version:
+            self._close_watch()
+            connection = _open_account_rpc(self.executable, self.auth_file, self.timeout)
+            self._watch_rpc = connection.__enter__()
+            self._watch_context = connection
+            self._watch_auth_version = version
+        return self._watch_rpc
+
+    def wait_for_quota_change(self, timeout: float, stop) -> bool:
+        deadline = time.monotonic() + timeout
+        if self._watch_enabled and not stop.is_set():
+            try:
+                rpc = self._live_rpc()
+                if rpc is not None:
+                    return rpc.wait_for_quota_change(max(0, deadline - time.monotonic()))
+            except (_ProbeFailure, OSError, ValueError, RecursionError):
+                self._watch_failed()
+        stop.wait(max(0, deadline - time.monotonic()))
+        return False
+
+    def _read_limits(self) -> dict:
+        try:
+            rpc = self._live_rpc()
+            if rpc is not None:
+                return rpc.read_limits(self.timeout)
+        except (_ProbeFailure, OSError, ValueError, RecursionError):
+            self._watch_failed()
+            raise
+        return _run_probe(self.executable, self.auth_file, self.timeout)
 
     def capabilities(self) -> Capability:
         return Capability(
@@ -417,7 +533,7 @@ class CodexAdapter:
         if self.probe is not None:
             return self.probe(scope)
         try:
-            result = _run_probe(self.executable, self.auth_file, self.timeout)
+            result = self._read_limits()
             actual_scope = self.binding.check_quota(result) if scope is not None and self.binding is not None else None
             windows, invalid = _normalize_windows(result)
             reason = None
@@ -479,9 +595,8 @@ class CodexAdapter:
             return Decision("unknown", "quota_interruption_unverified")
         if any(bucket != _SHARED_CODEX_METER for bucket in interruption.bucket_ids):
             return Decision("attention", "quota_interruption_scope_unverified")
-        if interruption.retry_at is not None and now < interruption.retry_at:
-            reason = "rate_limit_retry_pending" if temporary else "quota_reset_pending"
-            return Decision("wait", reason, interruption.retry_at)
+        if temporary and now < interruption.retry_at:
+            return Decision("wait", "rate_limit_retry_pending", interruption.retry_at)
 
         if (session.scope is None or not session.scope.account_ref or session.scope.meter != "chatgpt"
                 or session.provider != "codex" or session.scope.provider != "codex"
@@ -493,9 +608,8 @@ class CodexAdapter:
             return Decision("unknown", "quota_snapshot_unavailable")
         if not 0 <= now - snapshot.observed_at <= self.freshness:
             return Decision("unknown", "quota_snapshot_stale")
-        if interruption.retry_at is not None and snapshot.observed_at < interruption.retry_at:
-            reason = "quota_snapshot_precedes_retry" if temporary else "quota_snapshot_precedes_reset"
-            return Decision("unknown", reason)
+        if temporary and snapshot.observed_at < interruption.retry_at:
+            return Decision("unknown", "quota_snapshot_precedes_retry")
 
         # A distinct server-reported meter has no verified relationship to this
         # subscription. The account's shared meter is never filtered by model.

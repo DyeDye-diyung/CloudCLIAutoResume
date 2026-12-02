@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import stat
 import tempfile
+from threading import Event
 import time
 import unittest
 from unittest.mock import patch
@@ -115,8 +116,22 @@ else:
     }
     if scenario == "permission_unknown":
         quota["ordinaryUsageAllowed"] = None
-    print(json.dumps({"method":"account/rateLimits/updated", "params": {"raw": "fake-notification-secret"}}), flush=True)
-    reply(3, result=quota)
+    if scenario in {"watch", "watch_drop"}:
+        main["primary"]["usedPercent"] = 100
+        quota["rateLimitsByLimitId"] = {"codex": main}
+        reply(3, result=quota)
+        if scenario == "watch_drop":
+            sys.exit(0)
+        main["primary"].update(usedPercent=0, resetsAt=7200)
+        notice = {"method": "account/rateLimits/updated", "params": {"rateLimits": main}}
+        print(json.dumps(notice), flush=True)
+        print(json.dumps(notice), flush=True)
+        receive("account/rateLimits/read", 4)
+        reply(4, result=quota)
+        print(json.dumps(notice), flush=True)
+    else:
+        print(json.dumps({"method":"account/rateLimits/updated", "params": {"raw": "fake-notification-secret"}}), flush=True)
+        reply(3, result=quota)
 
 # The client owns teardown for both successful replies and early exits.
 time.sleep(30)
@@ -199,6 +214,44 @@ class CodexProbeTest(unittest.TestCase):
         self.assertEqual(snapshot.status, "timeout")
         self.assertLess(time.monotonic() - started, 2)
         self.assertEqual([m["method"] for m in messages], ["initialize"])
+
+    def test_watch_wakes_reuses_read_connection_and_coalesces_echoes(self):
+        (self.directory / "scenario").write_text("watch")
+        adapter = CodexAdapter(str(self.fake), self.auth_file, timeout=2)
+        adapter.watch_quota(True)
+        self.addCleanup(adapter.watch_quota, False)
+        self.assertEqual(adapter.read_quota().windows[0].used_percent, 100)
+        record_path = self.directory / "record.json"
+        initial = json.loads(record_path.read_text())
+        start = time.monotonic()
+        self.assertTrue(adapter.wait_for_quota_change(2, Event()))
+        self.assertLess(time.monotonic() - start, 1.5)
+        reread = adapter.read_quota()
+        self.assertEqual((reread.windows[0].used_percent, reread.windows[0].resets_at), (0, 7200))
+        self.assertFalse(adapter.wait_for_quota_change(.03, Event()))
+        record = json.loads(record_path.read_text())
+        self.assertEqual(record["pid"], initial["pid"])
+        self.assertEqual([m["method"] for m in record["messages"]], [
+            "initialize", "initialized", "account/read", "account/rateLimits/read", "account/rateLimits/read",
+        ])
+        adapter.watch_quota(False)
+        self.assertFalse(Path(record["home"]).exists())
+
+    def test_disconnected_watch_still_allows_fallback_reads_and_reconnects(self):
+        scenario = self.directory / "scenario"
+        scenario.write_text("watch_drop")
+        adapter = CodexAdapter(str(self.fake), self.auth_file, timeout=2)
+        adapter.watch_quota(True)
+        self.addCleanup(adapter.watch_quota, False)
+        self.assertEqual(adapter.read_quota().status, "available")
+        self.assertFalse(adapter.wait_for_quota_change(.05, Event()))
+        scenario.write_text("ok")
+        self.assertEqual(adapter.read_quota().status, "available")
+        self.assertIsNone(adapter._watch_rpc)
+        scenario.write_text("watch")
+        with patch.object(adapter, "_watch_retry_at", 0):
+            self.assertEqual(adapter.read_quota().status, "available")
+            self.assertTrue(adapter.wait_for_quota_change(.5, Event()))
 
     def test_partial_data_and_explicit_ordinary_use_permission(self):
         partial, _ = self.run_probe("partial")

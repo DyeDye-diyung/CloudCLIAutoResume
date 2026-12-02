@@ -58,6 +58,13 @@ class Scheduler:
                 if task["status"] in {"waiting_quota", "ready"} and task["interrupted_at"] < self.auto_since:
                     task.update(status="observed", reason="before_auto_activation", next_check_at=None)
 
+    def cap_waiting_checks(self) -> None:
+        limit = self.clock() + self.config.waiting_quota_interval
+        with self.store.edit() as state:
+            for task in state["tasks"].values():
+                if task["status"] == "waiting_quota":
+                    task["next_check_at"] = min(task["next_check_at"], limit)
+
     def record_observations(self, batch) -> None:
         with self.store.edit() as state:
             for event in batch.events:
@@ -113,8 +120,9 @@ class Scheduler:
             retry_deadline_at=event.observed_at + self.config.max_wait_age,
         )
         if can_wait:
-            reset_check = limit.retry_at + self.config.reset_buffer if limit.retry_at is not None else now
-            task["next_check_at"] = min(max(now, reset_check), task["retry_deadline_at"])
+            reset_check = (limit.retry_at + self.config.reset_buffer) if limit.retry_at is not None else now
+            task["next_check_at"] = min(max(now, reset_check), now + self.config.waiting_quota_interval,
+                                        task["retry_deadline_at"])
             self._attach_group(state, task, now)
         elif (self.manual_review and self.manual_review(session) and limit.confirmed and limit.resumable
               and event.turn_id and event.run_id and event.coverage_complete):
@@ -176,8 +184,7 @@ class Scheduler:
                              and item["observed_at"] + self.config.idle_quota_interval > self.clock()
                              for item in recent):
             return None
-        if not force and any(task["session"]["provider"] == provider and task["status"] == "waiting_quota"
-                             and task["resets_at"] is not None and task["next_check_at"] > self.clock()
+        if not force and any(task["session"]["provider"] == provider and task["status"] in {"waiting_quota", "ready"}
                              for task in state["tasks"].values()):
             return None
         snapshot = self.adapters[provider].read_quota(None)
@@ -185,11 +192,17 @@ class Scheduler:
             state["snapshots"][key] = asdict(snapshot)
         return snapshot
 
-    def tick(self, should_stop=None) -> None:
+    def next_quota_check(self, provider: str) -> float | None:
+        return min((task["next_check_at"] for task in self.store.read()["tasks"].values()
+                    if task["session"]["provider"] == provider and task["status"] in {"waiting_quota", "ready"}),
+                   default=None)
+
+    def tick(self, should_stop=None, *, quota_changed: str | None = None) -> None:
         now = self.clock()
         due = [
             task for task in self.store.read()["tasks"].values()
-            if task["status"] in {"waiting_quota", "ready"} and task["next_check_at"] <= now
+            if task["status"] in {"waiting_quota", "ready"}
+            and (task["next_check_at"] <= now or task["session"]["provider"] == quota_changed)
         ]
         # Read each account/meter at most once per due batch, even across buckets.
         readings = {}
@@ -287,6 +300,7 @@ class Scheduler:
                 self._defer(state, saved, retry, now)
             elif ready:
                 saved.update(status="ready", reason="quota_and_session_confirmed", retry_count=0,
+                             resets_at=None, blocking_windows=[],
                              next_check_at=min(now + self.config.quota_freshness, saved["retry_deadline_at"]))
             elif reset:
                 threshold = self.config.notification_reset_threshold
@@ -298,7 +312,8 @@ class Scheduler:
                     saved.update(noticed_reset=reset, reset_noticed=True)
                 saved.update(
                     status="waiting_quota", reason="quota_still_limited", resets_at=reset, retry_count=0,
-                    next_check_at=min(reset + self.config.reset_buffer, saved["retry_deadline_at"]),
+                    next_check_at=min(reset + self.config.reset_buffer, now + self.config.waiting_quota_interval,
+                                      saved["retry_deadline_at"]),
                 )
 
     def _defer(self, state, task, reason, now):
@@ -312,7 +327,8 @@ class Scheduler:
             if task["noticed_reset"] is not None:
                 queue_notice(state, task["group_id"], "reset_changed", now, self.config.notification_delay)
                 task["noticed_reset"] = None
-        delay = min(self.config.retry_base * (2 ** min(count - 1, 30)), self.config.retry_max)
+        delay = min(self.config.retry_base * (2 ** min(count - 1, 30)), self.config.retry_max,
+                    self.config.waiting_quota_interval)
         task.update(status="waiting_quota", reason=reason, retry_count=count,
                     next_check_at=min(now + delay, task["retry_deadline_at"]))
 
@@ -451,6 +467,7 @@ class Scheduler:
             key = scope_key(original.provider, original.scope)
             quota = state["snapshots"].get(key)
             if (saved != task or now >= task["next_check_at"] or not quota
+                    or quota.get("recheck_after_dispatch")
                     or saved.get("dispatch") is not None
                     or not 0 <= now - quota["observed_at"] < self.config.quota_freshness):
                 return None
@@ -469,7 +486,7 @@ class Scheduler:
                          dispatch={"request_id": request_id, "claimed_at": now,
                                    "deadline_at": now + self.config.confirmation_timeout})
             if not simulation:
-                del state["snapshots"][key]
+                quota["recheck_after_dispatch"] = True
                 for sibling in state["tasks"].values():
                     if sibling["status"] == "ready" and sibling["session"]["scope"] == saved["session"]["scope"]:
                         sibling.update(status="waiting_quota", reason="quota_recheck_after_send",

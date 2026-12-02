@@ -40,6 +40,7 @@ class Config:
     wechat_enabled: bool = True
     quota_timeout: float = 12
     quota_freshness: float = 120
+    waiting_quota_interval: float = 60
     idle_quota_interval: float = 900
     reset_buffer: float = 60
     retry_base: float = 60

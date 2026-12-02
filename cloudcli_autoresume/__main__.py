@@ -63,6 +63,7 @@ def _adapter(config, binding=None):
         timeout=config.quota_timeout,
         freshness=config.quota_freshness,
         binding=binding,
+        watch_retry=config.waiting_quota_interval,
     )
 
 
@@ -143,7 +144,10 @@ def _status(store, config, machine):
               f"额度 {row['quota']}  候选 {row['ready']}  等待 {row['waiting']}  证据不足 {row['ineligible']}")
     for snapshot in state["snapshots"].values():
         age = time.time() - snapshot["observed_at"]
-        freshness = "新鲜" if 0 <= age < config.quota_freshness else "陈旧"
+        if snapshot.get("recheck_after_dispatch"):
+            freshness = "派发后待复查"
+        else:
+            freshness = "新鲜" if 0 <= age < config.quota_freshness else "陈旧"
         print(f"{snapshot['provider']}  额度 {snapshot['status']}  {freshness}  "
               f"{'已绑定范围' if snapshot['scope'] else '会话身份待验证'}  {snapshot['reason'] or ''}")
         for window in snapshot["windows"]:
@@ -175,11 +179,12 @@ def _observe(config, store, once, mode, *, service_log=False):
     client = _client(config)
     binding = _binding(config, instance_only=mode in {"dry-run", "auto"})
     recovery = CodexRecovery(client, Path(config.codex_auth_file).expanduser(), binding)
+    codex = _adapter(config, binding)
     def eligible(session):
         return session.provider == "codex" and (mode == "auto" or session.app_id in allowed)
 
     scheduler = Scheduler(
-        store, config, {"codex": _adapter(config, binding)}, recovery.session,
+        store, config, {"codex": codex}, recovery.session,
         manual_review=eligible if mode in {"resume", "auto"} else None,
     )
     live_notice = mode in {"resume", "auto"} and config.wechat_enabled
@@ -201,7 +206,9 @@ def _observe(config, store, once, mode, *, service_log=False):
             LOG.info("观察程序启动 [%s]", mode)
             if mode == "auto":
                 scheduler.start_auto()
+            scheduler.cap_waiting_checks()
             scheduler.recover_simulated_claims()
+            quota_changed = False
             while not stop.is_set():
                 if time.monotonic() >= next_binding_check:
                     binding_status = binding.instance_status()
@@ -234,7 +241,10 @@ def _observe(config, store, once, mode, *, service_log=False):
                 if stop.is_set():
                     break
                 scheduler.confirm_dispatches(recovery.confirm, stop.is_set)
-                scheduler.tick(stop.is_set)
+                if not once:
+                    codex.watch_quota(scheduler.next_quota_check("codex") is not None)
+                    quota_changed = quota_changed or codex.wait_for_quota_change(0, stop)
+                scheduler.tick(stop.is_set, quota_changed="codex" if quota_changed else None)
                 dispatched = None
                 live_resume = mode == "resume" or (mode == "auto" and binding_status == "verified")
                 if live_resume and observed and not stop.is_set():
@@ -261,12 +271,18 @@ def _observe(config, store, once, mode, *, service_log=False):
                             config.timezone, live=live_notice)
                 if once:
                     break
-                stop.wait(config.poll_interval)
+                next_check = scheduler.next_quota_check("codex")
+                codex.watch_quota(next_check is not None)
+                delay = config.poll_interval
+                if next_check is not None:
+                    delay = min(delay, max(0, next_check - time.time()))
+                quota_changed = codex.wait_for_quota_change(delay, stop)
     except (CloudCLIError, ConfigError, OSError, StateError) as error:
         if service_log:
             LOG.error("侧车运行暂停 [%s]", type(error).__name__)
         raise
     finally:
+        codex.watch_quota(False)
         client.close()
         LOG.info("观察程序退出 [%s]", mode)
         if log_handler:
