@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import base64
 from datetime import datetime
+import fcntl
 import hashlib
 import json
 import os
@@ -335,9 +336,7 @@ class CodexBinding:
                     return env, generation
         raise _Unverified("binding_service_changed")
 
-    def _verify(self, metadata: dict) -> tuple[tuple[str, str, str], AccountScope]:
-        from .codex import _ProbeFailure, _probe_binary
-
+    def _bound_context(self, metadata: dict):
         version = metadata.get("version")
         if type(version) is not int or version not in (1, 2) or metadata.get("origin") != self.cloudcli_url:
             raise _Unverified("binding_configuration_changed")
@@ -357,24 +356,35 @@ class CodexBinding:
         config_version = _file_version(config_file) if config_file.exists() else None
         if config_version != metadata["config_version"]:
             raise _Unverified("binding_config_changed")
-        env, _ = self._bound_service(metadata, version)
+        env, generation = self._bound_service(metadata, version)
         if _codex_home(env) != root:
             raise _Unverified("binding_service_changed")
-        if version == 2 and _instance_facts(env) != metadata["instance_files"]:
-            raise _Unverified("cloudcli_runtime_files_changed")
-        try:
-            binary = _probe_binary(self.executable).resolve(strict=True)
-        except _ProbeFailure:
-            raise _Unverified("binding_probe_unavailable") from None
-        if str(binary) != metadata["binary"] or _file_version(binary) != metadata["binary_version"]:
-            raise _Unverified("binding_executable_changed")
         identity = _identity(auth_file)
         if _identity_ref(identity) != metadata["identity_ref"]:
             raise _Unverified("binding_identity_changed")
         ref = metadata["account_ref"]
         if not isinstance(ref, str) or re.fullmatch(r"local-[0-9a-f]{24}", ref) is None:
             raise _Unverified("binding_scope_invalid")
-        return identity, AccountScope("codex", ref, "chatgpt")
+        return identity, AccountScope("codex", ref, "chatgpt"), env, generation
+
+    def _probe_version(self) -> tuple[str, list[int]]:
+        from .codex import _ProbeFailure, _probe_binary
+
+        try:
+            binary = _probe_binary(self.executable).resolve(strict=True)
+        except _ProbeFailure:
+            raise _Unverified("binding_probe_unavailable") from None
+        return str(binary), _file_version(binary)
+
+    def _verify(self, metadata: dict, *, expected_service=None) -> tuple[tuple[str, str, str], AccountScope]:
+        identity, scope, env, generation = self._bound_context(metadata)
+        if expected_service is not None and (env, generation) != expected_service:
+            raise _Unverified("binding_service_changed")
+        if metadata["version"] == 2 and _instance_facts(env) != metadata["instance_files"]:
+            raise _Unverified("cloudcli_runtime_files_changed")
+        if self._probe_version() != (metadata["binary"], metadata["binary_version"]):
+            raise _Unverified("binding_executable_changed")
+        return identity, scope
 
     def instance_status(self) -> str:
         try:
@@ -387,6 +397,42 @@ class CodexBinding:
             return str(error)
         except FileNotFoundError:
             return "instance_binding_or_service_missing"
+        except (OSError, ValueError, KeyError, IndexError, TypeError, RecursionError):
+            return "local_runtime_evidence_unavailable"
+
+    def refresh_instance_runtime(self, timeout: float) -> str:
+        """Renew the same account's binding after an in-place Codex binary update."""
+        from .codex import _ProbeFailure, _run_probe
+
+        try:
+            meta = _private_json(self.path)
+            if meta.get("version") != 2:
+                return "instance_binding_required"
+            identity, _, env, generation = self._bound_context(meta)
+            files = _instance_facts(env)
+            previous = meta["instance_files"]
+            # Keep trusting only the installation and resolver from the live capture.
+            if files[:3] != previous[:3] or [row[0] for row in files] != [row[0] for row in previous]:
+                return "cloudcli_runtime_files_changed"
+            binary, binary_version = self._probe_version()
+            if binary != meta["binary"] or [binary, binary_version] not in files[3:]:
+                return "binding_executable_changed"
+            if files == previous:
+                return "verified" if binary_version == meta["binary_version"] else "binding_executable_changed"
+            if _verify_resolver(env, generation[1], Path(binary)) != files:
+                return "cloudcli_runtime_files_changed"
+            auth_file = Path(meta["codex_home"]) / "auth.json"
+            if not _quota_matches(_run_probe(binary, auth_file, timeout), identity, meta["bucket"]):
+                return "probe_workspace_plan_or_bucket_differs"
+            # This renews the runtime evidence for the existing account and capture boundary.
+            updated = dict(meta, service=generation, binary_version=binary_version, instance_files=files)
+            self._verify(updated, expected_service=(env, generation))
+            _save(self.path, updated, replace_existing=True, previous=meta)
+            return "verified"
+        except _Unverified as error:
+            return str(error)
+        except _ProbeFailure as error:
+            return error.reason
         except (OSError, ValueError, KeyError, IndexError, TypeError, RecursionError):
             return "local_runtime_evidence_unavailable"
 
@@ -668,22 +714,29 @@ def _capture(binding: CodexBinding, service_pid: int, app_id: str, deadline: flo
     }
 
 
-def _save(path: Path, metadata: dict, *, replace_existing: bool = False) -> None:
+def _save(path: Path, metadata: dict, *, replace_existing: bool = False, previous: dict | None = None) -> None:
     if path.resolve().is_relative_to(Path(__file__).resolve().parents[2]):
         raise _Unverified("binding_must_be_outside_repository")
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with NamedTemporaryFile("w", dir=path.parent, delete=False) as stream:
-        temporary = Path(stream.name)
-        try:
-            json.dump(metadata, stream)
-            stream.flush()
-            os.fsync(stream.fileno())
-            if replace_existing:
-                os.replace(temporary, path)
-            else:
-                os.link(temporary, path)
-        finally:
-            temporary.unlink(missing_ok=True)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        if previous is not None and _private_json(path) != previous:
+            raise _Unverified("binding_changed_during_refresh")
+        with NamedTemporaryFile("w", dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            try:
+                json.dump(metadata, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+                if replace_existing:
+                    os.replace(temporary, path)
+                else:
+                    os.link(temporary, path)
+            finally:
+                temporary.unlink(missing_ok=True)
+    finally:
+        os.close(directory)
 
 
 def main(argv: list[str] | None = None) -> int:

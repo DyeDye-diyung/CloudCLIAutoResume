@@ -95,12 +95,70 @@ class CodexBindingTest(unittest.TestCase):
         self.assertIsNone(self.binding.check_quota({**self.response, "rateLimitsByLimitId": {"other": {}}}))
 
     def instance_binding(self):
-        files = [["resolver", [1, 2, 3, 4]]]
-        self.start_patch("binding._instance_facts", return_value=files)
+        files = [[name, [1, 2, 3, 4]] for name in ("resolver", "runtime", "sdk")]
+        files.append([str(self.binary), _file_version(self.binary)])
+        instance_facts = self.start_patch("binding._instance_facts", return_value=files)
         self.metadata.update(version=2, instance_files=files)
         self.metadata.pop("project")
         self.metadata.pop("model")
         self.attestation.write_text(json.dumps(self.metadata))
+        return instance_facts
+
+    def updated_runtime(self):
+        instance_facts = self.instance_binding()
+        self.binary.write_bytes(b"updated codex")
+        instance_facts.return_value = [*self.metadata["instance_files"][:3],
+                                       [str(self.binary), _file_version(self.binary)]]
+        resolver = self.start_patch("binding._verify_resolver", return_value=instance_facts.return_value)
+        probe = self.start_patch("codex._run_probe", return_value=self.response)
+        return instance_facts, resolver, probe
+
+    def test_runtime_update_renews_the_same_instance_scope(self):
+        facts, resolver, probe = self.updated_runtime()
+        self.assertEqual(self.binding.instance_status(), "cloudcli_runtime_files_changed")
+        probe.assert_not_called()
+        self.assertEqual(self.binding.refresh_instance_runtime(8), "verified")
+        resolver.assert_called_once_with({"HOME": str(self.directory)}, self.generation[1], self.binary)
+        probe.assert_called_once_with(str(self.binary), self.auth, 8)
+        self.assertEqual(json.loads(self.attestation.read_text()), dict(
+            self.metadata, instance_files=facts.return_value, binary_version=_file_version(self.binary),
+        ))
+        self.assertEqual(self.binding.instance_status(), "verified")
+        self.assertEqual(self.binding.check_quota(self.response), self.binding.instance_scope())
+
+    def test_runtime_update_requires_original_cloudcli_files_and_account(self):
+        facts, resolver, probe = self.updated_runtime()
+        updated = facts.return_value
+        facts.return_value = [["resolver", [1, 2, 3, 5]], *updated[1:]]
+        self.assertEqual(self.binding.refresh_instance_runtime(8), "cloudcli_runtime_files_changed")
+        facts.return_value = updated
+        self.write_auth("workspace-a", "user-b")
+        self.assertEqual(self.binding.refresh_instance_runtime(8), "binding_identity_changed")
+        resolver.assert_not_called()
+        probe.assert_not_called()
+        self.assertEqual(json.loads(self.attestation.read_text()), self.metadata)
+
+    def test_runtime_update_requires_matching_resolver_and_server_meter(self):
+        facts, resolver, probe = self.updated_runtime()
+        resolver.side_effect = _Unverified("cloudcli_codex_selection_unverified")
+        self.assertEqual(self.binding.refresh_instance_runtime(8), "cloudcli_codex_selection_unverified")
+        probe.assert_not_called()
+        resolver.side_effect = None
+        probe.return_value = dict(self.response, rateLimitsByLimitId={"other": {}})
+        self.assertEqual(self.binding.refresh_instance_runtime(8), "probe_workspace_plan_or_bucket_differs")
+        self.assertEqual(json.loads(self.attestation.read_text()), self.metadata)
+
+    def test_runtime_update_does_not_replace_a_concurrent_binding(self):
+        _, _, probe = self.updated_runtime()
+        manual = dict(self.metadata, account_ref="local-" + "c" * 24)
+
+        def probe_during_rebind(*_):
+            self.attestation.write_text(json.dumps(manual))
+            return self.response
+
+        probe.side_effect = probe_during_rebind
+        self.assertEqual(self.binding.refresh_instance_runtime(8), "binding_changed_during_refresh")
+        self.assertEqual(json.loads(self.attestation.read_text()), manual)
 
     def test_instance_binding_shares_projects_and_models_only_with_matching_meter_and_origin(self):
         self.instance_binding()

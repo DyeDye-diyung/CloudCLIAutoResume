@@ -212,6 +212,11 @@ def _observe(config, store, once, mode, *, service_log=False):
             while not stop.is_set():
                 if time.monotonic() >= next_binding_check:
                     binding_status = binding.instance_status()
+                    if mode == "auto" and binding_status == "cloudcli_runtime_files_changed":
+                        binding_status = binding.refresh_instance_runtime(config.quota_timeout)
+                        if binding_status == "verified":
+                            codex.watch_quota(False)
+                            LOG.info("Codex 实例绑定已通过运行时复核")
                     with store.edit() as state:
                         discovery = state["discovery"]
                         previous = discovery.get("codex_instance_binding")
