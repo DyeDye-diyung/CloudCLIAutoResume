@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from .config import Config
 from .notify import queue_notice
-from .providers.base import AccountScope, Interruption, QuotaSnapshot, QuotaWindow, RunEvent, Session
+from .providers.base import AccountScope, Interruption, MeterScope, QuotaScope, QuotaSnapshot, QuotaWindow, RunEvent, Session
 from .state import StateStore
 
 ACTIVE = {"observed", "waiting_quota", "ready"}
@@ -17,15 +17,23 @@ COMPATIBLE_SETTINGS = (
 )
 
 
-def scope_key(provider: str, scope: AccountScope | None) -> str:
+def scope_key(provider: str, scope: QuotaScope | None) -> str:
     if scope is None:
         return f"{provider}:unbound"
+    if isinstance(scope, MeterScope):
+        return f"{provider}:meter:{scope.meter}"
     # Length prefixes keep account and meter values unambiguous.
     return f"{provider}:{len(scope.account_ref)}:{scope.account_ref}:{scope.meter}"
 
 
+def _scope_from_record(scope):
+    if not scope:
+        return None
+    return AccountScope(**scope) if "account_ref" in scope else MeterScope(**scope)
+
+
 def session_from_record(record: dict) -> Session:
-    return Session(**{**record, "scope": AccountScope(**record["scope"]) if record["scope"] else None})
+    return Session(**{**record, "scope": _scope_from_record(record["scope"])})
 
 
 def resume_message(prompt: str, request_id: str) -> str:
@@ -72,6 +80,10 @@ class Scheduler:
             state["cursors"] = batch.cursors
             state["discovery"] = batch.discovery
             self._prune(state, self.clock())
+
+    def record_manual_interruption(self, state, event):
+        """Queue one operator-attested interruption in the caller's state transaction."""
+        return self._record_event(state, event)
 
     def _record_event(self, state: dict, event: RunEvent) -> None:
         session = event.session
@@ -128,6 +140,7 @@ class Scheduler:
               and event.turn_id and event.run_id and event.coverage_complete):
             self._attach_group(state, task, now)
             self._attention(state, task, reason, now)
+        return task
 
     @staticmethod
     def _same_failure(task: dict, event: RunEvent) -> bool:
@@ -192,12 +205,13 @@ class Scheduler:
             state["snapshots"][key] = asdict(snapshot)
         return snapshot
 
-    def next_quota_check(self, provider: str) -> float | None:
+    def next_quota_check(self, provider: str, *, eligible=None) -> float | None:
         return min((task["next_check_at"] for task in self.store.read()["tasks"].values()
-                    if task["session"]["provider"] == provider and task["status"] in {"waiting_quota", "ready"}),
+                    if task["session"]["provider"] == provider and task["status"] in {"waiting_quota", "ready"}
+                    and (eligible is None or eligible(session_from_record(task["session"])))),
                    default=None)
 
-    def tick(self, should_stop=None, *, quota_changed: str | None = None) -> None:
+    def tick(self, should_stop=None, *, quota_changed: str | None = None, eligible=None) -> None:
         now = self.clock()
         due = [
             task for task in self.store.read()["tasks"].values()
@@ -210,6 +224,8 @@ class Scheduler:
             if should_stop is not None and should_stop():
                 return
             original = session_from_record(task["session"])
+            if eligible is not None and not eligible(original):
+                continue
             if self.clock() >= task["retry_deadline_at"]:
                 self._update(task, attention="retry_deadline_reached")
                 continue
@@ -473,7 +489,7 @@ class Scheduler:
                 return None
             snapshot = QuotaSnapshot(**{
                 **quota,
-                "scope": AccountScope(**quota["scope"]) if quota["scope"] else None,
+                "scope": _scope_from_record(quota["scope"]),
                 "windows": tuple(QuotaWindow(**window) for window in quota["windows"]),
             })
             decision = self.adapters[original.provider].decide_readiness(

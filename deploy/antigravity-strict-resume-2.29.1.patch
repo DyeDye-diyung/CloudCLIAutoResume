@@ -1,0 +1,153 @@
+--- a/dist-server/server/index.js
++++ b/dist-server/server/index.js
+@@ -195,7 +195,8 @@
+         status: 'ok',
+         timestamp: new Date().toISOString(),
+         installMode,
+-        version: RUNNING_VERSION
++        version: RUNNING_VERSION,
++        ...(process.env.CLOUDCLI_ANTIGRAVITY_REQUIRE_SANDBOX === '1' ? { antigravityStrictResume: 1 } : {}),
+     });
+ });
+ // The bridge entry a resident Codex process calls authenticates itself with
+--- a/dist-server/server/modules/websocket/services/chat-websocket.service.js
++++ b/dist-server/server/modules/websocket/services/chat-websocket.service.js
+@@ -48,6 +48,7 @@
+     'taskContinuationContext',
+     'taskContinuationLifecycle',
+     'taskContinuationTarget',
++    'strictAntigravityResume',
+ ]);
+ /** Removes options that only the server may use to resume or register tasks. */
+ function readClientRuntimeOptions(value) {
+@@ -341,7 +342,39 @@
+     if (!resolved) {
+         return;
+     }
+-    await dispatchRun(ws, userId, resolved.sessionId, resolved.session, data, dependencies);
++    if (!Object.hasOwn(data, 'strictAntigravityResume')) {
++        await dispatchRun(ws, userId, resolved.sessionId, resolved.session, data, dependencies);
++        return;
++    }
++    const { sessionId, session, provider } = resolved;
++    const strict = readObjectRecord(data.strictAntigravityResume);
++    const options = readObjectRecord(data.options) ?? {};
++    if (provider !== 'antigravity' || process.env.CLOUDCLI_ANTIGRAVITY_REQUIRE_SANDBOX !== '1') {
++        sendProtocolError(ws, 'STRICT_RESUME_UNAVAILABLE', 'Strict Antigravity resume is unavailable.', sessionId);
++        return;
++    }
++    if (!strict || typeof strict.requestId !== 'string' || !/^[0-9a-f]{32}$/.test(strict.requestId)
++        || typeof strict.nativeId !== 'string' || !UUID_PATTERN.test(strict.nativeId)
++        || strict.nativeId !== session.provider_session_id || strict.projectPath !== session.project_path
++        || typeof strict.projectPath !== 'string' || !path.isAbsolute(strict.projectPath)
++        || !Number.isSafeInteger(strict.nativeStep) || strict.nativeStep < 0
++        || typeof options.model !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(options.model)
++        || !['low', 'medium', 'high', 'xhigh', 'max'].includes(options.effort)
++        || strict.nativeModel !== options.model + '-' + options.effort
++        || !['default', 'acceptEdits', 'plan'].includes(options.permissionMode)
++        || options.model !== session.model || options.effort !== session.effort
++        || options.permissionMode !== session.permission_mode || session.isArchived
++        || typeof data.content !== 'string' || !data.content.endsWith('[CloudCLIAutoResume:' + strict.requestId + ']')
++        || dependencies.runtime.isBackgroundWorkPending(sessionId)) {
++        sendProtocolError(ws, 'STRICT_RESUME_TARGET_CHANGED', 'Strict Antigravity resume target changed.', sessionId);
++        return;
++    }
++    const exactOptions = { model: options.model, effort: options.effort, permissionMode: options.permissionMode };
++    await dispatchRun(ws, userId, sessionId, session, { ...data, options: exactOptions }, dependencies,
++        { strictAntigravityResume: strict }, (run) => {
++            sendJson(ws, { kind: 'strict_resume_accepted', sessionId, runId: run.runId,
++                nativeId: strict.nativeId, requestId: strict.requestId });
++        });
+ }
+ /**
+  * Shared front half of `chat.send` and `chat.edit-send`: the session row and
+--- a/dist-server/server/modules/providers/list/antigravity/antigravity-runtime.provider.js
++++ b/dist-server/server/modules/providers/list/antigravity/antigravity-runtime.provider.js
+@@ -10,11 +10,12 @@
+ import fsp from 'node:fs/promises';
+ import path from 'node:path';
+ import crossSpawn from 'cross-spawn';
++import Database from 'better-sqlite3';
+ import { notifyRunFailed, notifyRunStopped, rememberSessionReplyPreview } from '../../../../modules/notifications/index.js';
+ import { appendFilesInputTag, appendImagesInputTag, normalizeAttachmentDescriptors, } from '../../../../shared/image-attachments.js';
+ import { LOCAL_AGENT_TASK_TYPE, LOCAL_BASH_TASK_TYPE, createBackgroundTasksStatusMessage, createTaskStatusMessage, } from '../../../../modules/providers/shared/background-work/task-status.js';
+-import { createCompleteMessage, createNormalizedMessage, generateMessageId, readObjectRecord, readOptionalString, sanitizeLeafDirectoryName, } from '../../../../shared/utils.js';
+-import { getAntigravityAcpDataRoot, getAntigravityDataRoot, getAntigravityTranscriptCandidates } from './antigravity-data-root.js';
++import { createCompleteMessage, createNormalizedMessage, generateMessageId, parseAntigravityWorkspacePath, readObjectRecord, readOptionalString, sanitizeLeafDirectoryName, } from '../../../../shared/utils.js';
++import { getAntigravityAcpDataRoot, getAntigravityDataRoot, getAntigravitySummariesDbPath, getAntigravityTranscriptCandidates } from './antigravity-data-root.js';
+ import { tryResolveEnginePath } from './antigravity-engine-path.js';
+ import { buildAntigravitySubprocessEnv } from './antigravity-subprocess-env.js';
+ import { createAgentTranscriptTail } from './antigravity-agent-tail.js';
+@@ -26,6 +27,26 @@
+ import { AntigravityAcpTranslator } from './antigravity-acp-translator.js';
+ import { antigravityAcpCards, formatQuestionAnswers } from './antigravity-acp-bridge.js';
+ import { ANTIGRAVITY_QUESTION_TOOL as QUESTION_TOOL_NAME } from './antigravity-question.js';
++
++function verifyStrictResumeHead(strict) {
++    const db = new Database(getAntigravitySummariesDbPath(), { readonly: true, fileMustExist: true, timeout: 500 });
++    try {
++        const rows = db.prepare(
++            'SELECT workspace_uris, last_user_input_step_index, not_fully_idle, killed, app_data_dir '
++            + 'FROM conversation_summaries WHERE conversation_id = ? LIMIT 2',
++        ).all(strict.nativeId);
++        const row = rows[0];
++        if (rows.length !== 1 || parseAntigravityWorkspacePath(row.workspace_uris) !== strict.projectPath
++            || row.last_user_input_step_index !== strict.nativeStep
++            || row.not_fully_idle !== 0 || row.killed !== 0 || row.app_data_dir !== 'antigravity-cli') {
++            throw new Error('Strict Antigravity resume native head changed');
++        }
++    }
++    finally {
++        db.close();
++    }
++}
++
+ /** The live `tool_result` carrying an agent's final report back to its `Agent` card. */
+ function createAgentReportResult(sessionId, toolId, report) {
+     return createNormalizedMessage({
+@@ -1381,6 +1402,11 @@
+             });
+             release = () => manager.release(sessionKey, handle);
+             capturedSessionId = handle.sessionId;
++            const strictResume = options.strictAntigravityResume;
++            if (strictResume && (providerSessionId !== strictResume.nativeId || handle.sessionId !== strictResume.nativeId
++                || cwd !== strictResume.projectPath || permissionMode === 'bypassPermissions')) {
++                throw new Error('Strict Antigravity resume native target changed');
++            }
+             // agy's session/load replays the whole conversation history as live
+             // session/update frames (probes: dozens of tool frames plus every old
+             // reply, streaming for a long time). The client already shows that
+@@ -1415,7 +1441,7 @@
+             // effort as an id suffix. A catalog lookup failure degrades to raw ids.
+             const model = readOptionalString(options.model);
+             const effort = readOptionalString(options.effort);
+-            const catalog = model ? await new Promise((resolve) => {
++            const catalog = model && !strictResume ? await new Promise((resolve) => {
+                 const onAbort = () => resolve(null);
+                 cancellation.signal.addEventListener('abort', onAbort, { once: true });
+                 void context.getProviderModels().then(resolve, () => resolve(null)).finally(() => {
+@@ -1449,7 +1475,14 @@
+             // and matched against the session's available list; an unknown
+             // combination keeps the engine's current model. The real-engine
+             // acceptance pass verifies the switch actually takes effect.
+-            if (modelArgs.model) {
++            if (strictResume) {
++                if (!handle.availableModelIds.includes(strictResume.nativeModel)) {
++                    throw new Error('Strict Antigravity resume exact model unavailable');
++                }
++                await handle.client.request('session/set_model', { sessionId: handle.sessionId, modelId: strictResume.nativeModel });
++                handle.currentModelId = strictResume.nativeModel;
++            }
++            else if (modelArgs.model) {
+                 const candidates = [
+                     modelArgs.effort ? `${modelArgs.model}-${modelArgs.effort}` : null,
+                     modelArgs.model,
+@@ -2110,6 +2143,8 @@
+             // from here on, an unbound receipt can only be this run's own spawn.
+             await seedBoundSpawnIds();
+             cancellation.signal.throwIfAborted();
++            if (strictResume)
++                verifyStrictResumeHead(strictResume);
+             let promptPromise = sendPrompt(promptWithAttachments);
+             const awaitTurnEnd = () => Promise.race([
+                 promptPromise.then((result) => ({ ended: 'response', result })),

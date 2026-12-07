@@ -87,68 +87,56 @@ pm2 save
 - `observed` 表示已观察到中断或缺口，证据尚不完整。`waiting_quota` 等待可确认的额度。`ready` 是只读候选。`needs_attention` 需要人工核对。`accepted` 表示已观察到原生接纳，`resumed` 表示已有同线程新轮次的运行证据。
 - 常规查询和普通会话结束不触发通知。额度事件按窗口合并，观察模式使用本地日志，默认使用北京时间。
 
-## Antigravity 并行观察
+## Antigravity 人工标记与自动续跑
 
-侧车可观察现有 fork `127.0.0.1:3102`。`antigravity_enabled` 默认关闭。启用后，同一个 PM2 侧车以独立线程观察 fork。Codex 继续使用原鉴权、状态和调度。fork 使用独立的 `~/.config/cloudcli-autoresume/antigravity.jwt` 和 `<state_dir>/antigravity/`，只订阅 Antigravity 运行。网页和原生 ID 分开核对。存储的会话标题使用 app ID，避免保存网页摘要。
+同一个 PM2 侧车观察 fork `127.0.0.1:3102`。fork 使用独立 JWT、游标和 `<state_dir>/antigravity/`，只订阅 Antigravity 运行。生产入口继续负责 Codex。Antigravity 使用已核验实例内的模型组计量，服务不采集或比较 Google 账号标识。更换 agy 登录前请取消或处理旧等待任务。
 
-| Codex 验收基线 | fork 当前证据 |
-| --- | --- |
-| 分页发现、运行观测与断线重连 | 原生 HTTP、WS 增量重放、运行 ID 和流代际核对已实现。可用精确原生 ID 查询本机 agy 工作区和最后用户步骤。缺帧、后台活动及原生失败轮次无法关联时保留观察。 |
-| 额度中断分类、账户和计量绑定 | fork 只读额度接口调用官方 agy，轮询显示模型组的五小时和周额度。现有接口没有可关联的额度更新事件，也没有失败轮次与 Google 账号及具体额度窗口的同源证据。额度快照保持未绑定。 |
-| 历史时间边界、重启状态、去重及人工接管 | fork 独立保存观察游标、时间边界和去重状态。已观察到的批准、取消和后续活动保留原调度器的处理。当前未建立可发送的 Antigravity 等待任务。 |
-| 隔离恢复、显式原设置、接纳与运行对账 | fork 原生 `chat.send` 用 app ID 定位，ACP `session/load` 针对原生 ID。fork 丢弃 ACP 结构化终止字段，模型设置失败可以沿用原模型，HTTP 设置只代表网页保存的选择，WS 帧缺少一次性请求号到原生轮次的关联。当前各模式的 Antigravity 有效模式均为 `observe`。 |
-| 实例重启和升级复核 | 核对实例标记、HTTP 版本、进程、监听、安装和数据目录，以及 fork 配置实际指定的 agy。检测同安装重启、两个程序分别或同时变化。实例身份变化进入隔离，已识别变化可经既有 Go-WXPush 通知。Google 账号变更无法从当前接口可靠识别，账号始终未绑定。 |
-
-独立额度探测使用 `GET /api/providers/quota?provider=antigravity&refresh=true`。该 fork 在宿主上执行官方 `agy --print /usage --output-format json`，对应 agy 1.5.22 起提供的 `agy usage --json`。侧车一次只进行一个额度读取，默认空闲每 900 秒查询，读失败时有界退避。测试替身验证窗口提前变化与失败去重。实际侧车不会使用重置卡。 [Google Antigravity 额度文档](https://antigravity.google/docs/cli/commands/usage/)
-
-### 宿主隔离验收
-
-在 VPS 的 `research` SSH 会话中运行。网页登录账号与 Google OAuth 分开。交互登录使用 fork 网页账号，JWT 只写入私有文件。先使用临时侧车状态目录。
+在 fork 中确认中断确由额度造成，然后依次核对和标记原轮次：
 
 ```bash
 cd /home/research/workspace/projects/CloudCLIAutoResume
-.venv/bin/python -B -m cloudcli_autoresume login --instance antigravity
-antigravity_check_dir="$(mktemp -d /tmp/antigravity-autoresume.XXXXXXXX)"
-trap 'rm -r -- "$antigravity_check_dir"' EXIT
-printf '{"state_dir":"%s","wechat_enabled":false}\n' "$antigravity_check_dir" > "$antigravity_check_dir/config.json"
-.venv/bin/python -B -m cloudcli_autoresume --config "$antigravity_check_dir/config.json" check --instance antigravity --quota
-.venv/bin/python -B -m cloudcli_autoresume --config "$antigravity_check_dir/config.json" run --instance antigravity --mode observe --once
-.venv/bin/python -B -m cloudcli_autoresume --config "$antigravity_check_dir/config.json" status --instance antigravity --json
+.venv/bin/python -B -m cloudcli_autoresume check --instance antigravity --session-id <网页会话ID>
+.venv/bin/python -B -m cloudcli_autoresume mark-antigravity-quota <网页会话ID> --native-step <native_user_step>
+.venv/bin/python -B -m cloudcli_autoresume status --instance antigravity
 ```
 
-检查应返回 `cloudcli.authenticated: true`。可以给 `check` 加 `--session-id <专用试点网页会话 ID>`，核对 `session.mapping: matched`、两个 ID、准确项目路径和后台状态。`check --instance antigravity --auto-ready` 当前返回 2，显示缺失证据。第一次观察会为已活动的运行建立边界，短任务在轮询间完成时只会保留可取得的证据。
+标记命令复查项目、双 ID、原生步骤、模型、推理等级、权限和空闲状态。模型组通过标识匹配到 Gemini 或第三方的五小时及周窗口。窗口缺失、模型组不明或重置值缺失时，相关任务无法派发。普通错误、裸 429 和没有人工标记的轮次继续观察。取消等待使用 `cancel <任务ID> --instance antigravity`。
 
-`agy_auth.authenticated` 单独表示引擎登录状态。`account_identity_reported` 仅表示认证接口是否返回身份字段，账号原值不输出。`session.stored_options` 来自 fork 的会话设置，`session.native_model` 来自同一原生用户步骤后出现的模型记录。遇到后续输入、日志截断或模型不一致时，原生模型保持未知。
+`dry-run` 可演练队列与额度判定。隔离 `resume` 只允许 `resume_session_ids` 中的会话。严格接口经过核验后，`auto` 可派发人工标记的任务。发出后断线时只查原生对账，结果不明转人工。fork 接纳与原生开始分开记录。原生确认要求立即后继的输入标记和实际模型一致。一个原生会话应始终由同一入口推进。
 
-在现有专用试点上已执行一次健康续聊。JWT WebSocket 登记了新 fork 运行，并返回成功终态。原生转录在同一会话写入了带单次测试标记的第 62 个用户步骤，记录的实际模型为 `gemini-4-neon-high`。请求带原 `acceptEdits` 模式，安装版的 ACP 路径须确认模式才发送 prompt。原生摘要比 WS 终态更晚进入空闲，随后经只读复查确认空闲。权限配置细节、服务端幂等回执及真实额度中断仍待端到端验收。
+`check --instance antigravity --quota` 使用 fork 宿主的官方只读额度命令。有任一模型组的两个窗口清楚可读时，`verified_meters` 显示该组。该组仍受限时保持等待。额度早于预计时间恢复时，侧车在新鲜快照中核对两个窗口。 [Google Antigravity 额度文档](https://antigravity.google/docs/cli/commands/usage/)
 
-安装版 agy 1.5.25 的认证接口实测没有返回账号标识。ACP 标准的停止原因没有额度类型，公开反馈也记录了 agy 将耗尽报告为消息文本的路径。fork 的 Agent HTTP 接口只接受 Antigravity 的 `bypassPermissions`，原权限验收走 JWT WebSocket。自动派发仍需要同一失败轮次的结构化额度与计量证据，以及严格设置核对、单次接纳和原生运行的关联。 [ACP 停止原因](https://agentclientprotocol.com/protocol/v1/prompt-turn#stop-reasons) · [agy 额度错误反馈](https://github.com/google-antigravity/antigravity-cli/issues/1485)
+### fork 严格续聊补丁
 
-### 维护窗口启用独立观察
+fork 2.29.1 的普通发送可能在模型设置失败时沿用旧模型。仓库的定向补丁为严格请求增加独立接纳回执，并在真正发送前重查确切原生步号以及确认模型、推理等级和权限。普通发送继续走自身流程。没有严格能力标记的实例只观察。当前安装和版本更新均须先通过隔离验收。
 
-隔离验证后，以 `research` 在既有维护窗口更新私有配置。命令保留现有配置项，并复用原 PM2 实例与 `auto` 模式。
+在既有维护窗口，以 `research` 在宿主执行：
 
 ```bash
 cd /home/research/workspace/projects/CloudCLIAutoResume
-.venv/bin/python -B - <<'PY'
-from pathlib import Path
-from tempfile import NamedTemporaryFile
-import json
-
-path = Path.home() / ".config/cloudcli-autoresume/config.json"
-path.parent.mkdir(mode=0o700, exist_ok=True)
-values = json.loads(path.read_text()) if path.exists() else {}
-values["antigravity_enabled"] = True
-with NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as output:
-    json.dump(values, output, ensure_ascii=False, indent=2)
-    output.write("\n")
-Path(output.name).replace(path)
-PY
-pm2 restart ecosystem.config.cjs --only cloudcli-autoresume --env auto
-.venv/bin/python -B -m cloudcli_autoresume status --json
-.venv/bin/python -B -m cloudcli_autoresume status --instance antigravity --json
+fork_app=/home/research/services/cloudcli-antigravity/app
+strict_patch="$PWD/deploy/antigravity-strict-resume-2.29.1.patch"
+patch --batch --forward --fuzz=0 --dry-run -p1 -d "$fork_app" -i "$strict_patch" &&
+patch --batch --forward --fuzz=0 -p1 -d "$fork_app" -i "$strict_patch" &&
+pm2 restart cloudcli-antigravity &&
+.venv/bin/python -B -m cloudcli_autoresume check --instance antigravity --auto-ready
 ```
 
-生产应继续显示 `auto`、原 Codex 绑定及已有状态。fork 应显示 `effective_mode: observe`、独立发现统计和未绑定的额度。复核通过后用 `pm2 save` 保存现有开机清单。
+预期见到 `fork_runtime: verified`、`auto_ready: true` 和可读的模型组。补丁不能预检时停止，并核对当前 fork 版本。已应用的补丁可在维护窗口以相同路径执行 `patch --batch --fuzz=0 -R -p1 -d "$fork_app" -i "$strict_patch"`，随后重启 fork。
+
+### 专用会话隔离验收
+
+先在专用测试会话核对现有 app ID 和 `native_user_step`。在临时状态目录设置 `resume_session_ids` 为该 app ID，关闭微信，并将 `resume_prompt` 设为只回答短标记、不调用工具的提示。以下命令只在专用会话、临时状态下演练模拟额度中断：
+
+```bash
+.venv/bin/python -B -m cloudcli_autoresume --config <临时配置> mark-antigravity-quota <网页会话ID> --native-step <步号>
+.venv/bin/python -B -m cloudcli_autoresume --config <临时配置> run --instance antigravity --mode resume --once
+.venv/bin/python -B -m cloudcli_autoresume --config <临时配置> run --instance antigravity --mode resume --once
+.venv/bin/python -B -m cloudcli_autoresume --config <临时配置> status --instance antigravity
+```
+
+第一轮尝试接纳，后续只处理已保存的发送意图。看到 `resumed` 即已核对同一原生线程的实际开始。测试过程中无需重复标记。此前在未补丁的 fork 上已实机验证普通原生续聊、双 ID 和 `gemini-4-neon-high`，严格自动链路的实机验收要以补丁后的隔离结果为准。
+
+隔离通过后，用 `pm2 restart ecosystem.config.cjs --only cloudcli-autoresume --env auto` 更新现有侧车。检查生产仍为 `auto / connected / verified`，fork 显示 `auto_ready: true`。再用 `pm2 save` 保存现有开机清单。
 
 [第四阶段报告](PHASE_4_REPORT.md) · [第三阶段报告](PHASE3REPORT.md) · [阶段 2.5 报告](PHASE_2_5_REPORT.md) · [第二阶段实现报告](PHASE_2_IMPLEMENTATION_REPORT.md) · [第二阶段测试报告](PHASE_2_TEST_REPORT.md) · [项目架构](ARCHITECTURE.md)

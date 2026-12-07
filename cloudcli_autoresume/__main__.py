@@ -15,12 +15,12 @@ from threading import Event, Thread
 import time
 from zoneinfo import ZoneInfo
 
-from .antigravity import check_fork, fork_client, fork_store, fork_worker, observe_fork
+from .antigravity import check_fork, fork_client, fork_store, fork_worker, mark_interruption, observe_fork
 from .auth import ANTIGRAVITY_TOKEN_FILE, interactive_login, save_token, user_credential
 from .cloudcli import CloudCLIClient, CloudCLIError, _RESUME_SERVER_VERSION
 from .config import CONFIG_PATH, ConfigError, credential, load
 from .notify import NoticeDeliveryUnknown, deliver_due, log_notice, queue_notice, send_wechat
-from .providers.antigravity import EVIDENCE_GAPS, FORK_URL, ForkRuntime
+from .providers.antigravity import FORK_URL, ForkRuntime
 from .providers.base import provider_capability
 from .providers.binding import CodexBinding
 from .providers.codex import CodexAdapter
@@ -50,6 +50,9 @@ def _parser():
     )
     check.add_argument("--auto-ready", action="store_true", help="账号、原生接口或共享额度未确认时返回失败")
     check.add_argument("--session-id", help="核对一条 Antigravity 会话的双 ID 及原生工作区")
+    mark = commands.add_parser("mark-antigravity-quota", help="标记确切的 Antigravity 原生失败轮次")
+    mark.add_argument("app_id")
+    mark.add_argument("--native-step", type=int, required=True, help="check 返回的 native_user_step")
     for command in (login, run, status, cancel, check):
         command.add_argument("--instance", choices=("production", "antigravity"), default="production")
     commands.add_parser("notify-test", help="通过既有微信 Hook 发送一条明确标记的测试消息")
@@ -385,6 +388,10 @@ def main(argv=None):
             print("CloudCLI 登录成功，JWT 已保存到私有文件。")
             return 0
         store = StateStore(Path(config.state_dir).expanduser())
+        if args.command == "mark-antigravity-quota":
+            task_id = mark_interruption(config, fork_store(store), args.app_id, args.native_step)
+            print(f"Antigravity 额度等待任务 {task_id}")
+            return 0
         fork = args.instance == "antigravity"
         if fork:
             store = fork_store(store)
@@ -392,7 +399,8 @@ def main(argv=None):
             if fork:
                 result = check_fork(config, store, args.quota or args.auto_ready, args.session_id)
                 print(json.dumps(result, ensure_ascii=False, indent=2))
-                if (args.auto_ready or result.get("cloudcli", {}).get("authenticated") is not True
+                if ((args.auto_ready and not result.get("auto_ready"))
+                        or result.get("cloudcli", {}).get("authenticated") is not True
                         or args.session_id and result.get("session", {}).get("mapping") != "matched"):
                     return 2
                 return 0
@@ -405,21 +413,24 @@ def main(argv=None):
                 # Internal installation metadata is only used for generation comparison.
                 state.pop("fork_runtime", None)
                 state.pop("fork_last_change", None)
+                discovery = state["discovery"]
+                discovery.pop("account_scope", None)
                 state.update(instance="antigravity", origin=FORK_URL, enabled_in_sidecar=config.antigravity_enabled)
                 if args.json:
                     print(json.dumps(state, ensure_ascii=False, indent=2))
                 else:
-                    discovery = state["discovery"]
                     quota = state["snapshots"].get("antigravity:unbound", {})
-                    print(f"Antigravity {FORK_URL}  {discovery.get('connection', '尚无观测')}  模式 observe")
+                    print(f"Antigravity {FORK_URL}  {discovery.get('connection', '尚无观测')}  "
+                          f"模式 {discovery.get('effective_mode', 'observe')}")
                     print(f"fork {discovery.get('fork_version') or '未知'}  agy {discovery.get('agy_version') or '未知'}  "
                           f"运行实例 {discovery.get('fork_runtime', 'unchecked')}")
                     print(f"项目 {discovery.get('projects', 0)}  会话 "
                           f"{discovery.get('sessions_by_provider', {}).get('antigravity', 0)}  "
                           f"运行 {discovery.get('running_by_provider', {}).get('antigravity', 0)}  "
                           f"候选 {len(state['tasks'])}")
-                    print(f"绑定 {discovery.get('binding', 'unverified')}  额度 {quota.get('status', 'unknown')}")
-                    print("派发停留原因 " + "、".join(EVIDENCE_GAPS))
+                    print(f"范围 按模型组  额度 {quota.get('status', 'unknown')}")
+                    for task in state["tasks"].values():
+                        print(f"{task['task_id']}  {task['status']}  {task['session']['app_id']}  {task.get('reason') or ''}")
             else:
                 _status(store, config, args.json)
         elif args.command == "cancel":

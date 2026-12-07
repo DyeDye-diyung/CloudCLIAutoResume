@@ -11,6 +11,16 @@ class AccountScope:
 
 
 @dataclass(frozen=True)
+class MeterScope:
+    """A quota group within an independent, single-instance state store."""
+    provider: str
+    meter: str
+
+
+QuotaScope = AccountScope | MeterScope
+
+
+@dataclass(frozen=True)
 class Capability:
     provider: str
     status: str
@@ -35,7 +45,7 @@ class QuotaWindow:
 @dataclass(frozen=True)
 class QuotaSnapshot:
     provider: str
-    scope: AccountScope | None
+    scope: QuotaScope | None
     observed_at: float
     status: str
     windows: tuple[QuotaWindow, ...] = ()
@@ -55,7 +65,7 @@ class Session:
     model: str | None = None
     effort: str | None = None
     permission_mode: str | None = None
-    scope: AccountScope | None = None
+    scope: QuotaScope | None = None
     effective_options: dict | None = None
     latest_turn_id: str | None = None
     latest_status: str | None = None
@@ -101,7 +111,7 @@ class Decision:
 class ProviderAdapter(Protocol):
     def capabilities(self) -> Capability: ...
     def classify_terminal(self, event: RunEvent) -> Interruption | None: ...
-    def read_quota(self, scope: AccountScope | None) -> QuotaSnapshot: ...
+    def read_quota(self, scope: QuotaScope | None) -> QuotaSnapshot: ...
     def decide_readiness(
         self, interruption: Interruption, snapshot: QuotaSnapshot, session: Session, now: float,
     ) -> Decision: ...

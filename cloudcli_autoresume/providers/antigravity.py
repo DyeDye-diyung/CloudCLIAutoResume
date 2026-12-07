@@ -14,15 +14,18 @@ import time
 from urllib.parse import unquote, urlsplit
 from uuid import UUID
 
-from .base import Capability, Decision, Interruption, QuotaSnapshot, QuotaWindow
+from websockets.exceptions import WebSocketException
+
+from .base import Capability, Decision, Interruption, MeterScope, QuotaSnapshot, QuotaWindow
 from .binding import _args, _boot, _file_version, _process
-from ..cloudcli import CloudCLIError, _segment
+from ..cloudcli import CloudCLIError, ResumeReceipt, _segment
 
 FORK_URL = "http://127.0.0.1:3102"
 FORK_VERSION = "2.29.1"
+STRICT_RESUME_CAPABILITY = "antigravityStrictResume"
 EVIDENCE_GAPS = (
     "antigravity_terminal_reason_unverified",
-    "antigravity_google_account_and_meter_unverified",
+    "antigravity_meter_unverified",
     "antigravity_effective_settings_unverified",
     "antigravity_request_and_native_turn_unverified",
 )
@@ -31,6 +34,10 @@ _BUCKET = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
 _MODEL_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}")
 _NATIVE_TAIL_BYTES = 512 * 1024
 _DURATIONS = {"5h": 300, "weekly": 10080}
+_METER_PREFIXES = {"gemini": ("gemini-",), "3p": ("claude-", "gpt-")}
+_METER_BUCKETS = {f"{meter}-{kind}": kind for meter in _METER_PREFIXES for kind in _DURATIONS}
+_PERMISSION_MODES = {"default", "acceptEdits", "plan"}
+_EFFORTS = {"low", "medium", "high", "xhigh", "max"}
 _PROVIDER_MODULE = Path("modules/providers/list/antigravity")
 _FORK_MODULES = (
     Path("index.js"),
@@ -103,6 +110,7 @@ class ForkRuntime:
             health = public_client._get("/health")
             if not isinstance(health, dict) or health.get("version") != version or health.get("status") != "ok":
                 return {**details, "status": "fork_health_mismatch"}
+            details["strict_resume"] = type(health.get(STRICT_RESUME_CAPABILITY)) is int and health[STRICT_RESUME_CAPABILITY] == 1
             fork_generation = [_file_version(app / "package.json"),
                                *(_file_version(entry.parent / name) for name in _FORK_MODULES)]
             if version != FORK_VERSION or tuple(map(int, self._agy_version.split("."))) < (1, 5, 22):
@@ -196,8 +204,8 @@ def inspect_native(root, session):
         return {"mapping": "native_data_unavailable"}
 
 
-def _native_model(root, provider_id, user_step):
-    """Report one native model from a bounded transcript tail for the same user step."""
+def _native_entries(root, provider_id):
+    """Read a bounded tail of the target transcript for in-memory verification."""
     path = root / "brain" / provider_id / ".system_generated/logs/transcript.jsonl"
     try:
         if path.resolve(strict=True) != path or not path.is_file():
@@ -208,10 +216,16 @@ def _native_model(root, provider_id, user_step):
             tail = stream.read(_NATIVE_TAIL_BYTES)
         if start:
             tail = tail.partition(b"\n")[2]
-        last_input = None
-        models = set()
-        for line in tail.splitlines():
-            row = json.loads(line)
+        return [json.loads(line) for line in tail.splitlines()]
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def _native_model(root, provider_id, user_step):
+    last_input = None
+    models = set()
+    try:
+        for row in _native_entries(root, provider_id) or ():
             kind = row.get("type")
             step = row.get("step_index")
             if kind == "USER_INPUT":
@@ -226,7 +240,7 @@ def _native_model(root, provider_id, user_step):
                 models.add(model)
         if last_input == user_step and len(models) == 1:
             return models.pop()
-    except (AttributeError, OSError, ValueError, RecursionError):
+    except AttributeError:
         pass
     return None
 
@@ -240,30 +254,38 @@ def _timestamp(value):
     return parsed.timestamp()
 
 
+def _meter_windows(meter):
+    return {f"{meter}-{kind}" for kind in _DURATIONS}
+
+
+def _meter_for_model(model):
+    return next((meter for meter, prefixes in _METER_PREFIXES.items() if model.startswith(prefixes)), None)
+
+
 class AntigravityAdapter:
     def __init__(self, client, clock=time.time):
         self.client, self.clock = client, clock
+        self.snapshot = None
 
     def capabilities(self):
         return Capability("antigravity", "observe", quota_read=True, notes=EVIDENCE_GAPS)
 
-    def inspect_auth(self):
-        """Expose credential status separately from CloudCLI JWT and quota binding."""
-        unknown = {"authenticated": None, "account_identity_reported": False}
-        try:
-            result = self.client._data("/api/providers/antigravity/auth/status")
-        except CloudCLIError:
-            return {**unknown, "reason": "agy_auth_status_unavailable"}
-        authenticated = result.get("authenticated")
-        if result.get("provider") != "antigravity" or type(authenticated) is not bool:
-            return {**unknown, "reason": "agy_auth_status_unverified"}
-        email = result.get("email")
-        return {"authenticated": authenticated,
-                "account_identity_reported": authenticated and isinstance(email, str) and bool(email.strip())}
-
     def read_quota(self, scope=None):
-        # The installed route calls the documented CLI usage operation in the
-        # fork's login context. Its output lacks an authenticated account/meter.
+        if scope is None:
+            return self._read_unbound()
+        snapshot = self.snapshot or QuotaSnapshot("antigravity", None, self.clock(), "unknown")
+        if not isinstance(scope, MeterScope) or scope.provider != "antigravity" or scope.meter not in _METER_PREFIXES:
+            return replace(snapshot, status="unknown", reason=EVIDENCE_GAPS[1])
+        windows = tuple(window for window in snapshot.windows if window.bucket_id in _meter_windows(scope.meter))
+        if snapshot.status != "observed":
+            return replace(snapshot, scope=scope)
+        if ({window.bucket_id for window in windows} != _meter_windows(scope.meter)
+                or any(window.resets_at is None for window in windows)):
+            return replace(snapshot, scope=scope, windows=windows, status="unknown", reason=EVIDENCE_GAPS[1])
+        return replace(snapshot, scope=scope, windows=windows, status="available", reason=None)
+
+    def _read_unbound(self):
+        # The installed route calls the documented CLI usage operation.
         path = "/api/providers/quota?provider=antigravity&refresh=true"
         now = self.clock()
         unavailable = QuotaSnapshot("antigravity", None, now, "unknown", source="cloudcli_agy_usage",
@@ -296,32 +318,52 @@ class AntigravityAdapter:
                             or type(fraction) not in (int, float) or not math.isfinite(fraction)
                             or not 0 <= fraction <= 1):
                         return unavailable
+                    if identifier in _METER_BUCKETS and _METER_BUCKETS[identifier] != kind:
+                        return replace(unavailable, reason=EVIDENCE_GAPS[1])
                     ids.add(identifier)
                     reset = _timestamp(bucket["resetTime"])
                     windows.append(QuotaWindow(identifier, kind, kind, _DURATIONS[kind],
                                                used_percent=round((1 - fraction) * 100, 6),
                                                resets_at=reset if reset > 0 else None))
+                group_ids = {bucket["id"] for bucket in buckets}
+                if any(group_ids & _meter_windows(meter) and group_ids != _meter_windows(meter)
+                       for meter in _METER_PREFIXES):
+                    return replace(unavailable, reason=EVIDENCE_GAPS[1])
         except (KeyError, TypeError, ValueError, OverflowError):
             return unavailable
-        return replace(unavailable, observed_at=observed_at, status="observed", windows=tuple(windows),
-                       reason="antigravity_google_account_and_meter_unverified")
+        return replace(unavailable, observed_at=observed_at, status="observed", windows=tuple(windows), reason=None)
 
     def classify_terminal(self, event):
+        if event.kind == "failed" and event.error_code == "operator_attested_quota" and event.confirmed:
+            return Interruption("quota", event.bucket_ids, source="operator_attested", confirmed=True)
         if event.kind in {"failed", "observed"}:
             return Interruption(EVIDENCE_GAPS[0], source="cloudcli_observation", resumable=False)
         return None
 
     def validate_resume(self, session):
+        if session.settings_verified and isinstance(session.scope, MeterScope):
+            return Decision("ready", "antigravity_original_options_confirmed")
         return Decision("attention", EVIDENCE_GAPS[2])
 
+    def verified_meters(self):
+        return [meter for meter in _METER_PREFIXES
+                if self.read_quota(MeterScope("antigravity", meter)).status == "available"]
+
     def decide_readiness(self, interruption, snapshot, session, now):
-        return Decision("attention", EVIDENCE_GAPS[1])
+        if (not isinstance(session.scope, MeterScope) or snapshot.scope != session.scope
+                or set(interruption.bucket_ids) != _meter_windows(session.scope.meter)
+                or snapshot.status != "available"):
+            return Decision("retry", snapshot.reason or EVIDENCE_GAPS[1])
+        blocked = tuple(window for window in snapshot.windows if window.used_percent >= 100)
+        if not blocked:
+            return Decision("ready", "antigravity_quota_available")
+        reset = max(window.resets_at for window in blocked)
+        if reset > now:
+            return Decision("wait", "antigravity_quota_still_limited", reset, blocked)
+        return Decision("retry", "antigravity_quota_reset_unconfirmed", blocking_windows=blocked)
 
 
-def inspect_session(client, runtime, app_id):
-    session = client.session_state(app_id)
-    if session is None or session.provider != "antigravity":
-        return {"mapping": "antigravity_app_session_unverified"}
+def _session_evidence(client, runtime, session):
     result = {
         "app_id": session.app_id, "provider_id": session.provider_id, "project_path": session.project_path,
         "running": session.running, "background": session.background_active, "archived": session.archived,
@@ -330,11 +372,11 @@ def inspect_session(client, runtime, app_id):
     if result["mapping"] != "matched":
         return result
     try:
-        selection = client._data(f"/api/providers/antigravity/sessions/{_segment(app_id)}/active-model")
+        selection = client._data(f"/api/providers/antigravity/sessions/{_segment(session.app_id)}/active-model")
     except CloudCLIError:
         selection = {}
     if (selection.get("sessionId"), selection.get("provider"), selection.get("source")) == (
-        app_id, "antigravity", "session",
+        session.app_id, "antigravity", "session",
     ):
         options = {name: selection.get(name) for name in ("model", "effort", "permissionMode")}
         if all(isinstance(value, str) and _MODEL_ID.fullmatch(value) for value in options.values()):
@@ -343,3 +385,137 @@ def inspect_session(client, runtime, app_id):
     if step is not None and result["native_active"] is False:
         result["native_model"] = _native_model(runtime.native_root, session.provider_id, step)
     return result
+
+
+def inspect_session(client, runtime, app_id):
+    session = client.session_state(app_id)
+    if session is None or session.provider != "antigravity":
+        return {"mapping": "antigravity_app_session_unverified"}
+    return _session_evidence(client, runtime, session)
+
+
+def resume_target(client, runtime, app_id):
+    try:
+        session = client.session_state(app_id)
+        if session is None or session.provider != "antigravity":
+            return None
+        evidence = _session_evidence(client, runtime, session)
+    except CloudCLIError:
+        return None
+    step = evidence.get("native_user_step")
+    if evidence["mapping"] != "matched" or type(step) is not int:
+        return session
+    current = replace(session, latest_turn_id=f"agy:{session.provider_id}:{step}",
+                      background_active=session.background_active or evidence["native_active"])
+    options = evidence.get("stored_options", {})
+    model, effort, mode = (options.get(field) for field in ("model", "effort", "permissionMode"))
+    meter = _meter_for_model(model) if model else None
+    native_model = f"{model}-{effort}"
+    if (not meter or effort not in _EFFORTS or mode not in _PERMISSION_MODES
+            or evidence["native_active"] is not False or evidence["native_killed"]
+            or evidence.get("native_model") not in {None, native_model}):
+        return replace(current, settings_reason=EVIDENCE_GAPS[2])
+    return replace(
+        current, model=model, effort=effort, permission_mode=mode, latest_status="failed",
+        scope=MeterScope("antigravity", meter), settings_verified=True,
+        effective_options={"native_model":native_model, "native_step":step},
+    )
+
+
+def supported_model(client, session):
+    try:
+        catalog = client._data("/api/providers/antigravity/models")
+        if catalog.get("provider") != "antigravity":
+            return False
+        matching = [option for option in catalog["models"]["OPTIONS"] if option.get("value") == session.model]
+        return (len(matching) == 1 and matching[0].get("isCustom") is False
+                and any(tier.get("value") == session.effort for tier in matching[0]["effort"]["values"]))
+    except (CloudCLIError, AttributeError, KeyError, TypeError):
+        return False
+
+
+def confirm_resume(client, runtime, original, sent_after, message):
+    """Confirm the immediate successor by exact input and actual native model."""
+    try:
+        current = client.session_state(original.app_id)
+        if (current is None or current.provider != original.provider or current.provider_id != original.provider_id
+                or current.project_id != original.project_id or current.project_path != original.project_path
+                or inspect_native(runtime.native_root, current)["mapping"] != "matched"):
+            return None
+        original_step = original.effective_options["native_step"]
+        expected = original.effective_options["native_model"]
+        anchored = False
+        started_at = None
+        for row in _native_entries(runtime.native_root, original.provider_id) or ():
+            kind, step = row.get("type"), row.get("step_index")
+            if type(step) is not int:
+                continue
+            if kind == "USER_INPUT" and step == original_step:
+                anchored = True
+            elif kind == "USER_INPUT" and step > original_step:
+                if not anchored or started_at is not None:
+                    return None
+                text = row.get("content")
+                if not isinstance(text, str) or message not in text:
+                    return None
+                started_at = _timestamp(row["created_at"])
+                if started_at < sent_after - 1:
+                    return None
+            elif kind == "PLANNER_RESPONSE" and started_at is not None:
+                return started_at if row.get("model") == expected else "antigravity_native_model_changed"
+    except (CloudCLIError, AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        pass
+    return None
+
+
+def send_resume(client, runtime, public, installation, original, message, timeout):
+    """Send on the fork's explicitly supported strict path after the local claim."""
+    request = re.search(r"\[CloudCLIAutoResume:([0-9a-f]{32})\]$", message)
+    facts = runtime.inspect(public)
+    if not request or facts != installation or facts["status"] != "verified" or not facts.get("strict_resume"):
+        return ResumeReceipt("not_sent", "antigravity_strict_resume_unavailable")
+    if not supported_model(client, original):
+        return ResumeReceipt("not_sent", "antigravity_model_or_effort_unverified")
+    try:
+        socket = client._open_socket()
+    except (CloudCLIError, OSError, TimeoutError, WebSocketException, ValueError):
+        return ResumeReceipt("not_sent", "antigravity_transport_unavailable")
+    try:
+        if resume_target(client, runtime, original.app_id) != original:
+            return ResumeReceipt("not_sent", "antigravity_original_turn_changed")
+        options = original.effective_options
+        request_id = request[1]
+        socket.send(json.dumps({
+            "type": "chat.send", "sessionId": original.app_id, "content": message,
+            "options": {"model": original.model, "effort": original.effort, "permissionMode": original.permission_mode},
+            "strictAntigravityResume": {
+                "requestId": request_id, "nativeId": original.provider_id, "projectPath": original.project_path,
+                "nativeStep": options["native_step"], "nativeModel": options["native_model"],
+            },
+        }))
+        deadline = time.monotonic() + timeout
+        for _ in range(64):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            frame = json.loads(socket.recv(timeout=remaining))
+            if not isinstance(frame, dict) or frame.get("sessionId") != original.app_id:
+                continue
+            if frame.get("kind") == "strict_resume_accepted" and (
+                frame.get("requestId"), frame.get("nativeId")
+            ) == (request_id, original.provider_id) and isinstance(frame.get("runId"), str):
+                return ResumeReceipt("accepted", "antigravity_fork_run_registered")
+            if frame.get("kind") == "protocol_error":
+                if frame.get("code") == "RUN_IN_PROGRESS":
+                    return ResumeReceipt("conflict", "cloudcli_run_in_progress")
+                if frame.get("code") in {"STRICT_RESUME_TARGET_CHANGED", "STRICT_RESUME_UNAVAILABLE", "SESSION_NOT_FOUND"}:
+                    return ResumeReceipt("rejected", "antigravity_resume_target_rejected")
+                break
+    except (CloudCLIError, OSError, TimeoutError, WebSocketException, ValueError, RecursionError):
+        pass
+    finally:
+        try:
+            socket.close()
+        except (OSError, WebSocketException):
+            pass
+    return ResumeReceipt("ambiguous", "antigravity_receipt_unavailable")

@@ -112,7 +112,7 @@ def _summary(state, group_id, kinds, zone, now, *, live):
         change = _field(state.get("fork_last_change", {}).get("kind"))
         return (f"{heading}｜Antigravity 实例复核\n"
                 f"检测时间：{_format_time(now, zone)}\n"
-                f"变化：{change}。当前仅观察，请运行 check --instance antigravity --auto-ready。")
+                f"变化：{change}。可用 check --instance antigravity --auto-ready 核对发送条件。")
     tasks = [task for task in state["tasks"].values() if task.get("group_id") == group_id]
     sessions = [task["session"] for task in tasks]
     interruptions = [task["interruption"] for task in tasks]
