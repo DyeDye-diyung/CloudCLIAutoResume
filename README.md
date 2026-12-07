@@ -135,7 +135,9 @@ pm2 restart cloudcli-antigravity &&
 .venv/bin/python -B -m cloudcli_autoresume --config <临时配置> status --instance antigravity
 ```
 
-第一轮尝试接纳，后续只处理已保存的发送意图。看到 `resumed` 即已核对同一原生线程的实际开始。测试过程中无需重复标记。此前在未补丁的 fork 上已实机验证普通原生续聊、双 ID 和 `gemini-4-neon-high`，严格自动链路的实机验收要以补丁后的隔离结果为准。
+第一轮尝试接纳，后续只处理已保存的发送意图。看到 `resumed` 即已核对同一原生线程的实际开始。测试过程中无需重复标记。
+
+2026 年 12 月 7 日，已在 fork 2.29.1 和 agy 1.5.25 上通过实机隔离验收。临时队列的模拟额度中断经严格接口接纳，随后确认同一原生线程的新轮次和实际模型 `gemini-4-neon-high`，状态为 `resumed / native_run_confirmed`。隔离状态已清理。生产侧车更新后，Codex 保持 `auto / connected / verified`，Antigravity 为 `connected / auto`。真实自然额度耗尽留待正常使用时观察。
 
 隔离通过后，用 `pm2 restart ecosystem.config.cjs --only cloudcli-autoresume --env auto` 更新现有侧车。检查生产仍为 `auto / connected / verified`，fork 显示 `auto_ready: true`。再用 `pm2 save` 保存现有开机清单。
 
