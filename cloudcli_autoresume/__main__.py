@@ -11,14 +11,16 @@ from pathlib import Path
 import shutil
 import signal
 import sys
-from threading import Event
+from threading import Event, Thread
 import time
 from zoneinfo import ZoneInfo
 
-from .auth import interactive_login, save_token, user_credential
+from .antigravity import check_fork, fork_client, fork_store, fork_worker, observe_fork
+from .auth import ANTIGRAVITY_TOKEN_FILE, interactive_login, save_token, user_credential
 from .cloudcli import CloudCLIClient, CloudCLIError, _RESUME_SERVER_VERSION
 from .config import CONFIG_PATH, ConfigError, credential, load
 from .notify import NoticeDeliveryUnknown, deliver_due, log_notice, queue_notice, send_wechat
+from .providers.antigravity import EVIDENCE_GAPS, FORK_URL, ForkRuntime
 from .providers.base import provider_capability
 from .providers.binding import CodexBinding
 from .providers.codex import CodexAdapter
@@ -33,18 +35,23 @@ def _parser():
     parser = argparse.ArgumentParser(prog="cloudcli-autoresume")
     parser.add_argument("--config", type=Path, help="配置文件路径")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("login", help="交互登录本机 CloudCLI，将 JWT 保存在私有文件")
+    login = commands.add_parser("login", help="交互登录本机 CloudCLI，将 JWT 保存在私有文件")
     run = commands.add_parser("run", help="观察会话和额度")
     run.add_argument("--mode", choices=("observe", "dry-run", "auto", "resume"))
     run.add_argument("--once", action="store_true", help="只运行一次观察循环")
     run.add_argument("--service-log", action="store_true", help="在私有状态目录保留滚动服务日志")
-    commands.add_parser("status", help="读取本地状态").add_argument("--json", action="store_true")
-    commands.add_parser("cancel", help="取消本地候选").add_argument("task_id")
+    status = commands.add_parser("status", help="读取本地状态")
+    status.add_argument("--json", action="store_true")
+    cancel = commands.add_parser("cancel", help="取消本地候选")
+    cancel.add_argument("task_id")
     check = commands.add_parser("check", help="检查只读连接和配置")
     check.add_argument(
-        "--quota", action="store_true", help="执行一次真实的 Codex 只读查询",
+        "--quota", action="store_true", help="执行一次所选实例的只读额度查询",
     )
     check.add_argument("--auto-ready", action="store_true", help="账号、原生接口或共享额度未确认时返回失败")
+    check.add_argument("--session-id", help="核对一条 Antigravity 会话的双 ID 及原生工作区")
+    for command in (login, run, status, cancel, check):
+        command.add_argument("--instance", choices=("production", "antigravity"), default="production")
     commands.add_parser("notify-test", help="通过既有微信 Hook 发送一条明确标记的测试消息")
     return parser
 
@@ -196,6 +203,7 @@ def _observe(config, store, once, mode, *, service_log=False):
     next_binding_check = 0.0
     binding_status = "unchecked"
     log_handler = None
+    fork_thread = None
     try:
         with store.daemon_lock():
             if service_log:
@@ -204,6 +212,10 @@ def _observe(config, store, once, mode, *, service_log=False):
                 log_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
                 logging.getLogger().addHandler(log_handler)
             LOG.info("观察程序启动 [%s]", mode)
+            if config.antigravity_enabled and not once and mode != "resume":
+                fork_thread = Thread(target=fork_worker, name="antigravity-observer", daemon=True,
+                                     args=(config, fork_store(store), False, mode, stop))
+                fork_thread.start()
             if mode == "auto":
                 scheduler.start_auto()
             scheduler.cap_waiting_checks()
@@ -288,11 +300,16 @@ def _observe(config, store, once, mode, *, service_log=False):
                 if next_check is not None:
                     delay = min(delay, max(0, next_check - time.time()))
                 quota_changed = codex.wait_for_quota_change(delay, stop)
+            if config.antigravity_enabled and once and mode != "resume" and not stop.is_set():
+                fork_worker(config, fork_store(store), True, mode, stop)
     except (CloudCLIError, ConfigError, OSError, StateError) as error:
         if service_log:
             LOG.error("侧车运行暂停 [%s]", type(error).__name__)
         raise
     finally:
+        stop.set()
+        if fork_thread is not None:
+            fork_thread.join(timeout=1)
         codex.watch_quota(False)
         client.close()
         LOG.info("观察程序退出 [%s]", mode)
@@ -353,18 +370,58 @@ def main(argv=None):
             print("微信测试已由服务接收。" if delivered else "现有 Hook 已关闭微信通知。")
             return 0 if delivered else 1
         if args.command == "login":
-            client = CloudCLIClient(config.cloudcli_url, timeout=config.cloudcli_timeout)
+            fork = args.instance == "antigravity"
+            client = fork_client(config) if fork else CloudCLIClient(config.cloudcli_url, timeout=config.cloudcli_timeout)
             try:
-                interactive_login(client, config.cloudcli_url)
+                if fork:
+                    facts = ForkRuntime().inspect(client)
+                    if facts["status"] not in {"verified", "fork_process_unavailable"}:
+                        raise ConfigError(facts["status"])
+                    interactive_login(client, FORK_URL, token_file=ANTIGRAVITY_TOKEN_FILE)
+                else:
+                    interactive_login(client, config.cloudcli_url)
             finally:
                 client.close()
             print("CloudCLI 登录成功，JWT 已保存到私有文件。")
             return 0
         store = StateStore(Path(config.state_dir).expanduser())
+        fork = args.instance == "antigravity"
+        if fork:
+            store = fork_store(store)
         if args.command == "check":
+            if fork:
+                result = check_fork(config, store, args.quota or args.auto_ready, args.session_id)
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+                if (args.auto_ready or result.get("cloudcli", {}).get("authenticated") is not True
+                        or args.session_id and result.get("session", {}).get("mapping") != "matched"):
+                    return 2
+                return 0
+            if args.session_id:
+                raise ConfigError("session_id_requires_antigravity_instance")
             return _check(config, store, args.quota, args.auto_ready)
         if args.command == "status":
-            _status(store, config, args.json)
+            if fork:
+                state = store.read()
+                # Internal installation metadata is only used for generation comparison.
+                state.pop("fork_runtime", None)
+                state.pop("fork_last_change", None)
+                state.update(instance="antigravity", origin=FORK_URL, enabled_in_sidecar=config.antigravity_enabled)
+                if args.json:
+                    print(json.dumps(state, ensure_ascii=False, indent=2))
+                else:
+                    discovery = state["discovery"]
+                    quota = state["snapshots"].get("antigravity:unbound", {})
+                    print(f"Antigravity {FORK_URL}  {discovery.get('connection', '尚无观测')}  模式 observe")
+                    print(f"fork {discovery.get('fork_version') or '未知'}  agy {discovery.get('agy_version') or '未知'}  "
+                          f"运行实例 {discovery.get('fork_runtime', 'unchecked')}")
+                    print(f"项目 {discovery.get('projects', 0)}  会话 "
+                          f"{discovery.get('sessions_by_provider', {}).get('antigravity', 0)}  "
+                          f"运行 {discovery.get('running_by_provider', {}).get('antigravity', 0)}  "
+                          f"候选 {len(state['tasks'])}")
+                    print(f"绑定 {discovery.get('binding', 'unverified')}  额度 {quota.get('status', 'unknown')}")
+                    print("派发停留原因 " + "、".join(EVIDENCE_GAPS))
+            else:
+                _status(store, config, args.json)
         elif args.command == "cancel":
             if not cancel_task(store, args.task_id, time.time()):
                 print("找不到可取消的本地任务。", file=sys.stderr)
@@ -375,7 +432,16 @@ def main(argv=None):
             mode = args.mode or managed_mode or config.mode
             if mode not in {"observe", "dry-run", "auto", "resume"}:
                 raise ConfigError("config_invalid_mode")
-            _observe(config, store, args.once, mode, service_log=args.service_log)
+            if fork:
+                stop = Event()
+                handlers = {sig: signal.signal(sig, lambda *_: stop.set()) for sig in (signal.SIGINT, signal.SIGTERM)}
+                try:
+                    observe_fork(config, store, args.once, mode, stop)
+                finally:
+                    for sig, handler in handlers.items():
+                        signal.signal(sig, handler)
+            else:
+                _observe(config, store, args.once, mode, service_log=args.service_log)
     except (CloudCLIError, ConfigError, NoticeDeliveryUnknown, StateError) as error:
         LOG.error("操作暂停 [%s]", error)
         return 2

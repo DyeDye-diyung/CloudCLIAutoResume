@@ -19,6 +19,8 @@ _NOTICE_TITLES = {
     "binding": "Codex 计量绑定失效",
     "binding_refreshed": "Codex 实例绑定已自动恢复",
     "quota_authentication": "Codex 额度认证失效",
+    "antigravity_authentication": "Antigravity 网页登录失效",
+    "antigravity_review": "Antigravity 实例复核",
 }
 _STATUS_TITLES = {
     "observed": "已观察",
@@ -102,6 +104,15 @@ def _summary(state, group_id, kinds, zone, now, *, live):
         return (f"{heading}｜Codex 额度认证失效\n"
                 f"检测时间：{_format_time(now, zone)}\n"
                 "ChatGPT 额度查询未获授权。恢复已暂停，请在 VPS 检查 Codex 的 ChatGPT 登录，再运行 check --auto-ready。")
+    if kinds == ["antigravity_authentication"]:
+        return (f"{heading}｜Antigravity 网页登录失效\n"
+                f"检测时间：{_format_time(now, zone)}\n"
+                "请在 VPS 运行 cloudcli_autoresume login --instance antigravity。")
+    if kinds == ["antigravity_review"]:
+        change = _field(state.get("fork_last_change", {}).get("kind"))
+        return (f"{heading}｜Antigravity 实例复核\n"
+                f"检测时间：{_format_time(now, zone)}\n"
+                f"变化：{change}。当前仅观察，请运行 check --instance antigravity --auto-ready。")
     tasks = [task for task in state["tasks"].values() if task.get("group_id") == group_id]
     sessions = [task["session"] for task in tasks]
     interruptions = [task["interruption"] for task in tasks]

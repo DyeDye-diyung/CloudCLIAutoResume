@@ -11,6 +11,7 @@ import warnings
 from .config import ConfigError, credential
 
 DEFAULT_TOKEN_FILE = Path("~/.config/cloudcli-autoresume/cloudcli.jwt").expanduser()
+ANTIGRAVITY_TOKEN_FILE = DEFAULT_TOKEN_FILE.with_name("antigravity.jwt")
 _JWT = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
 
 
@@ -66,7 +67,7 @@ def save_token(path: Path, jwt: str, *, previous: str | None = None) -> None:
                 pass
 
 
-def interactive_login(client, url: str) -> None:
+def interactive_login(client, url: str, *, token_file: Path | None = None) -> None:
     if urlsplit(url).hostname not in {"127.0.0.1", "::1"}:
         raise ConfigError("cloudcli_login_requires_loopback")
     try:
@@ -78,4 +79,4 @@ def interactive_login(client, url: str) -> None:
         raise ConfigError("cloudcli_login_requires_interactive_terminal") from None
     if not username or not password:
         raise ConfigError("cloudcli_login_credentials_required")
-    save_token(DEFAULT_TOKEN_FILE, client.login(username, password))
+    save_token(token_file or DEFAULT_TOKEN_FILE, client.login(username, password))

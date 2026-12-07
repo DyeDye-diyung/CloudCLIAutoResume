@@ -13,6 +13,7 @@ from websockets.sync.server import serve
 
 from cloudcli_autoresume.cloudcli import CloudCLIClient, CloudCLIError
 from cloudcli_autoresume.config import Config
+from cloudcli_autoresume.providers.antigravity import AntigravityAdapter, EVIDENCE_GAPS
 from cloudcli_autoresume.providers.codex import CodexAdapter
 from cloudcli_autoresume.scheduler import Scheduler
 from cloudcli_autoresume.state import StateStore
@@ -36,7 +37,7 @@ def _success(data):
 
 
 class _Service:
-    def __init__(self, *, agent_key=False):
+    def __init__(self, *, agent_key=False, fork=False):
         self.requests = []
         self.subscriptions = []
         self.started_ms = None
@@ -44,6 +45,11 @@ class _Service:
         self.frames = []
         self.processing = True
         self.background = False
+        self.fork = fork
+        self.stream_epoch = "epoch-a"
+        self.run_id = "run-a"
+        self.replay_after = 0
+        self.replay_complete = True
         self.mapped = True
         self.provider = "codex"
         self.provider_id = _PROVIDER_ID
@@ -95,6 +101,7 @@ class _Service:
             agent_key=_AGENT_KEY if agent_key else None,
             timeout=1,
             discovery_interval=30,
+            antigravity_fork=fork,
         )
         self.client._ws_url = f"ws://127.0.0.1:{self.ws_server.socket.getsockname()[1]}/ws"
 
@@ -138,6 +145,8 @@ class _Service:
                     session["tasks"] = [{"privateDetail": "do-not-disclose"}]
                     if not self.processing:
                         session.update(background=True, canInterrupt=False)
+                if self.fork and self.processing:
+                    session["runId"] = self.run_id
                 sessions.append(session)
             return 200, _success({"sessions": sessions})
         if path == "/api/providers/sessions/app%2Fa":
@@ -185,6 +194,19 @@ class _Service:
             for message in socket:
                 for target in json.loads(message)["sessions"]:
                     self.subscriptions.append((json.loads(message)["type"], target))
+                    after = target["lastSeq"]
+                    fork_fields = {}
+                    if self.fork:
+                        if target.get("replayScope") == "current_run":
+                            after = self.replay_after
+                            fork_fields["replayAfterSeq"] = after
+                        fork_fields.update(
+                            activeRunId=self.run_id, streamEpoch=self.stream_epoch,
+                            stale=target.get("streamEpoch", self.stream_epoch) != self.stream_epoch,
+                            replayCompleteForCurrentRun=self.replay_complete,
+                            backgroundTasks=[] if not self.background else [{}],
+                            backgroundWorkPending=self.background,
+                        )
                     socket.send(
                         json.dumps(
                             {
@@ -193,12 +215,13 @@ class _Service:
                                 "lastSeq": self.last_seq,
                                 "isProcessing": self.processing,
                                 "pendingPermissions": [],
+                                **fork_fields,
                             }
                         )
                     )
                     if self.processing:
                         for frame in self.frames:
-                            if frame["seq"] > target["lastSeq"]:
+                            if frame["seq"] > after:
                                 socket.send(json.dumps(frame))
                 self.ready.set()
         except ConnectionClosed:
@@ -214,6 +237,7 @@ class _Service:
             "kind": kind,
             "provider": self.provider,
             "content": "do-not-disclose",
+            **({"streamEpoch": self.stream_epoch} if self.fork else {}),
             **metadata,
         }
 
@@ -233,10 +257,88 @@ class _Service:
 
 
 class CloudCLITest(unittest.TestCase):
-    def service(self, *, agent_key=False):
-        service = _Service(agent_key=agent_key)
+    def service(self, *, agent_key=False, fork=False):
+        service = _Service(agent_key=agent_key, fork=fork)
         self.addCleanup(service.close)
         return service
+
+    def test_fork_observes_its_run_and_never_subscribes_to_shared_codex(self):
+        fork = self.service(fork=True)
+        first = fork.client.poll({})
+        fork.start_after(first, seq=42)
+        shared = fork.client.poll(first.cursors)
+        self.assertEqual(shared.discovery["running_by_provider"], {"codex": 1})
+        self.assertEqual(shared.events, [])
+        self.assertEqual(fork.subscriptions, [])
+
+        fork.provider = "antigravity"
+        fork.client._next_discovery = 0
+        fork.replay_after = 40
+        fork.frames = [fork.frame(40, "error"), fork.frame(41), fork.complete(42)]
+        batch = fork.client.poll(shared.cursors)
+        self.assertEqual([event.kind for event in batch.events], ["started", "failed"])
+        self.assertTrue(batch.events[-1].coverage_complete)
+        self.assertEqual(batch.events[-1].run_id, fork.run_id)
+        self.assertEqual(batch.events[-1].session.provider_id, _PROVIDER_ID)
+        self.assertEqual(fork.subscriptions[0][1]["replayScope"], "current_run")
+        self.assertEqual(batch.events[-1].session.title, _APP_ID)
+        with TemporaryDirectory() as directory:
+            store = StateStore(Path(directory))
+            scheduler = Scheduler(store, Config(), {"antigravity": AntigravityAdapter(fork.client)},
+                                  fork.client.session_state)
+            scheduler.record_observations(batch)
+            scheduler.record_observations(batch)
+            tasks = list(store.read()["tasks"].values())
+            self.assertEqual(len(tasks), 1)
+            self.assertEqual(tasks[0]["status"], "observed")
+            self.assertEqual(tasks[0]["reason"], EVIDENCE_GAPS[0])
+            self.assertIsNone(tasks[0]["turn_id"])
+            self.assertNotIn("do-not-disclose", store.path.read_text())
+            self.assertEqual(fork.client.send_resume(batch.events[-1].session, "synthetic").status, "not_sent")
+
+    def test_fork_reconnect_uses_epoch_and_original_run_watermark(self):
+        fork = self.service(fork=True)
+        fork.provider = "antigravity"
+        first = fork.client.poll({})
+        fork.start_after(first, seq=10)
+        fork.replay_after = 9
+        fork.frames = [fork.frame(10)]
+        active = fork.client.poll(first.cursors)
+        self.assertEqual(active.cursors["runs"][_APP_ID]["last_seq"], 10)
+        fork.client.close()
+        fork.frames = [fork.frame(10), fork.frame(11, "permission_request"), fork.complete(12, aborted=True)]
+        fork.last_seq = 12
+        batch = fork.client.poll(active.cursors)
+        self.assertEqual(fork.subscriptions[-1][1],
+                         {"sessionId": _APP_ID, "lastSeq": 10, "streamEpoch": fork.stream_epoch})
+        self.assertEqual([event.kind for event in batch.events], ["approval", "cancelled"])
+        self.assertTrue(batch.events[-1].coverage_complete)
+
+    def test_fork_discards_epoch_mismatch_and_marks_incomplete_background_replay(self):
+        fork = self.service(fork=True)
+        fork.provider = "antigravity"
+        first = fork.client.poll({})
+        fork.start_after(first, seq=1)
+        fork.frames = [fork.frame(1)]
+        active = fork.client.poll(first.cursors)
+        fork.client.close()
+        fork.stream_epoch = "epoch-b"
+        fork.last_seq = 2
+        fork.frames = [fork.complete(2)]
+        gap = fork.client.poll(active.cursors)
+        self.assertEqual([event.kind for event in gap.events], ["observed"])
+        self.assertFalse(gap.events[0].coverage_complete)
+        fork.client.close()
+        fork.run_id = "run-b"
+        fork.started_ms += 1
+        fork.replay_after = 2
+        fork.last_seq = 3
+        fork.frames = [fork.complete(3)]
+        fork.background = True
+        fork.replay_complete = False
+        updated = fork.client.poll(gap.cursors)
+        self.assertFalse(updated.events[-1].coverage_complete)
+        self.assertTrue(updated.events[-1].session.background_active)
 
     def test_project_pagination_and_empty_baseline(self):
         service = self.service()

@@ -28,6 +28,7 @@ class Config:
     state_dir: str = "~/.local/state/cloudcli-autoresume"
     cloudcli_url: str = "http://127.0.0.1:3001"
     cloudcli_timeout: float = 5
+    antigravity_enabled: bool = False
     poll_interval: float = 5
     discovery_interval: float = 45
     codex_executable: str = "codex"
@@ -115,10 +116,10 @@ def load(path: Path, *, required: bool = False) -> Config:
     return config
 
 
-def credential(name: str, *, default_file: Path | None = None) -> str | None:
+def credential(name: str, *, default_file: Path | None = None, use_environment=True) -> str | None:
     """Read the explicit environment variable or a user-owned private token file."""
-    value = os.environ.get(name)
-    filename = os.environ.get(name + "_FILE") or (default_file if not value else None)
+    value = os.environ.get(name) if use_environment else None
+    filename = (os.environ.get(name + "_FILE") if use_environment else None) or (default_file if not value else None)
     if value and filename:
         raise ConfigError("credential_source_ambiguous")
     if filename:

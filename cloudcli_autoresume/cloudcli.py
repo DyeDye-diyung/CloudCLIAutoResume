@@ -70,6 +70,7 @@ class _Running:
     background_only: bool
     background_active: bool
     external: bool
+    registry_id: str | None = None
 
 
 @dataclass
@@ -79,19 +80,24 @@ class _Cursor:
     last_seq: int | None
     coverage: bool
     terminal: bool = False
+    registry_id: str | None = None
+    stream_epoch: str | None = None
 
     @property
     def run_id(self) -> str:
-        return f"cloudcli:{self.started_ms}"
+        return self.registry_id or f"cloudcli:{self.started_ms}"
 
     def serialize(self) -> dict:
-        return {
+        result = {
             "provider": self.provider,
             "started_ms": self.started_ms,
             "last_seq": self.last_seq,
             "coverage": self.coverage,
             "terminal": self.terminal,
         }
+        if self.registry_id is not None:
+            result.update(registry_id=self.registry_id, stream_epoch=self.stream_epoch)
+        return result
 
 
 @dataclass
@@ -161,6 +167,8 @@ class CloudCLIClient:
         timeout: float = 5,
         discovery_interval: float = 45,
         on_renewal=None,
+        *,
+        antigravity_fork: bool = False,
     ):
         try:
             url = urlsplit(base_url)
@@ -189,6 +197,8 @@ class CloudCLIClient:
         self._on_renewal = on_renewal
         self._agent_headers = {"X-API-Key": agent_key} if agent_key else {}
         self._timeout = timeout
+        self._antigravity_fork = antigravity_fork
+        self._observed_providers = {"antigravity"} if antigravity_fork else _PROVIDERS
         self._discovery_interval = discovery_interval
         self._next_discovery = 0.0
         self._user_id: int | None = None
@@ -200,14 +210,14 @@ class CloudCLIClient:
         self._next_connect = 0.0
         self._subscriptions: dict[str, _Subscription] = {}
 
-    def _get(self, path: str, *, agent: bool = False) -> object:
+    def _get(self, path: str, *, agent: bool = False, timeout: float | None = None) -> object:
         headers = self._agent_headers if agent else self._user_headers
         request = Request(
             self._base_url + path,
             headers={"Accept": "application/json", **headers},
             method="GET",
         )
-        return self._request_json(request, renew=not agent)
+        return self._request_json(request, renew=not agent, timeout=timeout)
 
     def login(self, username: str, password: str) -> str:
         if urlsplit(self._base_url).hostname not in {"127.0.0.1", "::1"}:
@@ -224,10 +234,10 @@ class CloudCLIClient:
             raise CloudCLIError("CloudCLI login returned an invalid response")
         return token
 
-    def _request_json(self, request: Request, *, renew: bool) -> object:
+    def _request_json(self, request: Request, *, renew: bool, timeout: float | None = None) -> object:
         method = request.get_method()
         try:
-            with self._opener.open(request, timeout=self._timeout) as response:
+            with self._opener.open(request, timeout=timeout or self._timeout) as response:
                 payload = response.read(_MAX_HTTP_BYTES + 1)
                 renewed = response.headers.get("X-Refreshed-Token") if renew else None
         except HTTPError as exc:
@@ -313,15 +323,20 @@ class CloudCLIClient:
             app_id = _text(row.get("sessionId"))
             background = _bool(row.get("background", False))
             tasks = _list(row.get("tasks", []))
+            provider = _text(row.get("provider"))
+            registry_id = None
+            if self._antigravity_fork and provider == "antigravity" and not background:
+                registry_id = _text(row.get("runId"))
             if app_id in result:
                 raise CloudCLIError("CloudCLI returned a duplicate running app session")
             result[app_id] = _Running(
-                provider=_text(row.get("provider")),
+                provider=provider,
                 started_ms=_sequence(row.get("startedAt")),
                 last_seq=_sequence(row.get("lastSeq")),
                 background_only=background,
                 background_active=background or bool(tasks),
                 external=row.get("canInterrupt") is False and not background,
+                registry_id=registry_id,
             )
         return result
 
@@ -354,6 +369,8 @@ class CloudCLIClient:
         A Codex event on this sender socket confirms receipt. The caller
         verifies the corresponding native turn independently.
         """
+        if self._antigravity_fork:
+            return ResumeReceipt("not_sent", "antigravity_native_resume_unverified")
         if not self._user_token:
             return ResumeReceipt("not_sent", "cloudcli_user_auth_required")
         if (
@@ -493,7 +510,7 @@ class CloudCLIClient:
         # Codex v1.37.11 resolves this endpoint from saved session settings
         # or its static catalog and global config. Other adapters can query
         # provider clients or session data to resolve a fallback.
-        if provider == "codex":
+        if provider == "codex" and not self._antigravity_fork:
             selection = self._data(
                 f"/api/providers/{provider}/sessions/{_segment(app_id)}/active-model"
             )
@@ -530,9 +547,9 @@ class CloudCLIClient:
             app_id=app_id,
             provider=provider,
             project_id=project_id,
-            project_name=_text(project.get("displayName")),
+            project_name=project_id if self._antigravity_fork else _text(project.get("displayName")),
             project_path=project_path,
-            title=" ".join(summary.split())[:200],
+            title=app_id if self._antigravity_fork else " ".join(summary.split())[:200],
             provider_id=provider_id,
             model=model,
             effort=effort,
@@ -590,6 +607,8 @@ class CloudCLIClient:
                 last_seq=_sequence(value["last_seq"]) if value.get("last_seq") is not None else None,
                 coverage=_bool(value.get("coverage")),
                 terminal=_bool(value.get("terminal")),
+                registry_id=_optional_text(value.get("registry_id")),
+                stream_epoch=_optional_text(value.get("stream_epoch")),
             )
             for key, value in source.items()
         }
@@ -636,10 +655,19 @@ class CloudCLIClient:
             # A first observation of an existing run attaches at the head
             # without replaying events that preceded this observer's baseline.
             requested = cursor.last_seq if cursor.last_seq is not None else _MAX_SEQ
+            target = {"sessionId": app_id, "lastSeq": requested}
+            if self._antigravity_fork:
+                if cursor.stream_epoch is None and cursor.coverage:
+                    requested = 0
+                    target.update(lastSeq=0, replayScope="current_run")
+                elif cursor.stream_epoch is None:
+                    target["lastSeq"] = active.last_seq
+                else:
+                    target["streamEpoch"] = cursor.stream_epoch
             self._subscriptions[app_id] = _Subscription(
                 requested, active.last_seq, time.monotonic() + self._timeout
             )
-            targets.append({"sessionId": app_id, "lastSeq": requested})
+            targets.append(target)
         if targets:
             try:
                 self._ws.send(json.dumps({"type": "chat.subscribe", "sessions": targets}))
@@ -662,6 +690,25 @@ class CloudCLIClient:
                 self._gap(poll, app_id)
                 self._subscriptions.pop(app_id)
                 return
+            if self._antigravity_fork:
+                epoch = _optional_text(frame.get("streamEpoch"))
+                if (not epoch or frame.get("activeRunId") != cursor.registry_id
+                        or (cursor.stream_epoch is not None and cursor.stream_epoch != epoch)):
+                    self._gap(poll, app_id)
+                    self._subscriptions.pop(app_id)
+                    return
+                if sub.requested_seq == 0 and cursor.stream_epoch is None:
+                    base = frame.get("replayAfterSeq")
+                    if type(base) is not int or not 0 <= base <= seq:
+                        self._gap(poll, app_id)
+                        self._subscriptions.pop(app_id)
+                        return
+                    cursor.last_seq = base
+                if (frame.get("stale") is not False or frame.get("replayCompleteForCurrentRun") is not True
+                        or frame.get("backgroundWorkPending") is not False
+                        or frame.get("backgroundTasks") != []):
+                    self._gap(poll, app_id)
+                cursor.stream_epoch = epoch
             if (
                 sub.replay_through is not None
                 or not processing
@@ -681,6 +728,9 @@ class CloudCLIClient:
         if "seq" not in frame or cursor.terminal:
             return
         if sub.replay_through is None:
+            self._gap(poll, app_id)
+            return
+        if self._antigravity_fork and frame.get("streamEpoch") != cursor.stream_epoch:
             self._gap(poll, app_id)
             return
 
@@ -783,10 +833,16 @@ class CloudCLIClient:
             self.close()
         for app_id, cursor in known.items():
             run = current.get(app_id)
+            if self._antigravity_fork and run and run.registry_id and run.registry_id != cursor.registry_id:
+                # Fork frames carry the session epoch, not a run ID. Do not
+                # attribute queued frames to an older run after it is replaced.
+                self._subscriptions.pop(app_id, None)
+                continue
             if (
                 run is not None
                 and run.provider == cursor.provider
                 and run.started_ms == cursor.started_ms
+                and run.registry_id == cursor.registry_id
                 and cursor.last_seq is not None
                 and run.last_seq < cursor.last_seq
                 and not cursor.terminal
@@ -807,6 +863,7 @@ class CloudCLIClient:
                 or run.background_only
                 or run.external
                 or run.started_ms != cursor.started_ms
+                or run.registry_id != cursor.registry_id
             ):
                 if not cursor.terminal:
                     self._gap(poll, app_id)
@@ -814,7 +871,7 @@ class CloudCLIClient:
                 self._subscriptions.pop(app_id, None)
 
         for app_id, run in current.items():
-            if run.provider not in _PROVIDERS or run.background_only or run.external:
+            if run.provider not in self._observed_providers or run.background_only or run.external:
                 continue
             if app_id not in known:
                 starts_after_baseline = not initial_poll and run.started_ms > baseline
@@ -823,6 +880,7 @@ class CloudCLIClient:
                     started_ms=run.started_ms,
                     last_seq=0 if starts_after_baseline else None,
                     coverage=starts_after_baseline,
+                    registry_id=run.registry_id,
                 )
                 known[app_id] = cursor
                 if cursor.coverage:

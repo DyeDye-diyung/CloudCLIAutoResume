@@ -3,6 +3,7 @@
   "state_dir": "~/.local/state/cloudcli-autoresume",
   "cloudcli_url": "http://127.0.0.1:3001",
   "cloudcli_timeout": 5,
+  "antigravity_enabled": false,
   "poll_interval": 5,
   "discovery_interval": 45,
   "codex_executable": "codex",
