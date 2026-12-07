@@ -284,10 +284,12 @@ def check_fork(config, store, query_quota, session_id=None):
             return result
         client = fork_client(config, authenticated=True)
         result["cloudcli"] = client.check()
+        adapter = AntigravityAdapter(client)
+        result["agy_auth"] = adapter.inspect_auth()
         if session_id is not None:
             result["session"] = inspect_session(client, runtime, session_id)
         if query_quota:
-            result["quota"] = asdict(AntigravityAdapter(client).read_quota())
+            result["quota"] = asdict(adapter.read_quota())
         return result
     except (CloudCLIError, ConfigError) as error:
         return {**result, "cloudcli": {"connection": str(error)}}

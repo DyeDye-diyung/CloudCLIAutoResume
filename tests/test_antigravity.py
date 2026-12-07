@@ -6,12 +6,13 @@ import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
+from types import SimpleNamespace
 
 from cloudcli_autoresume import antigravity
 from cloudcli_autoresume.cloudcli import CloudCLIError
 from cloudcli_autoresume.config import Config, ConfigError
 from cloudcli_autoresume.notify import deliver_due
-from cloudcli_autoresume.providers.antigravity import AntigravityAdapter, EVIDENCE_GAPS, inspect_native
+from cloudcli_autoresume.providers.antigravity import AntigravityAdapter, EVIDENCE_GAPS, inspect_native, inspect_session
 from cloudcli_autoresume.providers.base import AccountScope, RunEvent, Session
 from cloudcli_autoresume.state import StateStore
 
@@ -82,6 +83,25 @@ class AntigravityEvidenceTest(unittest.TestCase):
         self.assertEqual(snapshot.status, "auth_required")
         self.assertNotIn("untrusted message", repr(snapshot))
 
+    def test_zero_epoch_is_missing_reset_time(self):
+        frame = quota_frame(self.now)
+        frame["data"]["groups"][1]["buckets"][0]["resetTime"] = "1970-01-01T00:00:00Z"
+        self.client._get.return_value = frame
+        snapshot = self.adapter.read_quota()
+        self.assertEqual(snapshot.status, "observed")
+        self.assertIsNone(snapshot.windows[2].resets_at)
+        self.assertIsNotNone(snapshot.windows[0].resets_at)
+
+    def test_engine_login_does_not_expose_address_or_claim_meter(self):
+        self.client._data.return_value = {
+            "provider": "antigravity", "authenticated": True, "email": "synthetic@example.invalid",
+        }
+        self.assertEqual(self.adapter.inspect_auth(), {"authenticated": True, "account_identity_reported": True})
+        self.client._data.return_value["email"] = None
+        self.assertEqual(self.adapter.inspect_auth(), {"authenticated": True, "account_identity_reported": False})
+        self.client._data.side_effect = CloudCLIError("untrusted message")
+        self.assertEqual(self.adapter.inspect_auth()["reason"], "agy_auth_status_unavailable")
+
     def test_bare_rate_limit_and_successful_quota_do_not_attest_a_turn(self):
         event = RunEvent(self.session, "failed", self.now, coverage_complete=True,
                          run_id="gateway-run", turn_id="unverified-turn", error_code="429")
@@ -105,6 +125,30 @@ class AntigravityEvidenceTest(unittest.TestCase):
                              "native_workspace_or_session_unverified")
             self.assertNotEqual(inspect_native(root, replace(self.session, provider_id="../../other"))["mapping"],
                                 "matched")
+
+            log = root / "brain" / self.session.provider_id / ".system_generated/logs/transcript.jsonl"
+            log.parent.mkdir(parents=True)
+            rows = [
+                {"type":"USER_INPUT", "step_index":17, "content":"synthetic withheld input"},
+                {"type":"PLANNER_RESPONSE", "step_index":18, "model":"gemini-4-neon-high"},
+            ]
+            log.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            self.client.session_state.return_value = self.session
+            self.client._data.return_value = {
+                "sessionId": self.session.app_id, "provider": "antigravity", "source": "session",
+                "model": "gemini-4-neon", "effort": "high", "permissionMode": "acceptEdits",
+            }
+            result = inspect_session(self.client, SimpleNamespace(native_root=root), self.session.app_id)
+            self.assertEqual(result["native_model"], "gemini-4-neon-high")
+            self.assertEqual(result["stored_options"]["permissionMode"], "acceptEdits")
+            self.assertNotIn("synthetic withheld input", repr(result))
+            with log.open("a") as stream:
+                stream.write(json.dumps({"type":"USER_INPUT", "step_index":19}) + "\n")
+            result = inspect_session(self.client, SimpleNamespace(native_root=root), self.session.app_id)
+            self.assertIsNone(result["native_model"])
+            self.client._data.return_value["source"] = "default"
+            result = inspect_session(self.client, SimpleNamespace(native_root=root), self.session.app_id)
+            self.assertNotIn("stored_options", result)
 
 
 class AntigravityInstanceTest(unittest.TestCase):

@@ -118,6 +118,12 @@ printf '{"state_dir":"%s","wechat_enabled":false}\n' "$antigravity_check_dir" > 
 
 检查应返回 `cloudcli.authenticated: true`。可以给 `check` 加 `--session-id <专用试点网页会话 ID>`，核对 `session.mapping: matched`、两个 ID、准确项目路径和后台状态。`check --instance antigravity --auto-ready` 当前返回 2，显示缺失证据。第一次观察会为已活动的运行建立边界，短任务在轮询间完成时只会保留可取得的证据。
 
+`agy_auth.authenticated` 单独表示引擎登录状态。`account_identity_reported` 仅表示认证接口是否返回身份字段，账号原值不输出。`session.stored_options` 来自 fork 的会话设置，`session.native_model` 来自同一原生用户步骤后出现的模型记录。遇到后续输入、日志截断或模型不一致时，原生模型保持未知。
+
+在现有专用试点上已执行一次健康续聊。JWT WebSocket 登记了新 fork 运行，并返回成功终态。原生转录在同一会话写入了带单次测试标记的第 62 个用户步骤，记录的实际模型为 `gemini-4-neon-high`。请求带原 `acceptEdits` 模式，安装版的 ACP 路径须确认模式才发送 prompt。原生摘要比 WS 终态更晚进入空闲，随后经只读复查确认空闲。权限配置细节、服务端幂等回执及真实额度中断仍待端到端验收。
+
+安装版 agy 1.5.25 的认证接口实测没有返回账号标识。ACP 标准的停止原因没有额度类型，公开反馈也记录了 agy 将耗尽报告为消息文本的路径。fork 的 Agent HTTP 接口只接受 Antigravity 的 `bypassPermissions`，原权限验收走 JWT WebSocket。自动派发仍需要同一失败轮次的结构化额度与计量证据，以及严格设置核对、单次接纳和原生运行的关联。 [ACP 停止原因](https://agentclientprotocol.com/protocol/v1/prompt-turn#stop-reasons) · [agy 额度错误反馈](https://github.com/google-antigravity/antigravity-cli/issues/1485)
+
 ### 维护窗口启用独立观察
 
 隔离验证后，以 `research` 在既有维护窗口更新私有配置。命令保留现有配置项，并复用原 PM2 实例与 `auto` 模式。
