@@ -185,3 +185,160 @@ class CodexRolloutTests(unittest.TestCase):
         with patch("cloudcli_autoresume.providers.rollout._MAX_TAIL", 1600):
             self.assertEqual(self.reader.latest(SESSION).turn_id, "next")
             self.assertIsNone(self.reader.match_resume(SESSION, "prior", T0 + 2.5, "resume"))
+
+    def test_same_turn_collaboration_kind_and_empty_auxiliary_meter_preserve_quota_evidence(self):
+        context = dict(start("dec7-shape")[1])
+        context["payload"] = dict(context["payload"], model="gpt-6.2-sol", effort="xhigh")
+        del context["payload"]["collaboration_mode"]
+        self.write(
+            event("task_started", 0, turn_id="dec7-shape", collaboration_mode_kind="default"),
+            context,
+            event("token_count", 1, rate_limits={
+                "limit_id": "codex",
+                "plan_type": "plus",
+                "rate_limit_reached_type": None,
+                "primary": {"used_percent": 100.0, "resets_at": T0 + 18000},
+                "secondary": {"used_percent": 40.0, "resets_at": T0 + 604800},
+            }),
+            event("token_count", 2, rate_limits={
+                "limit_id": "premium",
+                "plan_type": "plus",
+                "rate_limit_reached_type": None,
+                "primary": None,
+                "secondary": None,
+            }),
+            event("task_complete", 3, turn_id="dec7-shape", error={"codex_error_info": "usage_limit_exceeded"}),
+        )
+        turn = self.reader.latest(SESSION)
+        self.assertIsNone(turn.runtime_issue())
+        self.assertEqual(turn.effective_options["collaboration_mode"], "default")
+        self.assertEqual((turn.meter_bucket, turn.meter_plan), ("codex", "plus"))
+        self.assertEqual((turn.error_code, turn.bucket_ids, turn.window_ids, turn.retry_at),
+                         ("usageLimitExceeded", ("codex",), ("primary",), T0 + 18000))
+
+    def test_missing_unproven_or_plan_collaboration_and_conflicting_meters_fail_closed(self):
+        context = dict(start("unproven")[1])
+        context["payload"] = dict(context["payload"])
+        del context["payload"]["collaboration_mode"]
+        self.write(event("task_started", 0, turn_id="unproven"), context,
+                   event("task_complete", 1, turn_id="unproven"))
+        self.assertEqual(self.reader.latest(SESSION).runtime_issue(), "resume_collaboration_mode_unverified")
+
+        self.write(event("task_started", 0, turn_id="plan-turn", collaboration_mode_kind="plan"),
+                   dict(context, payload=dict(context["payload"], turn_id="plan-turn")),
+                   event("task_complete", 1, turn_id="plan-turn"))
+        self.assertEqual(self.reader.latest(SESSION).runtime_issue(), "resume_collaboration_mode_unverified")
+
+        custom_collab = dict(start("custom-inst")[1])
+        custom_collab["payload"] = dict(custom_collab["payload"], collaboration_mode={
+            "mode": "default",
+            "settings": {"model": "gpt-test", "reasoning_effort": "low", "developer_instructions": "custom override"},
+        })
+        self.write(event("task_started", 0, turn_id="custom-inst"), custom_collab,
+                   event("task_complete", 1, turn_id="custom-inst"))
+        self.assertEqual(self.reader.latest(SESSION).runtime_issue(), "resume_collaboration_mode_unverified")
+
+        # Two independent effective buckets must not guess a single bucket.
+        self.write(
+            *start("two-buckets"),
+            event("token_count", 1, rate_limits={
+                "limit_id": "codex", "plan_type": "plus",
+                "primary": {"used_percent": 100.0, "resets_at": T0 + 600},
+                "secondary": {"used_percent": 20.0, "resets_at": T0 + 3600},
+            }),
+            event("token_count", 2, rate_limits={
+                "limit_id": "codex_spark", "plan_type": "plus",
+                "primary": {"used_percent": 100.0, "resets_at": T0 + 900},
+                "secondary": None,
+            }),
+            event("task_complete", 3, turn_id="two-buckets", error={"codex_error_info": "usage_limit_exceeded"}),
+        )
+        multi = self.reader.latest(SESSION)
+        self.assertIsNone(multi.meter_bucket)
+        self.assertIsNone(multi.retry_at)
+        self.assertEqual(multi.bucket_ids, ("codex", "codex_spark"))
+
+        # Auxiliary record carrying spend_control_reached maps to non-resumable billing limit.
+        self.write(
+            *start("spend-cap"),
+            event("token_count", 1, rate_limits={
+                "limit_id": "codex", "plan_type": "plus",
+                "primary": {"used_percent": 80.0, "resets_at": T0 + 600},
+            }),
+            event("token_count", 2, rate_limits={
+                "limit_id": "premium", "plan_type": "plus",
+                "primary": None, "secondary": None, "spend_control_reached": True,
+            }),
+            event("task_complete", 3, turn_id="spend-cap", error={"codex_error_info": "usage_limit_exceeded"}),
+        )
+        self.assertEqual(self.reader.latest(SESSION).error_code, "billingLimitExceeded")
+
+    def test_native_bypass_permissions_profile_verified_and_hybrid_mismatch_rejected(self):
+        bypass_ctx = row(
+            "turn_context", 0, turn_id="bypass-ok", cwd=PROJECT, model="gpt-test", effort="high",
+            approval_policy="never", approvals_reviewer="user",
+            sandbox_policy={"type": "danger-full-access"},
+            permission_profile={"type": "disabled"},
+            collaboration_mode={"mode": "default", "settings": {"model": "gpt-test", "reasoning_effort": "high"}},
+            realtime_active=False, cyber_access_program="standard", disabled_plugin_ids=[],
+        )
+        self.write(event("task_started", 0, turn_id="bypass-ok"), bypass_ctx,
+                   event("task_complete", 1, turn_id="bypass-ok"))
+        bypass_turn = self.reader.latest(SESSION)
+        self.assertIsNone(bypass_turn.runtime_issue())
+        self.assertEqual(bypass_turn.sandbox_policy, {"type": "danger-full-access"})
+        self.assertEqual(bypass_turn.permission_profile, {"type": "disabled"})
+        self.assertIsNone(bypass_turn.file_system_sandbox_policy)
+
+        # Single-field `disabled` on workspace-write must never be accepted.
+        bad_hybrid = dict(bypass_ctx, payload=dict(bypass_ctx["payload"], turn_id="bad-hybrid", sandbox_policy={
+            "type": "workspace-write", "writable_roots": [], "network_access": True,
+            "exclude_tmpdir_env_var": False, "exclude_slash_tmp": False,
+        }))
+        self.write(event("task_started", 0, turn_id="bad-hybrid"), bad_hybrid,
+                   event("task_complete", 1, turn_id="bad-hybrid"))
+        self.assertEqual(self.reader.latest(SESSION).runtime_issue(), "resume_permissions_unverified")
+
+    def test_post_complete_applied_does_not_backfill_and_null_plan_auxiliary_preserved(self):
+        context = dict(start("ended-unproven")[1])
+        context["payload"] = dict(context["payload"])
+        del context["payload"]["collaboration_mode"]
+        self.write(
+            event("task_started", 0, turn_id="ended-unproven"),
+            context,
+            event("task_complete", 1, turn_id="ended-unproven"),
+            event("thread_settings_applied", 2, thread_id=PROVIDER_ID, thread_settings={
+                "collaboration_mode": {
+                    "mode": "default",
+                    "settings": {"model": "gpt-test", "reasoning_effort": "low"},
+                },
+            }),
+        )
+        self.assertEqual(self.reader.latest(SESSION).runtime_issue(), "resume_collaboration_mode_unverified")
+
+        # Empty auxiliary meter omitting plan_type (`None`) must not clear codex meter_plan.
+        self.write(
+            *start("null-aux-plan"),
+            event("token_count", 1, rate_limits={
+                "limit_id": "codex", "plan_type": "plus",
+                "primary": {"used_percent": 100.0, "resets_at": T0 + 600},
+                "secondary": {"used_percent": 15.0, "resets_at": T0 + 3600},
+            }),
+            event("token_count", 2, rate_limits={
+                "limit_id": "premium", "plan_type": None, "primary": None, "secondary": None,
+            }),
+            event("task_complete", 3, turn_id="null-aux-plan", error={"codex_error_info": "usage_limit_exceeded"}),
+        )
+        aux_null = self.reader.latest(SESSION)
+        self.assertEqual((aux_null.meter_bucket, aux_null.meter_plan), ("codex", "plus"))
+        self.assertEqual(aux_null.bucket_ids, ("codex",))
+
+        # Codex 0.177.4 omits empty writable_roots on workspace-write sandbox_policy.
+        omitted_roots = dict(start("omitted-roots")[1])
+        omitted_roots["payload"] = dict(omitted_roots["payload"], sandbox_policy={
+            "type": "workspace-write", "network_access": False,
+            "exclude_tmpdir_env_var": False, "exclude_slash_tmp": False,
+        })
+        self.write(event("task_started", 0, turn_id="omitted-roots"), omitted_roots,
+                   event("task_complete", 1, turn_id="omitted-roots"))
+        self.assertIsNone(self.reader.latest(SESSION).runtime_issue())

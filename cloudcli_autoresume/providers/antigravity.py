@@ -23,6 +23,8 @@ from ..cloudcli import CloudCLIError, ResumeReceipt, _segment
 FORK_URL = "http://127.0.0.1:3102"
 FORK_VERSION = "2.29.1"
 STRICT_RESUME_CAPABILITY = "antigravityStrictResume"
+STRICT_UNRESTRICTED_CAPABILITY = "antigravityStrictUnrestrictedResume"
+STRUCTURED_QUOTA_ERROR_CODE = "antigravity_model_quota_exhausted"
 EVIDENCE_GAPS = (
     "antigravity_terminal_reason_unverified",
     "antigravity_meter_unverified",
@@ -32,11 +34,11 @@ EVIDENCE_GAPS = (
 _VERSION = re.compile(r"[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}")
 _BUCKET = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
 _MODEL_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}")
-_NATIVE_TAIL_BYTES = 512 * 1024
+_NATIVE_MAX_BYTES = 64 * 1024 * 1024
 _DURATIONS = {"5h": 300, "weekly": 10080}
 _METER_PREFIXES = {"gemini": ("gemini-",), "3p": ("claude-", "gpt-")}
 _METER_BUCKETS = {f"{meter}-{kind}": kind for meter in _METER_PREFIXES for kind in _DURATIONS}
-_PERMISSION_MODES = {"default", "acceptEdits", "plan"}
+_PERMISSION_MODES = {"default", "acceptEdits", "plan", "bypassPermissions"}
 _EFFORTS = {"low", "medium", "high", "xhigh", "max"}
 _PROVIDER_MODULE = Path("modules/providers/list/antigravity")
 _FORK_MODULES = (
@@ -111,6 +113,11 @@ class ForkRuntime:
             if not isinstance(health, dict) or health.get("version") != version or health.get("status") != "ok":
                 return {**details, "status": "fork_health_mismatch"}
             details["strict_resume"] = type(health.get(STRICT_RESUME_CAPABILITY)) is int and health[STRICT_RESUME_CAPABILITY] == 1
+            details["strict_unrestricted_resume"] = (
+                details["strict_resume"]
+                and type(health.get(STRICT_UNRESTRICTED_CAPABILITY)) is int
+                and health[STRICT_UNRESTRICTED_CAPABILITY] == 1
+            )
             fork_generation = [_file_version(app / "package.json"),
                                *(_file_version(entry.parent / name) for name in _FORK_MODULES)]
             if version != FORK_VERSION or tuple(map(int, self._agy_version.split("."))) < (1, 5, 22):
@@ -198,25 +205,50 @@ def inspect_native(root, session):
         _, step, active, killed, app_data_dir = rows[0]
         if app_data_dir != root.name:
             return {"mapping": "native_data_directory_unverified"}
-        return {"mapping": "matched", "native_user_step": step if type(step) is int and step >= 0 else None,
+        native_user_step = step if type(step) is int and step >= 0 else None
+        if step == -1 and active == 0 and killed == 0:
+            entries = _native_entries(root, session.provider_id)
+            if entries:
+                user_steps = [row.get("step_index") for row in entries if row.get("type") == "USER_INPUT"]
+                if user_steps == [0]:
+                    native_user_step = 0
+        return {"mapping": "matched", "native_user_step": native_user_step,
                 "native_active": {0: False, 1: True}.get(active), "native_killed": killed == 1}
     except (AttributeError, TypeError, OSError, ValueError, sqlite3.Error):
         return {"mapping": "native_data_unavailable"}
 
 
 def _native_entries(root, provider_id):
-    """Read a bounded tail of the target transcript for in-memory verification."""
+    """Stream the target compact transcript within a bounded size budget."""
     path = root / "brain" / provider_id / ".system_generated/logs/transcript.jsonl"
     try:
         if path.resolve(strict=True) != path or not path.is_file():
             return None
+        entries = []
         with path.open("rb") as stream:
-            start = max(0, os.fstat(stream.fileno()).st_size - _NATIVE_TAIL_BYTES)
-            stream.seek(start)
-            tail = stream.read(_NATIVE_TAIL_BYTES)
-        if start:
-            tail = tail.partition(b"\n")[2]
-        return [json.loads(line) for line in tail.splitlines()]
+            if os.fstat(stream.fileno()).st_size > _NATIVE_MAX_BYTES:
+                return None
+            for raw_line in stream:
+                if not raw_line.strip():
+                    continue
+                row = json.loads(raw_line)
+                if not isinstance(row, dict):
+                    return None
+                kind = row.get("type")
+                if kind == "USER_INPUT":
+                    entries.append({
+                        "type": kind,
+                        "step_index": row.get("step_index"),
+                        "content": row.get("content"),
+                        "created_at": row.get("created_at"),
+                    })
+                elif kind == "PLANNER_RESPONSE":
+                    entries.append({
+                        "type": kind,
+                        "step_index": row.get("step_index"),
+                        "model": row.get("model"),
+                    })
+        return entries
     except (OSError, ValueError, RecursionError):
         return None
 
@@ -262,10 +294,150 @@ def _meter_for_model(model):
     return next((meter for meter, prefixes in _METER_PREFIXES.items() if model.startswith(prefixes)), None)
 
 
+def meter_diagnostics_from_snapshot(snapshot, *, meter_reasons=None, freshness=120, now=None):
+    """Evaluate each known model-family meter independently from an unbound snapshot."""
+    meter_reasons = meter_reasons or {}
+    if snapshot is None:
+        return {
+            "verified_meters": [],
+            "limited_meters": [],
+            "unverified_meters": {meter: "antigravity_quota_unavailable" for meter in _METER_PREFIXES},
+            "meter_status": {
+                meter: {"status": "unknown", "limited": False, "reason": "antigravity_quota_unavailable", "resets_at": None}
+                for meter in _METER_PREFIXES
+            },
+        }
+    if isinstance(snapshot, QuotaSnapshot):
+        status = snapshot.status
+        reason = snapshot.reason
+        observed_at = snapshot.observed_at
+        raw_windows = [
+            {"bucket_id": w.bucket_id, "used_percent": w.used_percent, "resets_at": w.resets_at}
+            for w in snapshot.windows
+        ]
+    else:
+        status = snapshot.get("status", "unknown")
+        reason = snapshot.get("reason")
+        observed_at = snapshot.get("observed_at")
+        raw_windows = list(snapshot.get("windows") or ())
+    if status != "observed":
+        fallback = reason or ("antigravity_cloudcli_auth_required" if status == "auth_required" else "antigravity_quota_unavailable")
+        return {
+            "verified_meters": [],
+            "limited_meters": [],
+            "unverified_meters": {meter: meter_reasons.get(meter) or fallback for meter in _METER_PREFIXES},
+            "meter_status": {
+                meter: {"status": status, "limited": False, "reason": meter_reasons.get(meter) or fallback, "resets_at": None}
+                for meter in _METER_PREFIXES
+            },
+        }
+    if now is not None and (type(observed_at) not in (int, float) or not -1 <= now - observed_at < freshness):
+        return {
+            "verified_meters": [],
+            "limited_meters": [],
+            "unverified_meters": {meter: "antigravity_quota_snapshot_stale" for meter in _METER_PREFIXES},
+            "meter_status": {
+                meter: {"status": "unknown", "limited": False, "reason": "antigravity_quota_snapshot_stale", "resets_at": None}
+                for meter in _METER_PREFIXES
+            },
+        }
+    verified_meters = []
+    limited_meters = []
+    unverified_meters = {}
+    meter_status = {}
+    for meter in _METER_PREFIXES:
+        expected = _meter_windows(meter)
+        mw = [w for w in raw_windows if isinstance(w, dict) and w.get("bucket_id") in expected]
+        if {w.get("bucket_id") for w in mw} != expected or len(mw) != len(expected):
+            m_reason = meter_reasons.get(meter) or "antigravity_quota_windows_unverified"
+            unverified_meters[meter] = m_reason
+            meter_status[meter] = {"status": "unknown", "limited": False, "reason": m_reason, "resets_at": None}
+            continue
+        if any(
+            type(w.get("used_percent")) not in (int, float)
+            or not math.isfinite(w["used_percent"])
+            or not 0 <= w["used_percent"] <= 100
+            for w in mw
+        ):
+            m_reason = meter_reasons.get(meter) or "antigravity_quota_fraction_unverified"
+            unverified_meters[meter] = m_reason
+            meter_status[meter] = {"status": "unknown", "limited": False, "reason": m_reason, "resets_at": None}
+            continue
+        if any(
+            type(w.get("resets_at")) not in (int, float)
+            or not math.isfinite(w["resets_at"])
+            or w["resets_at"] <= 0
+            for w in mw
+        ):
+            m_reason = meter_reasons.get(meter) or "antigravity_quota_reset_unverified"
+            unverified_meters[meter] = m_reason
+            meter_status[meter] = {"status": "unknown", "limited": False, "reason": m_reason, "resets_at": None}
+            continue
+        blocked = [w for w in mw if w["used_percent"] >= 100]
+        limited = bool(blocked)
+        resets_at = max((w["resets_at"] for w in blocked), default=min(w["resets_at"] for w in mw))
+        verified_meters.append(meter)
+        if limited:
+            limited_meters.append(meter)
+        meter_status[meter] = {
+            "status": "limited" if limited else "available",
+            "limited": limited,
+            "reason": "antigravity_quota_still_limited" if limited else None,
+            "resets_at": resets_at,
+        }
+    return {
+        "verified_meters": verified_meters,
+        "limited_meters": limited_meters,
+        "unverified_meters": unverified_meters,
+        "meter_status": meter_status,
+    }
+
+
+def _parse_provenance(raw):
+    if not isinstance(raw, dict):
+        return None
+    session_id = raw.get("sessionId")
+    native_id = raw.get("nativeId")
+    project_path = raw.get("projectPath")
+    native_step = raw.get("nativeStep")
+    native_model = raw.get("nativeModel")
+    permission_mode = raw.get("permissionMode")
+    skip_permissions = raw.get("skipPermissions")
+    revoked = raw.get("unrestrictedRevoked")
+    if (
+        not isinstance(session_id, str) or not session_id
+        or not isinstance(native_id, str) or not native_id
+        or not isinstance(project_path, str) or not project_path.startswith("/")
+        or type(native_step) is not int or native_step < 0
+        or (native_model is not None and (not isinstance(native_model, str) or not _MODEL_ID.fullmatch(native_model)))
+        or permission_mode not in _PERMISSION_MODES
+        or type(skip_permissions) is not bool
+        or type(revoked) is not bool
+    ):
+        return None
+    try:
+        if str(UUID(native_id)) != native_id:
+            return None
+    except ValueError:
+        return None
+    return {
+        "sessionId": session_id,
+        "nativeId": native_id,
+        "projectPath": project_path,
+        "nativeStep": native_step,
+        "nativeModel": native_model,
+        "permissionMode": permission_mode,
+        "skipPermissions": skip_permissions,
+        "unrestrictedRevoked": revoked,
+    }
+
+
 class AntigravityAdapter:
-    def __init__(self, client, clock=time.time):
+    def __init__(self, client, clock=time.time, *, interruption_policy="operator_attested"):
         self.client, self.clock = client, clock
+        self.interruption_policy = interruption_policy
         self.snapshot = None
+        self._meter_reasons = {}
 
     def capabilities(self):
         return Capability("antigravity", "observe", quota_read=True, notes=EVIDENCE_GAPS)
@@ -278,10 +450,19 @@ class AntigravityAdapter:
             return replace(snapshot, status="unknown", reason=EVIDENCE_GAPS[1])
         windows = tuple(window for window in snapshot.windows if window.bucket_id in _meter_windows(scope.meter))
         if snapshot.status != "observed":
-            return replace(snapshot, scope=scope)
-        if ({window.bucket_id for window in windows} != _meter_windows(scope.meter)
-                or any(window.resets_at is None for window in windows)):
-            return replace(snapshot, scope=scope, windows=windows, status="unknown", reason=EVIDENCE_GAPS[1])
+            return replace(snapshot, scope=scope, windows=windows,
+                           reason=self._meter_reasons.get(scope.meter) or snapshot.reason or EVIDENCE_GAPS[1])
+        if {window.bucket_id for window in windows} != _meter_windows(scope.meter):
+            reason = self._meter_reasons.get(scope.meter)
+            if reason not in {"antigravity_quota_fraction_unverified", "antigravity_quota_windows_unverified"}:
+                reason = "antigravity_quota_windows_unverified"
+            return replace(snapshot, scope=scope, windows=windows, status="unknown", reason=reason)
+        if any(window.used_percent is None or not 0 <= window.used_percent <= 100 for window in windows):
+            return replace(snapshot, scope=scope, windows=windows, status="unknown",
+                           reason="antigravity_quota_fraction_unverified")
+        if any(window.resets_at is None or window.resets_at <= 0 for window in windows):
+            return replace(snapshot, scope=scope, windows=windows, status="unknown",
+                           reason="antigravity_quota_reset_unverified")
         return replace(snapshot, scope=scope, windows=windows, status="available", reason=None)
 
     def _read_unbound(self):
@@ -290,6 +471,7 @@ class AntigravityAdapter:
         now = self.clock()
         unavailable = QuotaSnapshot("antigravity", None, now, "unknown", source="cloudcli_agy_usage",
                                     reason="antigravity_quota_unavailable")
+        self._meter_reasons = {}
         try:
             envelope = self.client._get(path, timeout=35)
         except CloudCLIError as error:
@@ -306,48 +488,140 @@ class AntigravityAdapter:
             groups = data["groups"]
             if not isinstance(groups, list) or not 1 <= len(groups) <= 32:
                 return unavailable
-            windows = []
-            ids = set()
+            seen_ids = set()
+            seen_meters = set()
             for group in groups:
-                buckets = group["buckets"]
-                if len(buckets) != 2 or {bucket["window"] for bucket in buckets} != _DURATIONS.keys():
-                    return replace(unavailable, reason="antigravity_quota_windows_unverified")
+                if not isinstance(group, dict):
+                    return unavailable
+                buckets = group.get("buckets")
+                if not isinstance(buckets, list) or len(buckets) > 16:
+                    return unavailable
+                group_ids = set()
                 for bucket in buckets:
-                    identifier, kind, fraction = bucket["id"], bucket["window"], bucket["remainingFraction"]
-                    if (not _BUCKET.fullmatch(identifier) or identifier in ids
-                            or type(fraction) not in (int, float) or not math.isfinite(fraction)
-                            or not 0 <= fraction <= 1):
+                    if not isinstance(bucket, dict):
                         return unavailable
+                    identifier = bucket.get("id")
+                    kind = bucket.get("window")
+                    if not isinstance(identifier, str) or not _BUCKET.fullmatch(identifier) or not isinstance(kind, str):
+                        return unavailable
+                    if identifier in seen_ids:
+                        return replace(unavailable, reason="antigravity_quota_duplicate_bucket")
                     if identifier in _METER_BUCKETS and _METER_BUCKETS[identifier] != kind:
                         return replace(unavailable, reason=EVIDENCE_GAPS[1])
-                    ids.add(identifier)
-                    reset = _timestamp(bucket["resetTime"])
-                    windows.append(QuotaWindow(identifier, kind, kind, _DURATIONS[kind],
-                                               used_percent=round((1 - fraction) * 100, 6),
-                                               resets_at=reset if reset > 0 else None))
-                group_ids = {bucket["id"] for bucket in buckets}
-                if any(group_ids & _meter_windows(meter) and group_ids != _meter_windows(meter)
-                       for meter in _METER_PREFIXES):
+                    seen_ids.add(identifier)
+                    group_ids.add(identifier)
+                touched = {meter for meter in _METER_PREFIXES if group_ids & _meter_windows(meter)}
+                if len(touched) > 1:
                     return replace(unavailable, reason=EVIDENCE_GAPS[1])
+                if len(touched) == 1:
+                    meter = next(iter(touched))
+                    if meter in seen_meters or (group_ids - _meter_windows(meter)):
+                        return replace(unavailable, reason=EVIDENCE_GAPS[1])
+                    seen_meters.add(meter)
+
+            windows = []
+            meter_reasons = {}
+            group_issues = []
+            verified_known = 0
+            for group in groups:
+                buckets = group["buckets"]
+                group_ids = {bucket["id"] for bucket in buckets}
+                meter = next((m for m in _METER_PREFIXES if group_ids & _meter_windows(m)), None)
+                complete_windows = (
+                    len(buckets) == 2
+                    and {bucket["window"] for bucket in buckets} == _DURATIONS.keys()
+                    and (meter is None or group_ids == _meter_windows(meter))
+                )
+                group_windows = []
+                group_reason = None if complete_windows else "antigravity_quota_windows_unverified"
+                for bucket in buckets:
+                    identifier, kind = bucket["id"], bucket["window"]
+                    if kind not in _DURATIONS:
+                        group_reason = group_reason or "antigravity_quota_windows_unverified"
+                        continue
+                    fraction = bucket.get("remainingFraction")
+                    if (type(fraction) not in (int, float) or not math.isfinite(fraction)
+                            or not 0 <= fraction <= 1):
+                        group_reason = group_reason or "antigravity_quota_fraction_unverified"
+                        continue
+                    raw_reset = bucket.get("resetTime")
+                    try:
+                        reset = _timestamp(raw_reset)
+                        resets_at = reset if reset > 0 else None
+                    except (TypeError, ValueError, OverflowError):
+                        resets_at = None
+                    if resets_at is None:
+                        group_reason = group_reason or "antigravity_quota_reset_unverified"
+                    group_windows.append(QuotaWindow(
+                        identifier, kind, kind, _DURATIONS[kind],
+                        used_percent=round((1 - fraction) * 100, 6),
+                        resets_at=resets_at,
+                    ))
+                windows.extend(group_windows)
+                if meter is not None:
+                    if group_reason is None and len(group_windows) == 2 and all(w.resets_at is not None for w in group_windows):
+                        verified_known += 1
+                    else:
+                        meter_reasons[meter] = group_reason or EVIDENCE_GAPS[1]
+                if group_reason is not None:
+                    group_issues.append(group_reason)
+            for meter in _METER_PREFIXES:
+                if meter not in seen_meters:
+                    meter_reasons[meter] = "antigravity_quota_windows_unverified"
+            self._meter_reasons = meter_reasons
         except (KeyError, TypeError, ValueError, OverflowError):
             return unavailable
+        if verified_known == 0:
+            return replace(
+                unavailable,
+                observed_at=observed_at,
+                status="unknown",
+                windows=tuple(windows),
+                reason=group_issues[0] if group_issues else EVIDENCE_GAPS[1],
+            )
         return replace(unavailable, observed_at=observed_at, status="observed", windows=tuple(windows), reason=None)
 
     def classify_terminal(self, event):
         if event.kind == "failed" and event.error_code == "operator_attested_quota" and event.confirmed:
             return Interruption("quota", event.bucket_ids, source="operator_attested", confirmed=True)
+        if (
+            self.interruption_policy == "structured_auto"
+            and event.kind == "failed"
+            and event.error_code == STRUCTURED_QUOTA_ERROR_CODE
+            and event.confirmed
+            and event.coverage_complete
+            and event.turn_id
+            and event.run_id
+        ):
+            return Interruption("quota", event.bucket_ids, source="structured_auto", confirmed=True)
         if event.kind in {"failed", "observed"}:
             return Interruption(EVIDENCE_GAPS[0], source="cloudcli_observation", resumable=False)
         return None
 
     def validate_resume(self, session):
-        if session.settings_verified and isinstance(session.scope, MeterScope):
-            return Decision("ready", "antigravity_original_options_confirmed")
-        return Decision("attention", EVIDENCE_GAPS[2])
+        if not (session.settings_verified and isinstance(session.scope, MeterScope) and session.scope.meter in _METER_PREFIXES):
+            return Decision("attention", session.settings_reason or EVIDENCE_GAPS[2])
+        if session.permission_mode not in _PERMISSION_MODES:
+            return Decision("attention", "antigravity_permission_mode_unverified")
+        effective = session.effective_options if isinstance(session.effective_options, dict) else {}
+        if session.permission_mode == "bypassPermissions":
+            if effective.get("skip_permissions") is not True:
+                return Decision("attention", "antigravity_bypass_provenance_unverified")
+        elif effective.get("skip_permissions") is not None and effective.get("skip_permissions") is not False:
+            return Decision("attention", "antigravity_permission_provenance_mismatch")
+        return Decision("ready", "antigravity_original_options_confirmed")
+
+    def meter_diagnostics(self, *, freshness=120, now=None):
+        return meter_diagnostics_from_snapshot(
+            self.snapshot, meter_reasons=self._meter_reasons, freshness=freshness, now=now,
+        )
 
     def verified_meters(self):
         return [meter for meter in _METER_PREFIXES
                 if self.read_quota(MeterScope("antigravity", meter)).status == "available"]
+
+    def limited_meters(self):
+        return self.meter_diagnostics()["limited_meters"]
 
     def decide_readiness(self, interruption, snapshot, session, now):
         if (not isinstance(session.scope, MeterScope) or snapshot.scope != session.scope
@@ -381,6 +655,9 @@ def _session_evidence(client, runtime, session):
         options = {name: selection.get(name) for name in ("model", "effort", "permissionMode")}
         if all(isinstance(value, str) and _MODEL_ID.fullmatch(value) for value in options.values()):
             result["stored_options"] = options
+        provenance = _parse_provenance(selection.get("lastTurnProvenance"))
+        if provenance is not None and provenance["sessionId"] == session.app_id:
+            result["turn_provenance"] = provenance
     step = result["native_user_step"]
     if step is not None and result["native_active"] is False:
         result["native_model"] = _native_model(runtime.native_root, session.provider_id, step)
@@ -404,21 +681,55 @@ def resume_target(client, runtime, app_id):
         return None
     step = evidence.get("native_user_step")
     if evidence["mapping"] != "matched" or type(step) is not int:
-        return session
-    current = replace(session, latest_turn_id=f"agy:{session.provider_id}:{step}",
-                      background_active=session.background_active or evidence["native_active"])
+        return replace(session, settings_reason=evidence["mapping"])
     options = evidence.get("stored_options", {})
     model, effort, mode = (options.get(field) for field in ("model", "effort", "permissionMode"))
     meter = _meter_for_model(model) if model else None
-    native_model = f"{model}-{effort}"
-    if (not meter or effort not in _EFFORTS or mode not in _PERMISSION_MODES
-            or evidence["native_active"] is not False or evidence["native_killed"]
-            or evidence.get("native_model") not in {None, native_model}):
+    current = replace(
+        session,
+        latest_turn_id=f"agy:{session.provider_id}:{step}",
+        background_active=session.background_active or evidence["native_active"],
+        model=model if meter else session.model,
+        effort=effort if effort in _EFFORTS else session.effort,
+        permission_mode=mode if mode in _PERMISSION_MODES else session.permission_mode,
+        scope=MeterScope("antigravity", meter) if meter else session.scope,
+    )
+    if evidence["native_killed"]:
+        return replace(current, settings_reason="antigravity_native_session_killed")
+    if evidence["native_active"] is not False:
+        return replace(current, settings_reason="antigravity_native_session_active")
+    if not meter or effort not in _EFFORTS or mode not in _PERMISSION_MODES:
         return replace(current, settings_reason=EVIDENCE_GAPS[2])
+    native_model = f"{model}-{effort}"
+    if evidence.get("native_model") not in {None, native_model}:
+        return replace(current, settings_reason="antigravity_native_model_mismatch")
+    provenance = evidence.get("turn_provenance")
+    if mode == "bypassPermissions":
+        if (
+            provenance is None
+            or provenance["nativeId"] != session.provider_id
+            or provenance["projectPath"] != session.project_path
+            or provenance["nativeStep"] != step
+            or provenance["permissionMode"] != "bypassPermissions"
+            or provenance["skipPermissions"] is not True
+            or provenance["unrestrictedRevoked"] is not False
+            or provenance["nativeModel"] not in {None, native_model}
+        ):
+            return replace(current, settings_reason="antigravity_bypass_provenance_unverified")
+        effective_options = {"native_model": native_model, "native_step": step, "skip_permissions": True}
+    else:
+        if (
+            provenance is not None
+            and provenance["nativeId"] == session.provider_id
+            and provenance["nativeStep"] == step
+            and (provenance["permissionMode"] != mode or provenance["skipPermissions"] is not False)
+        ):
+            return replace(current, settings_reason="antigravity_permission_provenance_mismatch")
+        effective_options = {"native_model": native_model, "native_step": step}
     return replace(
         current, model=model, effort=effort, permission_mode=mode, latest_status="failed",
         scope=MeterScope("antigravity", meter), settings_verified=True,
-        effective_options={"native_model":native_model, "native_step":step},
+        effective_options=effective_options,
     )
 
 
@@ -435,7 +746,7 @@ def supported_model(client, session):
 
 
 def confirm_resume(client, runtime, original, sent_after, message):
-    """Confirm the immediate successor by exact input and actual native model."""
+    """Confirm the immediate successor by exact input, native model, and executed permission."""
     try:
         current = client.session_state(original.app_id)
         if (current is None or current.provider != original.provider or current.provider_id != original.provider_id
@@ -446,6 +757,8 @@ def confirm_resume(client, runtime, original, sent_after, message):
         expected = original.effective_options["native_model"]
         anchored = False
         started_at = None
+        successor_step = None
+        planner_model = None
         for row in _native_entries(runtime.native_root, original.provider_id) or ():
             kind, step = row.get("type"), row.get("step_index")
             if type(step) is not int:
@@ -453,16 +766,66 @@ def confirm_resume(client, runtime, original, sent_after, message):
             if kind == "USER_INPUT" and step == original_step:
                 anchored = True
             elif kind == "USER_INPUT" and step > original_step:
-                if not anchored or started_at is not None:
+                if not anchored:
                     return None
-                text = row.get("content")
-                if not isinstance(text, str) or message not in text:
+                if started_at is None:
+                    text = row.get("content")
+                    if not isinstance(text, str) or message not in text:
+                        return None
+                    started_at = _timestamp(row["created_at"])
+                    if started_at < sent_after - 1:
+                        return None
+                    successor_step = step
+                elif planner_model is None:
+                    # A later user input arrived before the resumed turn emitted any planner response.
                     return None
-                started_at = _timestamp(row["created_at"])
-                if started_at < sent_after - 1:
-                    return None
-            elif kind == "PLANNER_RESPONSE" and started_at is not None:
-                return started_at if row.get("model") == expected else "antigravity_native_model_changed"
+                else:
+                    break
+            elif kind == "PLANNER_RESPONSE" and started_at is not None and planner_model is None:
+                planner_model = row.get("model")
+                break
+        if started_at is None or planner_model is None:
+            return None
+        if planner_model != expected:
+            return "antigravity_native_model_changed"
+        try:
+            selection = client._data(
+                f"/api/providers/antigravity/sessions/{_segment(original.app_id)}/active-model"
+            )
+        except CloudCLIError:
+            return None
+        if isinstance(selection, dict):
+            has_provenance_field = "lastTurnProvenance" in selection or "recentTurnProvenance" in selection
+            candidates = {}
+            last_prov = _parse_provenance(selection.get("lastTurnProvenance"))
+            raw_recent = selection.get("recentTurnProvenance")
+            recent_list = raw_recent if isinstance(raw_recent, list) else ()
+            for item in ([last_prov] if last_prov is not None else []) + [
+                parsed for raw_item in recent_list if (parsed := _parse_provenance(raw_item)) is not None
+            ]:
+                if (
+                    item["sessionId"] == original.app_id
+                    and item["nativeId"] == original.provider_id
+                    and item["projectPath"] == original.project_path
+                ):
+                    candidates[item["nativeStep"]] = item
+            if successor_step in candidates:
+                step_prov = candidates[successor_step]
+                expected_skip = original.permission_mode == "bypassPermissions"
+                if (
+                    (original.permission_mode is not None and step_prov["permissionMode"] != original.permission_mode)
+                    or step_prov["skipPermissions"] is not expected_skip
+                ):
+                    return "antigravity_native_permission_changed"
+                return started_at
+            if original.permission_mode == "bypassPermissions":
+                return None
+            if has_provenance_field and (not candidates or max(candidates) < successor_step):
+                return None
+            return started_at
+        if original.permission_mode == "bypassPermissions":
+            return None
+        return started_at
     except (CloudCLIError, AttributeError, KeyError, TypeError, ValueError, OverflowError):
         pass
     return None
@@ -474,6 +837,13 @@ def send_resume(client, runtime, public, installation, original, message, timeou
     facts = runtime.inspect(public)
     if not request or facts != installation or facts["status"] != "verified" or not facts.get("strict_resume"):
         return ResumeReceipt("not_sent", "antigravity_strict_resume_unavailable")
+    if original.permission_mode not in _PERMISSION_MODES:
+        return ResumeReceipt("not_sent", "antigravity_permission_mode_unverified")
+    if original.permission_mode == "bypassPermissions":
+        if not facts.get("strict_unrestricted_resume"):
+            return ResumeReceipt("not_sent", "antigravity_strict_unrestricted_unavailable")
+        if not isinstance(original.effective_options, dict) or original.effective_options.get("skip_permissions") is not True:
+            return ResumeReceipt("not_sent", "antigravity_bypass_provenance_unverified")
     if not supported_model(client, original):
         return ResumeReceipt("not_sent", "antigravity_model_or_effort_unverified")
     try:
@@ -491,6 +861,7 @@ def send_resume(client, runtime, public, installation, original, message, timeou
             "strictAntigravityResume": {
                 "requestId": request_id, "nativeId": original.provider_id, "projectPath": original.project_path,
                 "nativeStep": options["native_step"], "nativeModel": options["native_model"],
+                "permissionMode": original.permission_mode,
             },
         }))
         deadline = time.monotonic() + timeout

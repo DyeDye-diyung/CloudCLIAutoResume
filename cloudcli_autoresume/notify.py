@@ -11,9 +11,12 @@ from zoneinfo import ZoneInfo
 
 _NOTICE_TITLES = {
     "interrupted": "额度中断",
+    "queued": "已进入等待队列",
     "affected_added": "新增受影响任务",
     "reset_changed": "预计刷新时间变更",
+    "quota_recovered": "额度恢复",
     "resumed": "已确认恢复",
+    "resume_failed": "恢复失败",
     "needs_attention": "需要人工处理",
     "authentication": "CloudCLI 登录失效",
     "binding": "Codex 计量绑定失效",
@@ -33,6 +36,47 @@ _STATUS_TITLES = {
     "cancelled": "已取消",
     "superseded": "已由后续轮次接管",
 }
+_BINDING_CATEGORIES = {
+    "verified": "已核验",
+    "runtime_environment_override": "环境覆盖",
+    "runtime_config_override": "配置覆盖",
+    "cloudcli_environment_layer_unverified": "环境配置层变化",
+    "binding_launcher_generation_changed": "启动入口代际变化",
+    "cloudcli_instance_version_unverified": "服务版本变化",
+    "cloudcli_codex_selection_unverified": "解析器变化",
+    "cloudcli_runtime_files_changed": "运行时文件变化",
+    "binding_executable_changed": "可执行文件变化",
+    "binding_identity_changed": "真实身份变化",
+    "binding_auth_source_changed": "认证来源变化",
+    "binding_config_changed": "本地配置变化",
+    "binding_service_changed": "服务进程变化",
+    "instance_binding_or_service_missing": "绑定或服务缺失",
+}
+
+
+def describe_binding_status(status: object) -> str:
+    code = _field(status)
+    category = _BINDING_CATEGORIES.get(code)
+    return f"{category}（{code}）" if category and category != code else code
+
+
+def task_stage_label(task: dict) -> str:
+    status = task.get("status")
+    if status == "waiting_quota":
+        return "已进入等待队列"
+    if status == "ready":
+        return "额度恢复待派发"
+    if status in {"dispatching", "accepted"}:
+        return "派发确认中"
+    if status == "resumed":
+        return "自动续跑成功"
+    if status == "needs_attention":
+        if task.get("failure_stage") == "resume_failed" or task.get("dispatch") is not None:
+            return "恢复失败（需人工处理）"
+        return "需要人工处理（未入队）"
+    if status == "observed":
+        return "仅观察"
+    return _STATUS_TITLES.get(status, "未知")
 
 
 class NoticeDeliveryUnknown(Exception):
@@ -92,7 +136,7 @@ def _summary(state, group_id, kinds, zone, now, *, live):
                 f"检测时间：{_format_time(now, zone)}\n"
                 "恢复已暂停。请在 VPS 运行 cloudcli_autoresume login 后重启观察。")
     if kinds == ["binding"]:
-        reason = _field(state["discovery"].get("codex_instance_binding"))
+        reason = describe_binding_status(state["discovery"].get("codex_instance_binding"))
         return (f"{heading}｜Codex 计量绑定失效\n"
                 f"检测时间：{_format_time(now, zone)}\n"
                 f"状态：{reason}。Codex 保留观察。请在宿主重新核对实例绑定。")
@@ -117,9 +161,40 @@ def _summary(state, group_id, kinds, zone, now, *, live):
     sessions = [task["session"] for task in tasks]
     interruptions = [task["interruption"] for task in tasks]
     statuses = [task["status"] for task in tasks]
-    waiting = sum(status in {"waiting_quota", "ready", "dispatching", "accepted"} for status in statuses)
+    queued_waiting = statuses.count("waiting_quota")
+    recovering = sum(status in {"ready", "dispatching", "accepted"} for status in statuses)
+    waiting = queued_waiting + recovering
     resumed = statuses.count("resumed")
+    resume_failed = sum(
+        task["status"] == "needs_attention"
+        and (task.get("failure_stage") == "resume_failed" or task.get("dispatch") is not None)
+        for task in tasks
+    )
     failed = statuses.count("needs_attention")
+    pre_queue_attention = failed - resume_failed
+    if resumed and not waiting and not failed:
+        stage_summary = "额度恢复｜自动续跑成功"
+    elif resume_failed and not waiting and not resumed and not pre_queue_attention:
+        stage_summary = "恢复失败｜需要人工处理"
+    elif pre_queue_attention and not waiting and not resumed and not resume_failed:
+        stage_summary = "额度中断｜未入队，需要人工处理"
+    elif recovering and not queued_waiting and not failed and not resumed:
+        stage_summary = "额度恢复｜准备自动续跑"
+    elif queued_waiting and not recovering and not failed and not resumed:
+        stage_summary = "额度中断｜已进入等待队列"
+    else:
+        parts = []
+        if queued_waiting:
+            parts.append(f"已进入等待队列 {queued_waiting} 个")
+        if recovering:
+            parts.append(f"额度恢复待续跑 {recovering} 个")
+        if resumed:
+            parts.append(f"自动续跑成功 {resumed} 个")
+        if resume_failed:
+            parts.append(f"恢复失败 {resume_failed} 个")
+        if pre_queue_attention:
+            parts.append(f"需要人工处理 {pre_queue_attention} 个")
+        stage_summary = "、".join(parts) or "状态已更新"
     interrupted = [task["interrupted_at"] for task in tasks if task.get("interrupted_at") is not None]
     estimates = {task.get("resets_at") for task in tasks}
     known_estimates = sorted(value for value in estimates if value is not None)
@@ -135,10 +210,11 @@ def _summary(state, group_id, kinds, zone, now, *, live):
     buckets += [window["bucket_id"] for window in windows]
     lines = [
         f"{heading}｜{title}",
+        f"当前阶段：{stage_summary}",
         f"Provider：{_values(session.get('provider') for session in sessions)}",
         f"模型：{_values(session.get('model') for session in sessions)}",
         f"额度类型：{kinds_display}",
-        f"额度桶：{_values(buckets)}",
+        f"额度桶：{ _values(buckets)}",
         f"首次中断：{_format_time(min(interrupted, default=None), zone)}",
         f"末次中断：{_format_time(max(interrupted, default=None), zone)}",
         f"预计刷新：{reset or '未知'}",
@@ -156,10 +232,14 @@ def _summary(state, group_id, kinds, zone, now, *, live):
         if reason:
             safe_reason = reason if isinstance(reason, str) and re.fullmatch(r"[a-z0-9_-]{1,64}", reason) else "未分类"
             line += f"｜原因 {safe_reason}"
+        perm = session.get("permission_mode")
+        if isinstance(perm, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,32}", perm):
+            line += f"｜权限 {perm}"
+        line += f"｜{task_stage_label(task)}"
         lines.append(line)
     if len(tasks) > 12:
         lines.append(f"另有 {len(tasks) - 12} 个任务")
-    if "needs_attention" in kinds:
+    if "needs_attention" in kinds or "resume_failed" in kinds:
         lines.append("请在 CloudCLI 检查最新一轮及当前运行状态，再决定是否人工继续。")
     return "\n".join(lines)
 

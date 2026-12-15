@@ -4,6 +4,7 @@
   "cloudcli_url": "http://127.0.0.1:3001",
   "cloudcli_timeout": 5,
   "antigravity_enabled": false,
+  "antigravity_interruption_policy": "operator_attested",
   "poll_interval": 5,
   "discovery_interval": 45,
   "codex_executable": "codex",

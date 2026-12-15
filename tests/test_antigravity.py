@@ -87,10 +87,40 @@ class AntigravityEvidenceTest(unittest.TestCase):
         self.client._get.assert_called_with("/api/providers/quota?provider=antigravity&refresh=true", timeout=35)
 
     def test_rejects_partial_duplicate_stale_or_unauthenticated_quota(self):
+        # Independent per-group validation: reverse bad group (gemini incomplete, 3p complete)
+        # keeps 3p verified while marking gemini unverified.
         frame = quota_frame(self.now)
         frame["data"]["groups"][0]["buckets"].pop()
         self.client._get.return_value = frame
+        partial = self.adapter.read_quota()
+        self.assertEqual(partial.status, "observed")
+        self.adapter.snapshot = partial
+        self.assertEqual(self.adapter.verified_meters(), ["3p"])
+        self.assertEqual(self.adapter.read_quota(MeterScope("antigravity", "gemini")).reason,
+                         "antigravity_quota_windows_unverified")
+        self.assertEqual(self.adapter.read_quota(MeterScope("antigravity", "3p")).status, "available")
+
+        # Live VPS shape: gemini complete, 3p omits resetTime -> gemini remains verified.
+        live_shape = quota_frame(self.now, five_hour=0.75, weekly=0.5)
+        for bucket in live_shape["data"]["groups"][1]["buckets"]:
+            del bucket["resetTime"]
+        self.client._get.return_value = live_shape
+        live_snap = self.adapter.read_quota()
+        self.assertEqual(live_snap.status, "observed")
+        self.adapter.snapshot = live_snap
+        self.assertEqual(self.adapter.verified_meters(), ["gemini"])
+        self.assertEqual(self.adapter.read_quota(MeterScope("antigravity", "3p")).reason,
+                         "antigravity_quota_reset_unverified")
+
+        # Both groups invalid -> whole snapshot is unknown.
+        both_bad = quota_frame(self.now)
+        both_bad["data"]["groups"][0]["buckets"].pop()
+        del both_bad["data"]["groups"][1]["buckets"][0]["resetTime"]
+        self.client._get.return_value = both_bad
+        self.assertEqual(self.adapter.read_quota().status, "unknown")
         self.assertEqual(self.adapter.read_quota().reason, "antigravity_quota_windows_unverified")
+
+        # Duplicate ID or cross-group conflict still fails the whole response.
         frame = quota_frame(self.now)
         frame["data"]["groups"][0]["buckets"][0]["id"] = "3p-5h"
         self.client._get.return_value = frame
@@ -117,6 +147,96 @@ class AntigravityEvidenceTest(unittest.TestCase):
         self.assertFalse(self.adapter.classify_terminal(event).confirmed)
         self.assertFalse(self.adapter.classify_terminal(replace(event, confirmed=True)).resumable)
         self.assertEqual(self.adapter.validate_resume(self.session).status, "attention")
+
+    def test_first_turn_zero_step_and_large_transcript_are_verified_without_false_match(self):
+        from cloudcli_autoresume.providers.antigravity import resume_target
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            with sqlite3.connect(root / "conversation_summaries.db") as connection:
+                connection.execute(
+                    "CREATE TABLE conversation_summaries (conversation_id, workspace_uris, "
+                    "last_user_input_step_index, not_fully_idle, killed, app_data_dir)"
+                )
+                connection.execute(
+                    "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)",
+                    (self.session.provider_id, json.dumps(["file:///test/project"]), -1, 0, 0, root.name),
+                )
+            # Without a transcript, -1 remains None (unstarted conversation).
+            self.assertIsNone(inspect_native(root, self.session)["native_user_step"])
+
+            # With a single USER_INPUT at step 0 followed by >512 KiB of tool steps, step 0 is recovered
+            # and both resume_target and confirm_resume succeed across the >512 KiB gap.
+            log = root / "brain" / self.session.provider_id / ".system_generated/logs/transcript.jsonl"
+            log.parent.mkdir(parents=True)
+            filler_line = json.dumps({"type": "TOOL_CALL", "step_index": 5, "summary": "x" * 4096}) + "\n"
+            with log.open("w") as stream:
+                stream.write(json.dumps({"type": "USER_INPUT", "step_index": 0, "content": "initial"}) + "\n")
+                stream.write(
+                    json.dumps({"type": "PLANNER_RESPONSE", "step_index": 1, "model": "gemini-4-neon-high"}) + "\n"
+                )
+                for _ in range(150):
+                    stream.write(filler_line)
+            self.assertGreater(log.stat().st_size, 512 * 1024)
+            self.assertEqual(inspect_native(root, self.session)["native_user_step"], 0)
+
+            idle_session = replace(self.session, running=False, archived=False, background_active=False)
+            self.client.session_state.return_value = idle_session
+            active_payload = {
+                "sessionId": self.session.app_id,
+                "provider": "antigravity",
+                "source": "session",
+                "model": "gemini-4-neon",
+                "effort": "high",
+                "permissionMode": "bypassPermissions",
+                "lastTurnProvenance": {
+                    "sessionId": self.session.app_id,
+                    "nativeId": self.session.provider_id,
+                    "projectPath": self.session.project_path,
+                    "nativeStep": 0,
+                    "nativeModel": "gemini-4-neon-high",
+                    "permissionMode": "bypassPermissions",
+                    "skipPermissions": True,
+                    "unrestrictedRevoked": False,
+                },
+            }
+            self.client._data.return_value = active_payload
+            runtime = SimpleNamespace(native_root=root)
+            target = resume_target(self.client, runtime, self.session.app_id)
+            self.assertTrue(target.settings_verified)
+            self.assertEqual(target.effective_options["native_step"], 0)
+
+            # Once a resumed turn (step 160) lands after the >512 KiB first turn, confirm_resume anchors on step 0.
+            message = "continue\n\n[CloudCLIAutoResume:" + "c" * 32 + "]"
+            with sqlite3.connect(root / "conversation_summaries.db") as connection:
+                connection.execute(
+                    "UPDATE conversation_summaries SET last_user_input_step_index = 160 WHERE conversation_id = ?",
+                    (self.session.provider_id,),
+                )
+            with log.open("a") as stream:
+                stream.write(
+                    json.dumps({
+                        "type": "USER_INPUT",
+                        "step_index": 160,
+                        "content": message,
+                        "created_at": datetime.fromtimestamp(self.now, UTC).isoformat(),
+                    })
+                    + "\n"
+                )
+                stream.write(
+                    json.dumps({"type": "PLANNER_RESPONSE", "step_index": 161, "model": "gemini-4-neon-high"}) + "\n"
+                )
+            active_payload["lastTurnProvenance"]["nativeStep"] = 160
+            active_payload["recentTurnProvenance"] = [dict(active_payload["lastTurnProvenance"])]
+            self.assertEqual(confirm_resume(self.client, runtime, target, self.now, message), self.now)
+
+            # If conversation_summaries.db were still -1 while transcript already had [0, 160], inspect_native returns None.
+            with sqlite3.connect(root / "conversation_summaries.db") as connection:
+                connection.execute(
+                    "UPDATE conversation_summaries SET last_user_input_step_index = -1 WHERE conversation_id = ?",
+                    (self.session.provider_id,),
+                )
+            self.assertIsNone(inspect_native(root, self.session)["native_user_step"])
 
     def test_exact_native_mapping_does_not_claim_terminal_reason_or_settings(self):
         with TemporaryDirectory() as directory:
@@ -231,6 +351,223 @@ class AntigravityEvidenceTest(unittest.TestCase):
             rows.insert(1, {"type":"USER_INPUT","step_index":18,"content":"manual takeover"})
             self.assertIsNone(confirm_resume(self.client, Mock(), target, self.now, message))
 
+    def test_bypass_permissions_end_to_end_lifecycle_and_negative_guards(self):
+        from cloudcli_autoresume.providers.antigravity import STRUCTURED_QUOTA_ERROR_CODE, resume_target
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            with sqlite3.connect(root / "conversation_summaries.db") as connection:
+                connection.execute(
+                    "CREATE TABLE conversation_summaries (conversation_id, workspace_uris, "
+                    "last_user_input_step_index, not_fully_idle, killed, app_data_dir)"
+                )
+                connection.execute(
+                    "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)",
+                    (self.session.provider_id, json.dumps(["file:///test/project"]), 17, 0, 0, root.name),
+                )
+            log = root / "brain" / self.session.provider_id / ".system_generated/logs/transcript.jsonl"
+            log.parent.mkdir(parents=True)
+            log.write_text(
+                json.dumps({"type": "USER_INPUT", "step_index": 17, "content": "synthetic"}) + "\n"
+                + json.dumps({"type": "PLANNER_RESPONSE", "step_index": 18, "model": "gemini-4-neon-high"}) + "\n"
+            )
+            idle_session = replace(self.session, running=False, archived=False, background_active=False)
+            self.client.session_state.return_value = idle_session
+            runtime = Mock()
+            runtime.native_root = root
+            facts_new = {"status": "verified", "strict_resume": True, "strict_unrestricted_resume": True}
+            facts_old = {"status": "verified", "strict_resume": True, "strict_unrestricted_resume": False}
+            runtime.inspect.return_value = facts_new
+
+            # 1. Missing provenance blocks bypassPermissions resume_target (prevents fake UI escalation).
+            active_model_payload = {
+                "sessionId": self.session.app_id, "provider": "antigravity", "source": "session",
+                "model": "gemini-4-neon", "effort": "high", "permissionMode": "bypassPermissions",
+            }
+            self.client._data.side_effect = lambda path: (
+                active_model_payload if path.endswith("/active-model") else model_catalog()
+            )
+            unproven = resume_target(self.client, runtime, self.session.app_id)
+            self.assertFalse(unproven.settings_verified)
+            self.assertEqual(unproven.settings_reason, "antigravity_bypass_provenance_unverified")
+
+            # 2. Fake UI escalation on an acceptEdits provenance row is rejected.
+            active_model_payload["lastTurnProvenance"] = {
+                "sessionId": self.session.app_id,
+                "nativeId": self.session.provider_id,
+                "projectPath": self.session.project_path,
+                "nativeStep": 17,
+                "nativeModel": "gemini-4-neon-high",
+                "permissionMode": "acceptEdits",
+                "skipPermissions": False,
+                "unrestrictedRevoked": False,
+            }
+            escalated = resume_target(self.client, runtime, self.session.app_id)
+            self.assertFalse(escalated.settings_verified)
+            self.assertEqual(escalated.settings_reason, "antigravity_bypass_provenance_unverified")
+
+            # 3. Genuine bypassPermissions provenance verifies and queues, survives restart, and resumes once.
+            active_model_payload["lastTurnProvenance"] = {
+                "sessionId": self.session.app_id,
+                "nativeId": self.session.provider_id,
+                "projectPath": self.session.project_path,
+                "nativeStep": 17,
+                "nativeModel": "gemini-4-neon-high",
+                "permissionMode": "bypassPermissions",
+                "skipPermissions": True,
+                "unrestrictedRevoked": False,
+            }
+            verified_target = resume_target(self.client, runtime, self.session.app_id)
+            self.assertTrue(verified_target.settings_verified)
+            self.assertEqual(verified_target.permission_mode, "bypassPermissions")
+            self.assertIs(verified_target.effective_options["skip_permissions"], True)
+
+            # Old fork without strict_unrestricted_resume pauses cleanly before opening socket.
+            req_id = "b" * 32
+            msg = f"continue\n\n[CloudCLIAutoResume:{req_id}]"
+            runtime.inspect.return_value = facts_old
+            old_receipt = send_resume(self.client, runtime, None, facts_old, verified_target, msg, 1)
+            self.assertEqual((old_receipt.status, old_receipt.reason),
+                             ("not_sent", "antigravity_strict_unrestricted_unavailable"))
+            self.client._open_socket.assert_not_called()
+
+            # Full scheduler lifecycle (structured_auto + restart + 3p missing resetTime + single send + confirm).
+            runtime.inspect.return_value = facts_new
+            store = StateStore(root / "state")
+            auto_adapter = AntigravityAdapter(
+                self.client, clock=lambda: self.now, interruption_policy="structured_auto",
+            )
+            live_quota = quota_frame(self.now, five_hour=0.0, weekly=0.5)
+            for b in live_quota["data"]["groups"][1]["buckets"]:
+                del b["resetTime"]
+            self.client._get.return_value = live_quota
+            auto_adapter.snapshot = auto_adapter.read_quota()
+
+            # Default operator_attested adapter ignores structured error_code, while structured_auto queues it.
+            structured_event = RunEvent(
+                verified_target, "failed", self.now, run_id="fork-run-1",
+                turn_id=verified_target.latest_turn_id, coverage_complete=True,
+                error_code=STRUCTURED_QUOTA_ERROR_CODE,
+                bucket_ids=("gemini-5h", "gemini-weekly"), confirmed=True,
+            )
+            self.assertFalse(self.adapter.classify_terminal(structured_event).resumable)
+            self.assertEqual(auto_adapter.classify_terminal(structured_event).source, "structured_auto")
+
+            cfg = Config(antigravity_interruption_policy="structured_auto", notification_delay=0)
+            sched = Scheduler(store, cfg, {"antigravity": auto_adapter},
+                              lambda aid: resume_target(self.client, runtime, aid), clock=lambda: self.now)
+            sched.record_observations(SimpleNamespace(cursors={}, events=[structured_event], discovery={}))
+            tasks = list(store.read()["tasks"].values())
+            self.assertEqual(len(tasks), 1)
+            task_id = tasks[0]["task_id"]
+            self.assertEqual(tasks[0]["status"], "waiting_quota")
+
+            # Sidecar restart while quota still limited.
+            self.now += 60
+            sched = Scheduler(StateStore(root / "state"), cfg, {"antigravity": auto_adapter},
+                              lambda aid: resume_target(self.client, runtime, aid), clock=lambda: self.now)
+            sched.tick()
+            self.assertEqual(store.read()["tasks"][task_id]["status"], "waiting_quota")
+
+            # Quota recovers on both Gemini windows (3p still missing resetTime).
+            self.now += 60
+            recovered_quota = quota_frame(self.now, five_hour=1.0, weekly=0.5)
+            for b in recovered_quota["data"]["groups"][1]["buckets"]:
+                del b["resetTime"]
+            self.client._get.return_value = recovered_quota
+            auto_adapter.snapshot = auto_adapter.read_quota()
+            sched.tick()
+            self.assertEqual(store.read()["tasks"][task_id]["status"], "ready")
+
+            socket = self.client._open_socket.return_value
+            def accept_strict(**_):
+                sent_frame = json.loads(socket.send.call_args.args[0])
+                req = sent_frame["strictAntigravityResume"]["requestId"]
+                self.assertEqual(sent_frame["options"]["permissionMode"], "bypassPermissions")
+                self.assertEqual(sent_frame["strictAntigravityResume"]["permissionMode"], "bypassPermissions")
+                return json.dumps({
+                    "kind": "strict_resume_accepted", "sessionId": self.session.app_id,
+                    "requestId": req, "nativeId": self.session.provider_id, "runId": "fork-run-2",
+                })
+            socket.recv.side_effect = accept_strict
+            claimed_req = sched.dispatch_next(
+                lambda _: True,
+                lambda orig, text: send_resume(self.client, runtime, None, facts_new, orig, text, 1),
+            )
+            self.assertIsNotNone(claimed_req)
+            self.assertEqual(store.read()["tasks"][task_id]["status"], "accepted")
+
+            # Write successor native turn in transcript; before provenance updates to step 20, confirm waits.
+            resumed_msg = f"{cfg.resume_prompt.strip()}\n\n[CloudCLIAutoResume:{claimed_req}]"
+            log.write_text(
+                json.dumps({"type": "USER_INPUT", "step_index": 17, "content": "synthetic"}) + "\n"
+                + json.dumps({"type": "PLANNER_RESPONSE", "step_index": 18, "model": "gemini-4-neon-high"}) + "\n"
+                + json.dumps({
+                    "type": "USER_INPUT", "step_index": 20, "content": resumed_msg,
+                    "created_at": datetime.fromtimestamp(self.now, UTC).isoformat(),
+                }) + "\n"
+                + json.dumps({"type": "PLANNER_RESPONSE", "step_index": 21, "model": "gemini-4-neon-high"}) + "\n"
+            )
+            self.assertIsNone(confirm_resume(self.client, runtime, verified_target, self.now, resumed_msg))
+
+            # If successor turn somehow ran sandboxed (`skipPermissions: False`), confirm flags mismatch.
+            active_model_payload["lastTurnProvenance"] = {
+                **active_model_payload["lastTurnProvenance"],
+                "nativeStep": 20, "permissionMode": "acceptEdits", "skipPermissions": False,
+            }
+            self.assertEqual(
+                confirm_resume(self.client, runtime, verified_target, self.now, resumed_msg),
+                "antigravity_native_permission_changed",
+            )
+
+            # Matching successor provenance (`nativeStep: 20, skipPermissions: True`) confirms resumed,
+            # even if a subsequent user turn (`step 25`) has already advanced `lastTurnProvenance` while
+            # `recentTurnProvenance` retains step 20!
+            log.write_text(
+                log.read_text()
+                + json.dumps({
+                    "type": "USER_INPUT", "step_index": 25, "content": "follow-up turn",
+                    "created_at": datetime.fromtimestamp(self.now + 5, UTC).isoformat(),
+                }) + "\n"
+            )
+            step20_prov = {
+                **active_model_payload["lastTurnProvenance"],
+                "nativeStep": 20, "permissionMode": "bypassPermissions", "skipPermissions": True,
+            }
+            step25_prov = {
+                **active_model_payload["lastTurnProvenance"],
+                "nativeStep": 25, "permissionMode": "acceptEdits", "skipPermissions": False,
+            }
+            active_model_payload["lastTurnProvenance"] = step25_prov
+            active_model_payload["recentTurnProvenance"] = [step25_prov, step20_prov]
+            sched.confirm_dispatches(lambda *args: confirm_resume(self.client, runtime, *args))
+            self.assertEqual(store.read()["tasks"][task_id]["status"], "resumed")
+            self.assertEqual(store.read()["tasks"][task_id]["reason"], "native_run_confirmed")
+            active_model_payload["lastTurnProvenance"] = step20_prov
+            active_model_payload.pop("recentTurnProvenance", None)
+
+            # 4. Revoking unrestricted permission during wait (even if toggled back) stops in needs_attention.
+            with sqlite3.connect(root / "conversation_summaries.db") as connection:
+                connection.execute("UPDATE conversation_summaries SET last_user_input_step_index = 20")
+            verified_20 = resume_target(self.client, runtime, self.session.app_id)
+            self.assertTrue(verified_20.settings_verified)
+            revoked_event = RunEvent(
+                verified_20, "failed", self.now + 10, run_id="fork-run-3",
+                turn_id=verified_20.latest_turn_id, coverage_complete=True,
+                error_code="operator_attested_quota",
+                bucket_ids=("gemini-5h", "gemini-weekly"), confirmed=True,
+            )
+            with store.edit() as st:
+                revoked_task = sched.record_manual_interruption(st, revoked_event)
+            active_model_payload["lastTurnProvenance"]["unrestrictedRevoked"] = True
+            self.now += 70
+            sched.tick()
+            self.assertEqual(store.read()["tasks"][revoked_task["task_id"]]["status"], "needs_attention")
+            self.assertEqual(
+                store.read()["tasks"][revoked_task["task_id"]]["reason"],
+                "antigravity_bypass_provenance_unverified",
+            )
+
 
 class AntigravityInstanceTest(unittest.TestCase):
     def setUp(self):
@@ -296,7 +633,10 @@ class AntigravityInstanceTest(unittest.TestCase):
         client = Mock()
         client._authenticated_user.return_value = 1
         client._data.return_value = model_catalog()
-        client._get.return_value = quota_frame(antigravity.time.time(), five_hour=1.0, weekly=1.0)
+        live_quota = quota_frame(antigravity.time.time(), five_hour=1.0, weekly=1.0)
+        for b in live_quota["data"]["groups"][1]["buckets"]:
+            del b["resetTime"]
+        client._get.return_value = live_quota
         target = Session(
             "app", "antigravity", "project", "project", "/test/project", "app",
             provider_id="11111111-1111-1111-1111-111111111111", model="gemini-4-neon", effort="high",
@@ -317,6 +657,121 @@ class AntigravityInstanceTest(unittest.TestCase):
         self.assertEqual(task["session"]["scope"], {"provider":"antigravity","meter":"gemini"})
         self.assertEqual(task["status"], "waiting_quota")
         self.assertFalse(self.main_store.path.exists())
+
+        # auto_ready stays False when quota is unknown, and becomes True only when strict_resume + verified_meters hold.
+        strict_facts = {**self.facts, "strict_resume": True, "strict_unrestricted_resume": True}
+        diag_no_quota = antigravity._runtime_diagnostic(self.store.read(), strict_facts)
+        self.assertTrue(diag_no_quota["strict_resume_ready"])
+        self.assertTrue(diag_no_quota["strict_unrestricted_ready"])
+        self.assertFalse(diag_no_quota["auto_ready"])
+        adapter = AntigravityAdapter(client)
+        adapter.snapshot = adapter.read_quota()
+        diag_with_gemini = antigravity._runtime_diagnostic(
+            self.store.read(), strict_facts, snapshot=adapter.snapshot, now=antigravity.time.time(),
+        )
+        self.assertTrue(diag_with_gemini["auto_ready"])
+        self.assertEqual(diag_with_gemini["verified_meters"], ["gemini"])
+        self.assertEqual(diag_with_gemini["unverified_meters"]["3p"], "antigravity_quota_reset_unverified")
+
+        # Idle freshness window keeps auto_ready True at +300s (< idle_quota_interval=900s) when no tasks wait,
+        # while strict_freshness=True (check --auto-ready) requires < quota_freshness (120s).
+        now_idle = adapter.snapshot.observed_at + 300
+        idle_state = self.store.read()
+        idle_state["tasks"] = {}
+        self.assertTrue(
+            antigravity._runtime_diagnostic(
+                idle_state, strict_facts, config=self.config, snapshot=adapter.snapshot, now=now_idle,
+            )["auto_ready"]
+        )
+        self.assertFalse(
+            antigravity._runtime_diagnostic(
+                idle_state, strict_facts, config=self.config, snapshot=adapter.snapshot,
+                now=now_idle, strict_freshness=True,
+            )["auto_ready"]
+        )
+
+    def test_observe_fork_pauses_bypass_on_old_fork_and_alerts_unqueueable_structured_auto(self):
+        from cloudcli_autoresume.cloudcli import ObservationBatch
+        from cloudcli_autoresume.providers.antigravity import STRUCTURED_QUOTA_ERROR_CODE
+
+        now = antigravity.time.time()
+        token_file = self.store.directory.parent / "fork-test.jwt"
+        token_file.touch(mode=0o600)
+        token_file.write_text("fork.synthetic.jwt\n")
+
+        bypass_session = Session(
+            "app-bypass", "antigravity", "project", "project", "/test/project", "app-bypass",
+            provider_id="11111111-1111-1111-1111-111111111111", model="gemini-4-neon", effort="high",
+            permission_mode="bypassPermissions", scope=MeterScope("antigravity", "gemini"),
+            effective_options={"native_model": "gemini-4-neon-high", "native_step": 17, "skip_permissions": True},
+            latest_turn_id="agy:11111111-1111-1111-1111-111111111111:17", latest_status="failed",
+            running=False, archived=False, background_active=False, settings_verified=True,
+        )
+        third_party_session = Session(
+            "app-3p", "antigravity", "project", "project", "/test/project", "app-3p",
+            provider_id="22222222-2222-2222-2222-222222222222", model="claude-4-sonnet", effort="high",
+            permission_mode="acceptEdits", scope=MeterScope("antigravity", "3p"),
+            effective_options={"native_model": "claude-4-sonnet-high", "native_step": 5},
+            latest_turn_id="agy:22222222-2222-2222-2222-222222222222:5", latest_status="failed",
+            running=False, archived=False, background_active=False, settings_verified=True,
+        )
+        live_quota = quota_frame(now, five_hour=1.0, weekly=1.0)
+        for b in live_quota["data"]["groups"][1]["buckets"]:
+            del b["resetTime"]
+
+        # Pre-seed a queued `ready` bypassPermissions task and run observe_fork against an OLD fork
+        # (`strict_resume=True`, `strict_unrestricted_resume=False`): task must stay `ready` (paused), NOT fail!
+        seed_adapter = AntigravityAdapter(Mock(_get=Mock(return_value=live_quota)))
+        seed_adapter.snapshot = seed_adapter.read_quota()
+        seed_sched = Scheduler(self.store, self.config, {"antigravity": seed_adapter}, lambda _: bypass_session)
+        with self.store.edit() as st:
+            st["auto_since"] = now - 10
+            queued = seed_sched.record_manual_interruption(
+                st,
+                RunEvent(
+                    bypass_session, "failed", now - 5, run_id=bypass_session.latest_turn_id,
+                    turn_id=bypass_session.latest_turn_id, coverage_complete=True,
+                    error_code="operator_attested_quota",
+                    bucket_ids=("gemini-5h", "gemini-weekly"), confirmed=True,
+                ),
+            )
+            task_id = queued["task_id"]
+        seed_sched.tick()
+        self.assertEqual(self.store.read()["tasks"][task_id]["status"], "ready")
+
+        old_fork_facts = {**self.facts, "strict_resume": True, "strict_unrestricted_resume": False}
+        structured_3p_event = RunEvent(
+            replace(third_party_session, settings_verified=False, scope=None),
+            "failed", now + 1, run_id="fork-run-3p", coverage_complete=True,
+            error_code=STRUCTURED_QUOTA_ERROR_CODE,
+        )
+        client = Mock()
+        client._get.return_value = live_quota
+        client.poll.return_value = ObservationBatch(cursors={}, events=[structured_3p_event], discovery={})
+
+        cfg = replace(self.config, antigravity_interruption_policy="structured_auto", wechat_enabled=False)
+        targets = {"app-bypass": bypass_session, "app-3p": third_party_session}
+        with (
+            patch.object(antigravity, "ANTIGRAVITY_TOKEN_FILE", token_file),
+            patch.object(antigravity, "fork_client", return_value=client),
+            patch.object(antigravity.ForkRuntime, "inspect", return_value=old_fork_facts),
+            patch.object(antigravity, "resume_target", side_effect=lambda _c, _r, aid: targets.get(aid)),
+            patch.object(antigravity, "supported_model", return_value=True),
+            patch.object(antigravity, "inspect_native", return_value={"mapping": "matched"}),
+            patch.object(antigravity, "send_resume") as mock_send,
+        ):
+            antigravity.observe_fork(cfg, self.store, True, "auto")
+            mock_send.assert_not_called()
+
+        after = self.store.read()["tasks"]
+        # 1. Queued bypassPermissions task stayed `ready` (paused on old fork, NOT killed to needs_attention!).
+        self.assertEqual(after[task_id]["status"], "ready")
+        # 2. Structured 3p quota failure (where 3p lacks resetTime) routed to pre-queue `needs_attention`, NOT `observed`!
+        other_tasks = [t for tid, t in after.items() if tid != task_id]
+        self.assertEqual(len(other_tasks), 1)
+        self.assertEqual(other_tasks[0]["status"], "needs_attention")
+        self.assertEqual(other_tasks[0]["failure_stage"], "pre_queue")
+        self.assertEqual(other_tasks[0]["reason"], "antigravity_quota_reset_unverified")
 
     def test_fork_credential_never_falls_back_to_production_or_environment(self):
         token_file = self.store.directory.parent / "antigravity.jwt"

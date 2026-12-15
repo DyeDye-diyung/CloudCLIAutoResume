@@ -315,9 +315,24 @@ class Scheduler:
             elif retry:
                 self._defer(state, saved, retry, now)
             elif ready:
+                group_id = saved.get("group_id")
+                already_notified = bool(
+                    group_id and not state["notification_outbox"].get(group_id, {}).get("pending")
+                )
+                was_blocked = (
+                    saved.get("status") == "waiting_quota"
+                    and saved.get("reason") != "quota_recheck_after_send"
+                    and (
+                        already_notified
+                        or saved.get("reason") == "quota_still_limited"
+                        or bool(saved.get("blocking_windows"))
+                    )
+                )
                 saved.update(status="ready", reason="quota_and_session_confirmed", retry_count=0,
                              resets_at=None, blocking_windows=[],
                              next_check_at=min(now + self.config.quota_freshness, saved["retry_deadline_at"]))
+                if was_blocked and group_id:
+                    queue_notice(state, group_id, "quota_recovered", now, self.config.notification_delay)
             elif reset:
                 threshold = self.config.notification_reset_threshold
                 previous = saved["noticed_reset"]
@@ -349,9 +364,20 @@ class Scheduler:
                     next_check_at=min(now + delay, task["retry_deadline_at"]))
 
     def _attention(self, state, task, reason, now):
-        task.update(status="needs_attention", reason=reason, closed_at=now, next_check_at=None)
+        post_queue = (
+            task.get("dispatch") is not None
+            or task.get("status") in {"waiting_quota", "ready", "dispatching", "accepted"}
+        )
+        task.update(
+            status="needs_attention",
+            reason=reason,
+            failure_stage="resume_failed" if post_queue else "pre_queue",
+            closed_at=now,
+            next_check_at=None,
+        )
         if task["group_id"]:
-            queue_notice(state, task["group_id"], "needs_attention", now, self.config.notification_delay)
+            notice_kind = "resume_failed" if (post_queue and not task.get("simulation")) else "needs_attention"
+            queue_notice(state, task["group_id"], notice_kind, now, self.config.notification_delay)
 
     def recover_simulated_claims(self):
         with self.store.edit() as state:

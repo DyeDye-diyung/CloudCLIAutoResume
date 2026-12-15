@@ -29,6 +29,7 @@ class Config:
     cloudcli_url: str = "http://127.0.0.1:3001"
     cloudcli_timeout: float = 5
     antigravity_enabled: bool = False
+    antigravity_interruption_policy: str = "operator_attested"
     poll_interval: float = 5
     discovery_interval: float = 45
     codex_executable: str = "codex"
@@ -90,6 +91,8 @@ def load(path: Path, *, required: bool = False) -> Config:
                 raise ConfigError(f"config_invalid_{field.name}")
     if config.mode not in {"observe", "dry-run", "auto", "resume"}:
         raise ConfigError("config_invalid_mode")
+    if config.antigravity_interruption_policy not in {"operator_attested", "structured_auto"}:
+        raise ConfigError("config_invalid_antigravity_interruption_policy")
     if (not isinstance(config.resume_session_ids, list) or any(
             not isinstance(item, str) or not 1 <= len(item) <= 128
             or not all(c.isascii() and (c.isalnum() or c in "_-") for c in item)

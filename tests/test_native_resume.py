@@ -116,3 +116,45 @@ class NativeResumeTest(unittest.TestCase):
         self.assertEqual((first.status, second.status), ("conflict", "ambiguous"))
         self.assertEqual(self.socket.send.call_count, 2)
         self.assertNotIn("do-not-disclose", repr((first, second)))
+
+    def test_bypass_permissions_native_send_on_1_37_13_and_profile_mismatch_rejection(self):
+        self.client._get.return_value = {"version": "1.37.13"}
+        bypass_session = replace(
+            self.session,
+            effort="xhigh",
+            permission_mode="bypassPermissions",
+            effective_options={
+                "approval_policy": "never",
+                "approvals_reviewer": "user",
+                "sandbox_policy": {"type": "danger-full-access"},
+                "permission_profile": {"type": "disabled"},
+                "file_system_sandbox_policy": None,
+            },
+        )
+        self.model["effort"] = {"values": [{"value": "xhigh"}]}
+        self.client._session.return_value = bypass_session
+        self.socket.recv.return_value = json.dumps({
+            "kind": "text", "sessionId": "app-id", "provider": "codex", "seq": 1,
+        })
+        receipt = self.client.send_resume(bypass_session, "resume-unrestricted")
+        self.assertEqual(receipt.status, "accepted")
+        sent = json.loads(self.socket.send.call_args.args[0])
+        self.assertEqual(sent["options"], {
+            "model": "synthetic-model", "effort": "xhigh", "permissionMode": "bypassPermissions",
+        })
+
+        # Normal workspace-write session cannot smuggle disabled permission_profile.
+        self.socket.send.reset_mock()
+        bad_normal = replace(
+            self.session,
+            effective_options={
+                "approval_policy": "on-request",
+                "approvals_reviewer": "user",
+                "sandbox_policy": {"type": "workspace-write"},
+                "permission_profile": {"type": "disabled"},
+                "file_system_sandbox_policy": None,
+            },
+        )
+        self.client._session.return_value = bad_normal
+        self.assertEqual(self.client.send_resume(bad_normal, "continue").status, "not_sent")
+        self.socket.send.assert_not_called()

@@ -29,7 +29,25 @@ _CODES = {
 }
 _RATE_CODES = {"usageLimitExceeded", "rateLimitExceeded"}
 _CREDIT_LIMITS = {"workspace_owner_credits_depleted", "workspace_member_credits_depleted"}
+_USAGE_LIMIT_REACHED = {
+    "rate_limit_reached",
+    "workspace_owner_usage_limit_reached",
+    "workspace_member_usage_limit_reached",
+}
+_KNOWN_REACHED_TYPES = _CREDIT_LIMITS | _USAGE_LIMIT_REACHED | {"spend_control_reached"}
 _BUCKET = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+
+
+def is_empty_auxiliary_rate_limit(reported: dict) -> bool:
+    """True only when a rate_limits frame explicitly carries null windows and no constraints."""
+    return (
+        ("primary" in reported or "secondary" in reported)
+        and reported.get("primary") is None
+        and reported.get("secondary") is None
+        and reported.get("rate_limit_reached_type") is None
+        and reported.get("spend_control_reached") in (None, False)
+        and reported.get("individual_limit") is None
+    )
 
 
 @dataclass
@@ -60,20 +78,41 @@ class TurnEvidence:
         sandbox = _record(self.sandbox_policy)
         profile = _record(self.permission_profile)
         filesystem = _record(self.file_system_sandbox_policy)
-        if (
-            not _text(self.approval_policy)
-            or self.approvals_reviewer != "user"
-            or profile.get("type") != "managed" or not _text(profile.get("network"))
-            or not _text(_record(profile.get("file_system")).get("type"))
-            or not _text(sandbox.get("type")) or not _text(filesystem.get("kind"))
-            or not isinstance(filesystem.get("entries"), list)
-        ):
+        sandbox_type = _text(sandbox.get("type"))
+        if not _text(self.approval_policy) or self.approvals_reviewer != "user" or not sandbox_type:
             return "resume_permissions_unverified"
-        if sandbox["type"] == "workspace-write" and (
-            not isinstance(sandbox.get("writable_roots"), list)
-            or any(type(sandbox.get(name)) is not bool
-                   for name in ("network_access", "exclude_tmpdir_env_var", "exclude_slash_tmp"))
-        ):
+        if sandbox_type == "workspace-write":
+            if (
+                self.approval_policy not in {"on-request", "never"}
+                or profile.get("type") != "managed" or not _text(profile.get("network"))
+                or not _text(_record(profile.get("file_system")).get("type"))
+                or not isinstance(self.file_system_sandbox_policy, dict)
+                or not _text(filesystem.get("kind"))
+                or not isinstance(filesystem.get("entries"), list)
+                or not isinstance(sandbox.get("writable_roots", []), list)
+                or any(type(sandbox.get(name)) is not bool
+                       for name in ("network_access", "exclude_tmpdir_env_var", "exclude_slash_tmp"))
+            ):
+                return "resume_permissions_unverified"
+        elif sandbox_type == "danger-full-access":
+            managed_full = (
+                profile.get("type") == "managed" and _text(profile.get("network")) is not None
+                and _text(_record(profile.get("file_system")).get("type")) is not None
+                and isinstance(self.file_system_sandbox_policy, dict)
+                and _text(filesystem.get("kind")) is not None
+                and isinstance(filesystem.get("entries"), list)
+            )
+            disabled_full = (
+                profile == {"type": "disabled"}
+                and self.file_system_sandbox_policy is None
+            )
+            if (
+                self.approval_policy != "never"
+                or sandbox != {"type": "danger-full-access"}
+                or not (disabled_full or managed_full)
+            ):
+                return "resume_permissions_unverified"
+        else:
             return "resume_permissions_unverified"
         if self.effective_options.get("collaboration_mode") != "default":
             return "resume_collaboration_mode_unverified"
@@ -147,7 +186,10 @@ def _has_work(item: dict) -> bool:
     return kind == "FileChange" and item.get("status") == "completed"
 
 
-def _record_terminal(turn: TurnEvidence, error: object, limits: dict) -> None:
+def _record_terminal(
+    turn: TurnEvidence, error: object, effective_limits: dict[str, dict], *,
+    billing_reached: bool = False, meter_conflict: bool = False,
+) -> None:
     turn.status = "completed" if error is None else "failed"
     code = _record(error).get("codex_error_info")
     if isinstance(code, dict) and len(code) == 1:
@@ -155,14 +197,27 @@ def _record_terminal(turn: TurnEvidence, error: object, limits: dict) -> None:
     turn.error_code = _CODES.get(code, "unknown") if isinstance(code, str) else None
     if turn.error_code not in _RATE_CODES:
         return
-    reached = limits.get("rate_limit_reached_type")
-    if (limits.get("spend_control_reached") is True
-            or isinstance(reached, str) and reached in _CREDIT_LIMITS):
+    if billing_reached:
         turn.error_code = "billingLimitExceeded"
         return
-    bucket = limits.get("limit_id")
-    if (reached != "rate_limit_reached" or not isinstance(bucket, str)
-            or not _BUCKET.fullmatch(bucket)):
+    if meter_conflict:
+        return
+    if len(effective_limits) != 1:
+        if len(effective_limits) > 1:
+            turn.bucket_ids = tuple(sorted(effective_limits))
+        return
+    bucket, limits = next(iter(effective_limits.items()))
+    reached = limits.get("rate_limit_reached_type")
+    if (limits.get("spend_control_reached") is True
+            or isinstance(reached, str) and reached in _CREDIT_LIMITS | {"spend_control_reached"}):
+        turn.error_code = "billingLimitExceeded"
+        return
+    if not isinstance(bucket, str) or not _BUCKET.fullmatch(bucket):
+        return
+    if turn.error_code == "rateLimitExceeded":
+        if reached != "rate_limit_reached":
+            return
+    elif reached is not None and reached not in _USAGE_LIMIT_REACHED:
         return
     turn.bucket_ids = (bucket,)
     resets = {}
@@ -170,7 +225,7 @@ def _record_terminal(turn: TurnEvidence, error: object, limits: dict) -> None:
         window = _record(limits.get(window_id))
         used = window.get("used_percent")
         reset = window.get("resets_at")
-        if type(used) in (int, float) and used == 100:
+        if type(used) in (int, float) and used >= 100:
             resets[window_id] = reset
     turn.window_ids = tuple(resets)
     if resets and all(type(reset) is int and turn.finished_at < reset < 253402300800
@@ -185,14 +240,21 @@ def _default_collaboration(value: object, model: str | None, effort: str | None)
             and settings.get("reasoning_effort") == effort and settings.get("developer_instructions") is None)
 
 
-def _record_context(turn: TurnEvidence, payload: dict) -> None:
+def _record_context(turn: TurnEvidence, payload: dict, *, start_collaboration: str | None = None) -> None:
     model = _text(payload.get("model"))
     effort = _text(payload.get("effort"))
     if payload.get("model_provider", "openai") != "openai":
         turn.settings_issue = "resume_provider_mismatch"
     options = {key: payload[key] for key in (*_OPTION_KEYS, *_OTHER_RUNTIME_KEYS) if key in payload}
-    # Retain the supported mode, never its instructions.
-    if _default_collaboration(payload.get("collaboration_mode"), model, effort):
+    # Retain the supported mode, never its instructions. When turn_context omits
+    # collaboration_mode, accept default mode only from exact same-turn structured
+    # start/applied evidence without conflicts.
+    if "collaboration_mode" in payload:
+        if start_collaboration != "invalid" and _default_collaboration(payload.get("collaboration_mode"), model, effort):
+            options["collaboration_mode"] = "default"
+        elif turn.settings_issue is None:
+            turn.settings_issue = "resume_collaboration_mode_unverified"
+    elif start_collaboration == "default":
         options["collaboration_mode"] = "default"
     if turn.effective_options:
         if (turn.model, turn.effort, turn.effective_options) != (model, effort, options):
@@ -201,7 +263,7 @@ def _record_context(turn: TurnEvidence, payload: dict) -> None:
         turn.model, turn.effort, turn.effective_options = model, effort, options
 
 
-def _record_applied(turn: TurnEvidence, session: Session, applied: dict) -> None:
+def _record_applied(turn: TurnEvidence, session: Session, applied: dict, *, allow_backfill: bool = True) -> None:
     if applied.get("model_provider_id", "openai") != "openai":
         turn.settings_issue = "resume_provider_mismatch"
         return
@@ -210,6 +272,7 @@ def _record_applied(turn: TurnEvidence, session: Session, applied: dict) -> None
         "model": (turn.model, "resume_model_mismatch"),
         "reasoning_effort": (turn.effort, "resume_effort_mismatch"),
         "approval_policy": (turn.approval_policy, "resume_permissions_mismatch"),
+        "sandbox_policy": (turn.sandbox_policy, "resume_permissions_mismatch"),
         "permission_profile": (turn.permission_profile, "resume_permissions_mismatch"),
         "approvals_reviewer": (turn.approvals_reviewer, "resume_permissions_mismatch"),
         "disabled_plugin_ids": (turn.effective_options.get("disabled_plugin_ids"), "resume_extra_runtime_settings_mismatch"),
@@ -218,10 +281,12 @@ def _record_applied(turn: TurnEvidence, session: Session, applied: dict) -> None
         if key in applied and applied[key] != expected:
             turn.settings_issue = reason
             return
-    if "collaboration_mode" in applied and not _default_collaboration(
-        applied["collaboration_mode"], turn.model, turn.effort,
-    ):
-        turn.settings_issue = "resume_collaboration_mode_mismatch"
+    if "collaboration_mode" in applied:
+        if not _default_collaboration(applied["collaboration_mode"], turn.model, turn.effort):
+            turn.settings_issue = "resume_collaboration_mode_mismatch"
+            return
+        if allow_backfill and "collaboration_mode" not in turn.effective_options and turn.settings_issue is None:
+            turn.effective_options["collaboration_mode"] = "default"
 
 
 class CodexRollout:
@@ -342,8 +407,13 @@ class CodexRollout:
         turns: list[tuple[TurnEvidence, bool]] = []
         seen_turns: set[str] = set()
         turn = None
-        limits = {}
-        meters = set()
+        effective_limits: dict[str, dict] = {}
+        effective_meters: set[tuple[str | None, str | None]] = set()
+        auxiliary_plans: set[str | None] = set()
+        billing_reached = False
+        meter_conflict = False
+        start_collaboration: str | None = None
+        pending_applied: list[dict] = []
         candidate = False
         user_count = 0
         while remaining > 0:
@@ -363,9 +433,21 @@ class CodexRollout:
                     return []
                 seen_turns.add(turn_id)
                 turn = TurnEvidence(turn_id, _timestamp(row.get("timestamp")))
+                if "collaboration_mode_kind" in payload:
+                    if payload.get("collaboration_mode_kind") == "default":
+                        start_collaboration = "default"
+                    else:
+                        start_collaboration = "invalid"
+                        turn.settings_issue = "resume_collaboration_mode_unverified"
+                else:
+                    start_collaboration = None
                 turns.append((turn, False))
-                limits = {}
-                meters = set()
+                effective_limits = {}
+                effective_meters = set()
+                auxiliary_plans = set()
+                billing_reached = False
+                meter_conflict = False
+                pending_applied = []
                 candidate = False
                 user_count = 0
                 continue
@@ -377,8 +459,13 @@ class CodexRollout:
             if turn is None:
                 continue
             if event == "thread_settings_applied":
-                if turn.model is not None and payload.get("thread_id") in (None, session.provider_id):
-                    _record_applied(turn, session, _record(payload.get("thread_settings")))
+                if payload.get("thread_id") in (None, session.provider_id):
+                    applied = _record(payload.get("thread_settings"))
+                    same_running_turn = turn.status == "running" and turn_id in (None, turn.turn_id)
+                    if turn.model is not None:
+                        _record_applied(turn, session, applied, allow_backfill=same_running_turn)
+                    elif same_running_turn:
+                        pending_applied.append(applied)
                 continue
             if turn.status != "running":
                 continue
@@ -388,10 +475,28 @@ class CodexRollout:
             if event == "token_count":
                 reported = _record(payload.get("rate_limits"))
                 if reported and turn_id in (None, turn.turn_id):
-                    limits = reported
-                    meters.add((_text(reported.get("limit_id")), _text(reported.get("plan_type"))))
-                    if len(meters) == 1:
-                        turn.meter_bucket, turn.meter_plan = next(iter(meters))
+                    raw_id = reported.get("limit_id")
+                    lid = raw_id if isinstance(raw_id, str) and _BUCKET.fullmatch(raw_id) else None
+                    plan = _text(reported.get("plan_type"))
+                    reached = reported.get("rate_limit_reached_type")
+                    spend = reported.get("spend_control_reached")
+                    if (spend is True
+                            or isinstance(reached, str) and reached in _CREDIT_LIMITS | {"spend_control_reached"}):
+                        billing_reached = True
+                    if (lid is None or spend not in (None, False, True)
+                            or (reached is not None and (not isinstance(reached, str) or reached not in _KNOWN_REACHED_TYPES))
+                            or any(reported.get(w) is not None and not isinstance(reported.get(w), dict)
+                                   for w in ("primary", "secondary"))):
+                        meter_conflict = True
+                    elif is_empty_auxiliary_rate_limit(reported) and lid not in effective_limits:
+                        if plan is not None:
+                            auxiliary_plans.add(plan)
+                    else:
+                        effective_limits[lid] = reported
+                        effective_meters.add((lid, plan))
+                    plans = {item_plan for _, item_plan in effective_meters} | auxiliary_plans
+                    if not meter_conflict and len(effective_meters) == 1 and len(plans) == 1:
+                        turn.meter_bucket, turn.meter_plan = next(iter(effective_meters))
                     else:
                         turn.meter_bucket = turn.meter_plan = None
                 continue
@@ -413,7 +518,11 @@ class CodexRollout:
             elif event == "turn_context":
                 if payload.get("cwd") != session.project_path:
                     return []
-                _record_context(turn, payload)
+                _record_context(turn, payload, start_collaboration=start_collaboration)
+                if pending_applied and turn.model is not None:
+                    for applied in pending_applied:
+                        _record_applied(turn, session, applied)
+                    pending_applied.clear()
             elif event == "item_completed" and payload.get("thread_id") == session.provider_id:
                 item = _record(payload.get("item"))
                 if item.get("type") == "UserMessage":
@@ -426,6 +535,7 @@ class CodexRollout:
                 turn.status = "cancelled"
             elif event in ("task_complete", "turn_complete"):
                 turn.finished_at = _timestamp(row.get("timestamp"))
-                _record_terminal(turn, payload.get("error"), limits)
+                _record_terminal(turn, payload.get("error"), effective_limits,
+                                 billing_reached=billing_reached, meter_conflict=meter_conflict)
             turns[-1] = (turn, candidate)
         return turns

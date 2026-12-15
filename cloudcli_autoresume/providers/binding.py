@@ -22,7 +22,13 @@ from typing import Callable
 from urllib.parse import urlsplit
 
 from .base import AccountScope, Session
-from .rollout import CodexRollout
+from .rollout import (
+    CodexRollout,
+    _BUCKET,
+    _CREDIT_LIMITS,
+    _KNOWN_REACHED_TYPES,
+    is_empty_auxiliary_rate_limit,
+)
 
 DEFAULT_BINDING_FILE = Path("~/.config/cloudcli-autoresume/codex-binding.json").expanduser()
 _AUTH_CLAIM = "https://api.openai.com/auth"
@@ -136,14 +142,81 @@ def _process(pid: int) -> tuple[int, int]:
     return int(data[1]), int(data[19])  # PPID and start time in clock ticks.
 
 
+def _verified_browser_node_path(raw: str, home: str | None) -> bool:
+    """Accept only the user-owned Browser Use Playwright shim directory on NODE_PATH."""
+    if not isinstance(raw, str) or not raw or not isinstance(home, str) or not home:
+        return False
+    home_path = Path(home)
+    if not home_path.is_absolute():
+        return False
+    entries = raw.split(os.pathsep)
+    if not entries or any(not item or not Path(item).is_absolute() for item in entries):
+        return False
+    try:
+        home_resolved = home_path.resolve(strict=True)
+        cursor = home_resolved
+        for part in (".local", "share", "cloudcli-browser", "runtime", "node_modules"):
+            cursor = cursor / part
+            if cursor.is_symlink():
+                return False
+            c_stat = cursor.stat()
+            if not stat.S_ISDIR(c_stat.st_mode) or c_stat.st_uid != os.getuid():
+                return False
+            if part in {"runtime", "node_modules"} and (c_stat.st_mode & 0o077):
+                return False
+        expected = cursor.resolve(strict=True)
+        if expected != home_resolved / ".local/share/cloudcli-browser/runtime/node_modules":
+            return False
+        if any(Path(item).is_symlink() or Path(item).resolve(strict=True) != expected for item in entries):
+            return False
+        names = {child.name for child in expected.iterdir()}
+        if not names <= {"playwright"}:
+            return False
+        playwright_dir = expected / "playwright"
+        if playwright_dir.exists() or playwright_dir.is_symlink():
+            if playwright_dir.is_symlink():
+                return False
+            pw_info = playwright_dir.stat()
+            if not stat.S_ISDIR(pw_info.st_mode) or pw_info.st_uid != os.getuid() or (pw_info.st_mode & 0o077):
+                return False
+            for child in playwright_dir.iterdir():
+                if child.is_symlink() or child.name not in {"index.js", "package.json"}:
+                    return False
+                cinfo = child.stat()
+                if not stat.S_ISREG(cinfo.st_mode) or cinfo.st_uid != os.getuid() or (cinfo.st_mode & 0o077):
+                    return False
+    except OSError:
+        return False
+    return True
+
+
 def _environment(pid: int) -> dict[str, str]:
     env = {}
+    node_path = None
+    seen_monitored = set()
+    monitored = {"HOME", "CODEX_HOME", "PATH", "CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "NODE_PATH"} | _UNSUPPORTED_ENV
     for item in (Path("/proc") / str(pid) / "environ").read_bytes().decode(errors="surrogateescape").split("\0"):
-        key, _, value = item.partition("=")
+        if not item:
+            continue
+        key, sep, value = item.partition("=")
+        if not sep:
+            continue
+        if key in monitored:
+            if key in seen_monitored:
+                raise _Unverified("runtime_environment_override")
+            seen_monitored.add(key)
+        if key == "NODE_PATH":
+            if value:
+                node_path = value
+            continue
         if key in _UNSUPPORTED_ENV and value:
             raise _Unverified("runtime_environment_override")
         if key in {"HOME", "CODEX_HOME", "PATH", "CODEX_INTERNAL_ORIGINATOR_OVERRIDE"}:
             env[key] = value
+    if node_path is not None:
+        if not _verified_browser_node_path(node_path, env.get("HOME")):
+            raise _Unverified("runtime_environment_override")
+        env["NODE_PATH"] = node_path
     return env
 
 
@@ -197,7 +270,7 @@ _RESOLVER = Path("dist-server/server/modules/providers/list/codex/codex-cli.js")
 
 
 def _instance_environment(env: dict[str, str]) -> Path:
-    from ..cloudcli import _RESUME_SERVER_VERSION
+    from ..cloudcli import _RESUME_SERVER_VERSIONS
 
     entry = shutil.which("cloudcli", path=env.get("PATH", ""))
     if not entry:
@@ -208,7 +281,7 @@ def _instance_environment(env: dict[str, str]) -> Path:
     package = launcher.parents[4]
     with (package / "package.json").open(encoding="utf-8") as stream:
         manifest = json.load(stream)
-    if (manifest.get("name"), manifest.get("version")) != ("@cloudcli-ai/cloudcli", _RESUME_SERVER_VERSION):
+    if manifest.get("name") != "@cloudcli-ai/cloudcli" or manifest.get("version") not in _RESUME_SERVER_VERSIONS:
         raise _Unverified("cloudcli_instance_version_unverified")
     if os.path.lexists(package / ".env"):
         raise _Unverified("cloudcli_environment_layer_unverified")
@@ -237,7 +310,7 @@ def _instance_facts(env: dict[str, str]) -> list:
 def _verify_resolver(env: dict[str, str], pid: int, binary: Path) -> list:
     facts = _instance_facts(env)
     resolver = Path(facts[0][0]).as_uri()
-    safe_env = {key: value for key, value in env.items() if key in {"HOME", "PATH", "CODEX_HOME"}}
+    safe_env = {key: value for key, value in env.items() if key in {"HOME", "PATH", "CODEX_HOME", "NODE_PATH"}}
     try:
         result = subprocess.run(
             [str(Path(f"/proc/{pid}/exe").resolve(strict=True)), "--input-type=module", "-e",
@@ -299,13 +372,27 @@ def _service(pid: int, port: int) -> tuple[dict[str, str], list]:
 
 
 def _quota_matches(response: dict, identity: tuple[str, str, str], bucket: str) -> bool:
+    from .codex import _bucket_id, _is_empty_auxiliary_rpc_bucket
+
     main = response.get("rateLimits")
     multi = response.get("rateLimitsByLimitId")
-    return (
-        response.get("accountId") == identity[0] and isinstance(main, dict)
-        and main.get("limitId") == bucket and main.get("planType") == identity[2]
-        and (multi is None or isinstance(multi, dict) and set(multi) == {bucket})
-    )
+    if (
+        response.get("accountId") != identity[0] or not isinstance(main, dict)
+        or main.get("limitId") != bucket or main.get("planType") != identity[2]
+    ):
+        return False
+    if multi is None:
+        return True
+    if not isinstance(multi, dict):
+        return False
+    effective = set()
+    for key, item in multi.items():
+        if _bucket_id(key) is None or not isinstance(item, dict) or item.get("limitId") not in (None, key):
+            return False
+        if key != bucket and _is_empty_auxiliary_rpc_bucket(item, identity[2]):
+            continue
+        effective.add(key)
+    return effective == {bucket}
 
 
 class CodexBinding:
@@ -322,25 +409,45 @@ class CodexBinding:
     def _bound_service(self, metadata: dict, version: int) -> tuple[dict, list]:
         original = metadata["service"]
         port = _port(self.cloudcli_url)
+        last_reason = None
         try:
             current = _service(original[1], port)
             if current[1] == original:
                 return current
-        except (OSError, _Unverified):
+            if version == 2 and current[1][3] == original[3]:
+                return current
+            if version == 2:
+                last_reason = "binding_launcher_generation_changed"
+        except _Unverified as error:
+            if version == 1:
+                raise
+            if str(error) not in {"cloudcli_process_unavailable", "cloudcli_listener_unverified"}:
+                last_reason = str(error)
+        except OSError:
             if version == 1:
                 raise
         if version == 2:
             # PID numbers can be reused after a reboot. Accept only an owned
             # CloudCLI listener started from the same verified installation.
-            for pid_file in (Path.home() / ".pm2/pids").glob("cloudcli-ui-*.pid"):
+            for pid_file in sorted((Path.home() / ".pm2/pids").glob("cloudcli-ui-*.pid")):
                 try:
                     candidate = int(pid_file.read_text().strip())
+                except (OSError, ValueError):
+                    continue
+                if candidate == original[1]:
+                    continue
+                try:
                     env, generation = _service(candidate, port)
+                except _Unverified as error:
+                    if str(error) not in {"cloudcli_process_unavailable", "cloudcli_listener_unverified"}:
+                        last_reason = str(error)
+                    continue
                 except (OSError, ValueError, IndexError):
                     continue
                 if generation[3] == original[3]:
                     return env, generation
-        raise _Unverified("binding_service_changed")
+                last_reason = "binding_launcher_generation_changed"
+        raise _Unverified(last_reason or "binding_service_changed")
 
     def _bound_context(self, metadata: dict, *, recheck_config=False):
         version = metadata.get("version")
@@ -357,18 +464,19 @@ class CodexBinding:
             project = Path(metadata["project"])
             if not project.is_dir() or project != project.resolve():
                 raise _Unverified("binding_project_changed")
+        identity = _identity(auth_file)
+        if _identity_ref(identity) != metadata["identity_ref"]:
+            raise _Unverified("binding_identity_changed")
         settings = _safe_config(root, project)
         config_file = root / "config.toml"
         config_version = _file_version(config_file) if config_file.exists() else None
-        if (config_version != metadata["config_version"]
-                and (not recheck_config or settings.keys() - _RECHECKABLE_CONFIG)):
+        if config_version != metadata["config_version"] and (settings.keys() - _RECHECKABLE_CONFIG):
             raise _Unverified("binding_config_changed")
         env, generation = self._bound_service(metadata, version)
         if _codex_home(env) != root:
             raise _Unverified("binding_service_changed")
-        identity = _identity(auth_file)
-        if _identity_ref(identity) != metadata["identity_ref"]:
-            raise _Unverified("binding_identity_changed")
+        if config_version != metadata["config_version"] and not recheck_config:
+            raise _Unverified("binding_config_changed")
         ref = metadata["account_ref"]
         if not isinstance(ref, str) or re.fullmatch(r"local-[0-9a-f]{24}", ref) is None:
             raise _Unverified("binding_scope_invalid")
@@ -551,7 +659,7 @@ def _argv_matches(argv: list[str], model: str, project: Path, thread: str) -> bo
             flags[flag] = next(args, "")
         elif flag == "--config":
             override = next(args, "")
-            if not re.fullmatch(r'(?:approval_policy|model_reasoning_effort)="[a-z]+"', override):
+            if not re.fullmatch(r'(?:approval_policy|model_reasoning_effort)="[a-z-]+"', override):
                 return False
         else:
             return False
@@ -625,9 +733,24 @@ def _rollout_bucket(
         elif data["type"] == "event_msg" and payload.get("type") == "token_count" and picked_model == session.model:
             meter = payload.get("rate_limits")
             if isinstance(meter, dict):
+                lid = meter.get("limit_id")
+                reached = meter.get("rate_limit_reached_type")
+                spend = meter.get("spend_control_reached")
+                if (not isinstance(lid, str) or not _BUCKET.fullmatch(lid)
+                        or spend not in (None, False)
+                        or (reached is not None and (not isinstance(reached, str)
+                                                     or reached not in _KNOWN_REACHED_TYPES
+                                                     or reached in _CREDIT_LIMITS | {"spend_control_reached"}))
+                        or any(meter.get(w) is not None and not isinstance(meter.get(w), dict)
+                               for w in ("primary", "secondary"))):
+                    raise _Unverified("runtime_model_bucket_unverified")
+                if is_empty_auxiliary_rate_limit(meter) and lid not in buckets:
+                    if meter.get("plan_type") not in (None, identity[2]):
+                        raise _Unverified("runtime_rollout_plan_unverified")
+                    continue
                 if meter.get("plan_type") != identity[2]:
                     raise _Unverified("runtime_rollout_plan_unverified")
-                buckets.add(meter.get("limit_id"))
+                buckets.add(lid)
         elif data["type"] == "event_msg" and payload.get("type") in {"task_complete", "turn_aborted"}:
             if payload.get("turn_id") != turn_id:
                 raise _Unverified("runtime_rollout_turn_changed")

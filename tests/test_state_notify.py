@@ -217,3 +217,39 @@ class NotificationTests(unittest.TestCase):
                 self._deliver(messages.append)
         self.assertEqual(messages, [])
         self.assertIn("pending", self._group())
+
+    def test_six_distinct_lifecycle_stages_in_notifications(self):
+        stages = [
+            ("waiting_quota", None, None, "interrupted", "当前阶段：额度中断｜已进入等待队列", "已进入等待队列"),
+            ("needs_attention", "pre_queue", None, "needs_attention", "当前阶段：额度中断｜未入队，需要人工处理", "需要人工处理（未入队）"),
+            ("ready", None, None, "quota_recovered", "当前阶段：额度恢复｜准备自动续跑", "额度恢复待派发"),
+            ("resumed", None, {"request_id": "a" * 32}, "resumed", "当前阶段：额度恢复｜自动续跑成功", "自动续跑成功"),
+            ("needs_attention", "resume_failed", {"request_id": "b" * 32}, "resume_failed", "当前阶段：恢复失败｜需要人工处理", "恢复失败（需人工处理）"),
+        ]
+        for idx, (status, failure_stage, dispatch, kind, expected_stage, expected_task_tag) in enumerate(stages):
+            group = f"stage-{idx}"
+            with self.store.edit() as state:
+                state["tasks"][group] = {
+                    "group_id": group,
+                    "status": status,
+                    "failure_stage": failure_stage,
+                    "dispatch": dispatch,
+                    "session": {
+                        "provider": "codex",
+                        "model": "gpt-6.2-sol",
+                        "permission_mode": "bypassPermissions",
+                        "project_name": "隔离项目",
+                        "title": f"会话 {idx}",
+                    },
+                    "interruption": {"kind": "rolling_usage", "bucket_ids": ["codex"]},
+                    "interrupted_at": self.now,
+                    "resets_at": self.now + 3600 if status == "waiting_quota" else None,
+                    "resumed_at": self.now + 3700 if status == "resumed" else None,
+                    "reason": "dispatch_outcome_uncertain" if status == "needs_attention" else "quota_interruption_confirmed",
+                }
+                queue_notice(state, group, kind, self.now, 0)
+            sent = []
+            self.assertEqual(self._deliver(sent.append, delta=0), 1)
+            self.assertIn(expected_stage, sent[0])
+            self.assertIn(expected_task_tag, sent[0])
+            self.assertIn("权限 bypassPermissions", sent[0])

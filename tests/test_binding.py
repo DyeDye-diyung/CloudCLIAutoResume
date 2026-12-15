@@ -256,6 +256,8 @@ class CodexBindingTest(unittest.TestCase):
         self.start_patch("binding._service", side_effect=service)
         self.assertEqual(self.binding.instance_status(), "verified")
         launches[4] = ["new-boot", 4, 2, [0]]
+        self.assertEqual(self.binding.instance_status(), "binding_launcher_generation_changed")
+        launches.clear()
         self.assertEqual(self.binding.instance_status(), "binding_service_changed")
 
     def test_auth_user_change_inside_same_workspace_invalidates(self):
@@ -383,3 +385,102 @@ class CodexBindingTest(unittest.TestCase):
         with redirect_stdout(output):
             self.assertEqual(main(["--service-pid", "3", "--app-id", "app", "--wait-seconds", "2"]), 1)
         self.assertEqual(output.getvalue().strip(), "unverified exact_resumed_codex_child_required")
+
+    def test_verified_browser_node_path_empty_auxiliary_meter_and_deduplicated_binding_alert(self):
+        from cloudcli_autoresume.providers.binding import _verified_browser_node_path
+
+        browser_nm = self.directory / ".local/share/cloudcli-browser/runtime/node_modules"
+        playwright_dir = browser_nm / "playwright"
+        playwright_dir.mkdir(parents=True)
+        for parent in (
+            self.directory / ".local",
+            self.directory / ".local/share",
+            self.directory / ".local/share/cloudcli-browser",
+            self.directory / ".local/share/cloudcli-browser/runtime",
+            browser_nm,
+            playwright_dir,
+        ):
+            parent.chmod(0o700)
+        (playwright_dir / "index.js").write_text("module.exports = {};\n")
+        (playwright_dir / "package.json").write_text('{"name":"playwright"}\n')
+        (playwright_dir / "index.js").chmod(0o600)
+        (playwright_dir / "package.json").chmod(0o600)
+        self.assertTrue(_verified_browser_node_path(str(browser_nm), str(self.directory)))
+        self.assertFalse(_verified_browser_node_path(f"{browser_nm}:", str(self.directory)))
+        self.assertFalse(_verified_browser_node_path(f":{browser_nm}", str(self.directory)))
+        self.assertFalse(_verified_browser_node_path(".local/share/cloudcli-browser/runtime/node_modules", str(self.directory)))
+        self.assertFalse(_verified_browser_node_path("/tmp/untrusted-node-modules", str(self.directory)))
+        self.assertFalse(_verified_browser_node_path(f"{browser_nm}:/tmp/extra", str(self.directory)))
+        (browser_nm / "unexpected").mkdir()
+        self.assertFalse(_verified_browser_node_path(str(browser_nm), str(self.directory)))
+        (browser_nm / "unexpected").rmdir()
+        browser_nm.chmod(0o755)
+        self.assertFalse(_verified_browser_node_path(str(browser_nm), str(self.directory)))
+        browser_nm.chmod(0o700)
+
+        # Empty auxiliary `premium` bucket does not invalidate `check_quota` or `_rollout_bucket`.
+        response_with_aux = {
+            **self.response,
+            "rateLimitsByLimitId": {
+                "codex": {"limitId": "codex", "planType": "plus"},
+                "premium": {"limitId": "premium", "planType": "plus", "primary": None, "secondary": None},
+            },
+        }
+        self.assertEqual(self.binding.check_quota(response_with_aux), self.check())
+        response_with_second_effective = {
+            **self.response,
+            "rateLimitsByLimitId": {
+                "codex": {"limitId": "codex", "planType": "plus"},
+                "premium": {
+                    "limitId": "premium", "planType": "plus",
+                    "primary": {"usedPercent": 10, "windowDurationMins": 300, "resetsAt": 9000},
+                },
+            },
+        }
+        self.assertIsNone(self.binding.check_quota(response_with_second_effective))
+
+        stamp = "2026-12-01T00:00:00.000+00:00"
+        unix_ms = int(datetime.fromisoformat(stamp).timestamp() * 1000)
+        prefix = f"{unix_ms:012x}"
+        thread = f"{prefix[:8]}-{prefix[8:]}-7000-8000-000000000009"
+        session = Session("app", "codex", "project", "Project", str(self.project),
+                          "Session", thread, model="gpt-model", archived=False)
+        rollout_file = self.home / "sessions" / "2026" / "12" / "01" / f"rollout-aux-{thread}.jsonl"
+        rollout_file.parent.mkdir(parents=True, exist_ok=True)
+        frames = [
+            {"timestamp": stamp, "type": "session_meta", "payload": {
+                "id": thread, "cwd": str(self.project), "originator": "codex_sdk_ts",
+                "model_provider": "openai", "creator_account_id": "workspace-a", "creator_user_id": "user-a",
+            }},
+            {"timestamp": stamp, "type": "event_msg", "payload": {"type": "task_started", "turn_id": "turn-aux"}},
+            {"timestamp": stamp, "type": "turn_context", "payload": {"turn_id": "turn-aux", "model": "gpt-model"}},
+            {"timestamp": stamp, "type": "event_msg", "payload": {
+                "type": "token_count",
+                "rate_limits": {"limit_id": "codex", "plan_type": "plus", "primary": {"used_percent": 10, "resets_at": 9000}},
+            }},
+            {"timestamp": stamp, "type": "event_msg", "payload": {
+                "type": "token_count",
+                "rate_limits": {"limit_id": "premium", "plan_type": None, "primary": None, "secondary": None},
+            }},
+        ]
+        rollout_file.write_text("".join(json.dumps(item) + "\n" for item in frames))
+        self.assertEqual(_rollout_bucket(self.home, session, 0, "turn-aux", ("workspace-a", "user-a", "plus")), "codex")
+
+        # Deduplicated WeChat alert when binding becomes invalid in auto mode.
+        self.instance_binding()
+        self.start_patch("binding._service", side_effect=_Unverified("runtime_environment_override"))
+        cfg = Config(codex_auth_file=str(self.auth), codex_binding_file=str(self.attestation),
+                     codex_executable=str(self.binary), notification_delay=0)
+        store = StateStore(self.directory / "alert-state")
+        client = Mock()
+        client.poll.side_effect = lambda _: ObservationBatch(discovery={}, events=[], cursors={})
+        with (patch.object(app, "_client", return_value=client),
+              patch.object(app, "Scheduler", autospec=True) as scheduler,
+              patch.object(app, "send_wechat", return_value=True) as webhook):
+            scheduler.return_value.refresh_unbound.return_value = None
+            app._observe(cfg, store, True, "auto")
+            app._observe(cfg, store, True, "auto")
+            self.assertEqual(store.read()["discovery"]["codex_instance_binding"], "runtime_environment_override")
+            webhook.assert_called_once()
+            self.assertIn("Codex 计量绑定失效", webhook.call_args.args[1])
+            self.assertIn("环境覆盖（runtime_environment_override）", webhook.call_args.args[1])

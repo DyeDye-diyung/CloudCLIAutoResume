@@ -41,9 +41,9 @@ cd ~/workspace/projects/CloudCLIAutoResume
 
 登录命令向本机 `POST /api/auth/login` 发送 JSON 用户名和密码。密码由终端隐藏输入，返回的 JWT 直接保存到 `~/.config/cloudcli-autoresume/cloudcli.jwt`，权限为 `0600`。侧车自动读取此文件，已有私有 JWT 文件可用 `CLOUDCLI_USER_TOKEN_FILE` 指定。用户 JWT 用于项目、会话和 WS，Agent API key 用于 Agent 入口及可选的状态交叉核对，不代替用户 JWT。
 
-CloudCLI 1.37.11 签发 7 天 JWT。认证请求越过半程时服务端可通过 `X-Refreshed-Token` 续期。侧车复用该响应头，更新下一次连接和私有文件。CloudCLI 也有需有效 JWT 的 `POST /api/auth/refresh`。已过期时重新执行 `login`，再重启观察进程。 [本机版本认证实现](https://github.com/siteboon/claudecodeui/blob/v1.37.11/server/modules/auth/auth.middleware.ts)
+CloudCLI 1.37.11 / 1.37.13 签发 7 天 JWT。认证请求越过半程时服务端可通过 `X-Refreshed-Token` 续期。侧车复用该响应头，更新下一次连接和私有文件。CloudCLI 也有需有效 JWT 的 `POST /api/auth/refresh`。已过期时重新执行 `login`，再重启观察进程。 [本机版本认证实现](https://github.com/siteboon/claudecodeui/blob/v1.37.11/server/modules/auth/auth.middleware.ts)
 
-缺少有效 JWT 时独立额度观察仍可运行。CloudCLI 1.37.11 的归一化事件由已知 Provider UUID 的结构化 rollout 补证。失败轮次、权限或计量证据不足时，任务保留为 `observed` 或转入人工处理。
+缺少有效 JWT 时独立额度观察仍可运行。CloudCLI 1.37.11 / 1.37.13 的归一化事件由已知 Provider UUID 的结构化 rollout 补证。失败轮次、权限或计量证据不足时，任务保留为 `observed` 或转入人工处理。
 
 ## 全局恢复与微信
 
@@ -60,7 +60,7 @@ python -m cloudcli_autoresume check --auto-ready
 
 首次绑定或变动超出自动复核范围时，选择 `AutoResume-Test-01` 按[第三阶段宿主采集步骤](PHASE3REPORT.md)重新核对，并在命令增加 `--instance`。宿主上可用 `python -m cloudcli_autoresume.providers.binding --promote-instance` 将仍有效的第三阶段绑定升级为实例绑定。绑定状态保留在仓库外。同安装的 CloudCLI 重启可复用已验证的身份和运行时证据。不同项目或模型共用经验证的一个账户额度快照。服务商若报告无法确认的独立计量范围，相关任务转人工。Claude Code、OpenCode、Cursor 仅观测。官方生产 CloudCLI 继续独占 Codex 自动恢复。
 
-每个任务独立保存实际失败轮次的模型、推理等级、原权限及其它有效选项。恢复前复核双 ID、路径、活动状态、原参数、计量和所有阻塞窗口，发送时明确指定原模型、推理等级和权限。项目或 Provider 映射由 CloudCLI 根据精确 app ID 解析。候选与实际恢复使用相同资格条件。模型不可用或参数缺失、变化、恢复后无法确认时，保留状态并提示人工。第三阶段隔离模式 `resume` 仍可通过 `resume_session_ids` 指定测试会话。`auto` 无需填写此项。
+每个任务独立保存实际失败轮次的模型、推理等级、原权限（含普通 `default`、编辑 `acceptEdits`、无限制 `bypassPermissions`）及其它有效选项。仅当原始失败轮次有可信同轮原生或服务端执行证据证明其权限、等待期间未被切换或撤销权限且身份与设置完全匹配时，自动沿用原权限继续；禁止错误提权或悄悄降级重发。恢复前复核双 ID、路径、活动状态、原参数、计量和所有阻塞窗口，发送时明确指定原模型、推理等级和权限。项目或 Provider 映射由 CloudCLI 根据精确 app ID 解析。候选与实际恢复使用相同资格条件。模型不可用或参数缺失、变化、恢复后无法确认时，保留状态并提示人工。第三阶段隔离模式 `resume` 仍可通过 `resume_session_ids` 指定测试会话。`auto` 无需填写此项。
 
 `resume_prompt` 可全局调整，程序附上单次请求号用于对账。`launch_interval` 默认 30 秒，同一账户按间隔启动恢复，并在下一次发送前重查额度。`confirmation_timeout` 默认 120 秒。原生接纳后仍需匹配原线程的新运行轮次及原运行设置。发送结果不明确时只对账，超时提示人工。原生接口的最终预检与发送之间仍有竞争窗口。
 
@@ -104,25 +104,25 @@ cd /home/research/workspace/projects/CloudCLIAutoResume
 
 `dry-run` 可演练队列与额度判定。隔离 `resume` 只允许 `resume_session_ids` 中的会话。严格接口经过核验后，`auto` 可派发人工标记的任务。发出后断线时只查原生对账，结果不明转人工。fork 接纳与原生开始分开记录。原生确认要求立即后继的输入标记和实际模型一致。一个原生会话应始终由同一入口推进。
 
-`check --instance antigravity --quota` 使用 fork 宿主的官方只读额度命令。有任一模型组的两个窗口清楚可读时，`verified_meters` 显示该组。该组仍受限时保持等待。额度早于预计时间恢复时，侧车在新鲜快照中核对两个窗口。 [Google Antigravity 额度文档](https://antigravity.google/docs/cli/commands/usage/)
+`check --instance antigravity --quota` 使用 fork 宿主的官方只读额度命令，并按模型组（`gemini`、`3p`）独立核验五小时与周窗口及有效 `resetTime`；单个模型组缺失重置时间不会拖垮另一独立完整模型组。有任一模型组的两个窗口清楚可读时，`verified_meters` 显示该组；当额度不可核验时 `auto_ready` 保持 `false`。`check --instance antigravity --session-id <网页会话ID>` 在满足标记条件时直接给出可复制执行的 `mark_command`。默认中断策略 `antigravity_interruption_policy` 为 `operator_attested`（人工标记），亦支持显式配置 `structured_auto`（仅接受带完整流覆盖的结构化机器终止码，不依赖聊天文本或裸 429）。 [Google Antigravity 额度文档](https://antigravity.google/docs/cli/commands/usage/)
 
-### fork 严格续聊补丁
+### fork 严格续聊与无限制权限溯源补丁
 
-fork 2.29.1 的普通发送可能在模型设置失败时沿用旧模型。仓库的定向补丁为严格请求增加独立接纳回执，并在真正发送前重查确切原生步号以及确认模型、推理等级和权限。普通发送继续走自身流程。没有严格能力标记的实例只观察。当前安装和版本更新均须先通过隔离验收。
+fork 2.29.1 的普通发送可能在模型设置失败时沿用旧模型，且 `agy` 原生日志未记录轮次是否携带 `--dangerously-skip-permissions`。仓库提供基础严格续聊补丁 `deploy/antigravity-strict-resume-2.29.1.patch` 及针对当前已部署 fork 的增量严格无限制续聊与轮次溯源补丁 `deploy/antigravity-strict-unrestricted-resume-2.29.1.patch`（公开 `/health` 标记 `antigravityStrictUnrestrictedResume: 1`，在服务端 SQLite 记录单轮最小非敏感权限溯源与撤销标记，不放宽 HTTP Agent API 或定时任务）。普通发送继续走自身流程。旧 fork 缺少 `antigravityStrictUnrestrictedResume` 时，侧车会自动识别并暂停 `bypassPermissions` 派发。当前安装和版本更新均须先通过隔离验收。
 
-在既有维护窗口，以 `research` 在宿主执行：
+在无活跃 Antigravity 对话的空闲维护窗口，以 `research` 在宿主执行增量补丁：
 
 ```bash
 cd /home/research/workspace/projects/CloudCLIAutoResume
 fork_app=/home/research/services/cloudcli-antigravity/app
-strict_patch="$PWD/deploy/antigravity-strict-resume-2.29.1.patch"
-patch --batch --forward --fuzz=0 --dry-run -p1 -d "$fork_app" -i "$strict_patch" &&
-patch --batch --forward --fuzz=0 -p1 -d "$fork_app" -i "$strict_patch" &&
+unrestricted_patch="$PWD/deploy/antigravity-strict-unrestricted-resume-2.29.1.patch"
+patch --batch --forward --fuzz=0 --dry-run -p1 -d "$fork_app" -i "$unrestricted_patch" &&
+patch --batch --forward --fuzz=0 -p1 -d "$fork_app" -i "$unrestricted_patch" &&
 pm2 restart cloudcli-antigravity &&
 .venv/bin/python -B -m cloudcli_autoresume check --instance antigravity --auto-ready
 ```
 
-预期见到 `fork_runtime: verified`、`auto_ready: true` 和可读的模型组。补丁不能预检时停止，并核对当前 fork 版本。已应用的补丁可在维护窗口以相同路径执行 `patch --batch --fuzz=0 -R -p1 -d "$fork_app" -i "$strict_patch"`，随后重启 fork。
+预期见到 `fork_runtime: verified`、`strict_unrestricted_ready: true`、`auto_ready: true` 和可读的模型组。补丁不能预检时停止，并核对当前 fork 版本。已应用的增量补丁可在空闲维护窗口执行 `patch --batch --fuzz=0 -R -p1 -d "$fork_app" -i "$unrestricted_patch" && pm2 restart cloudcli-antigravity` 回滚。
 
 ### 专用会话隔离验收
 
@@ -137,7 +137,7 @@ pm2 restart cloudcli-antigravity &&
 
 第一轮尝试接纳，后续只处理已保存的发送意图。看到 `resumed` 即已核对同一原生线程的实际开始。测试过程中无需重复标记。
 
-2026 年 12 月 7 日，已在 fork 2.29.1 和 agy 1.5.25 上通过实机隔离验收。临时队列的模拟额度中断经严格接口接纳，随后确认同一原生线程的新轮次和实际模型 `gemini-4-neon-high`，状态为 `resumed / native_run_confirmed`。隔离状态已清理。生产侧车更新后，Codex 保持 `auto / connected / verified`，Antigravity 为 `connected / auto`。真实自然额度耗尽留待正常使用时观察。
+2026 年 12 月 7 日，已在 fork 2.29.1 和 agy 1.5.25 上通过实机隔离验收。2026 年 12 月 15 日，在 CloudCLI 1.37.13 + Codex 0.177.4 及补丁后 fork 2.29.1 + agy 1.5.31 的隔离实机环境中，分别通过 `acceptEdits` 与 `bypassPermissions` 双模式全链路验收（含首轮 `step 0`、重启保持、单次发送、原线程模型与执行权限确认 `resumed / native_run_confirmed`）。注意 Codex 0.177.4 的 `codex exec resume` 继承线程创建时的原生沙箱策略：原以 `bypassPermissions` 创建的线程可自动按 `danger-full-access` 续跑；中途将普通线程的网页权限切换为 `bypassPermissions` 时因原生沙箱仍为 `workspace-write`，侧车会按权限不匹配拦截并转人工处理，避免静默降权或虚假无限制确认。隔离状态已清理，真实自然额度耗尽留待正常使用时观察。
 
 隔离通过后，用 `pm2 restart ecosystem.config.cjs --only cloudcli-autoresume --env auto` 更新现有侧车。检查生产仍为 `auto / connected / verified`，fork 显示 `auto_ready: true`。再用 `pm2 save` 保存现有开机清单。
 

@@ -26,6 +26,7 @@ _WS_WINDOW = 0.15
 _WS_FRAME_LIMIT = 1024
 _PROVIDERS = frozenset({"claude", "codex", "cursor", "opencode"})
 _RESUME_SERVER_VERSION = "1.37.11"
+_RESUME_SERVER_VERSIONS = frozenset({"1.37.11", "1.37.13"})
 _RESUME_PERMISSIONS = {
     "default": ("workspace-write", "on-request"),
     "acceptEdits": ("workspace-write", "never"),
@@ -390,9 +391,29 @@ class CloudCLIClient:
             sandbox.get("type"), effective.get("approval_policy"),
         ):
             return ResumeReceipt("not_sent", "cloudcli_resume_permission_unverified")
+        if "permission_profile" in effective or session.permission_mode == "bypassPermissions":
+            profile = effective.get("permission_profile")
+            profile_kind = profile.get("kind", profile.get("type")) if isinstance(profile, dict) else None
+            if session.permission_mode == "bypassPermissions":
+                valid_profile = (
+                    sandbox == {"type": "danger-full-access"}
+                    and effective.get("approvals_reviewer") == "user"
+                    and (
+                        (profile == {"type": "disabled"} and effective.get("file_system_sandbox_policy") is None)
+                        or (profile_kind == "managed" and isinstance(effective.get("file_system_sandbox_policy"), dict))
+                    )
+                )
+            else:
+                valid_profile = (
+                    effective.get("approvals_reviewer") == "user"
+                    and profile_kind == "managed"
+                    and isinstance(effective.get("file_system_sandbox_policy"), dict)
+                )
+            if not valid_profile:
+                return ResumeReceipt("not_sent", "cloudcli_resume_permission_unverified")
 
         try:
-            if _object(self._get("/health")).get("version") != _RESUME_SERVER_VERSION:
+            if _object(self._get("/health")).get("version") not in _RESUME_SERVER_VERSIONS:
                 return ResumeReceipt("not_sent", "cloudcli_resume_version_unverified")
             catalog = self._data("/api/providers/codex/models")
             models = _list(_object(catalog.get("models")).get("OPTIONS"))
@@ -613,7 +634,7 @@ class CloudCLIClient:
             for key, value in source.items()
         }
 
-    def _event(self, poll: _Poll, app_id: str, kind: str, cursor: _Cursor) -> None:
+    def _event(self, poll: _Poll, app_id: str, kind: str, cursor: _Cursor, *, error_code: str | None = None) -> None:
         if app_id not in poll.sessions:
             poll.sessions[app_id] = self._session(app_id, poll.running)
         session = poll.sessions[app_id]
@@ -627,6 +648,7 @@ class CloudCLIClient:
                 observed_at=time.time(),
                 run_id=cursor.run_id,
                 coverage_complete=cursor.coverage,
+                error_code=error_code,
             )
         )
 
@@ -765,7 +787,17 @@ class CloudCLIClient:
                 return
             cursor.terminal = True
             outcome = "cancelled" if aborted else "completed" if success else "failed"
-            self._event(poll, app_id, outcome, cursor)
+            terminal_code = (
+                "antigravity_model_quota_exhausted"
+                if (
+                    self._antigravity_fork
+                    and outcome == "failed"
+                    and cursor.coverage
+                    and frame.get("terminalCode") == "antigravity_model_quota_exhausted"
+                )
+                else None
+            )
+            self._event(poll, app_id, outcome, cursor, error_code=terminal_code)
         elif kind in {"error", "permission_request"}:
             observation = "approval" if kind == "permission_request" else "observed"
             self._event(poll, app_id, observation, cursor)

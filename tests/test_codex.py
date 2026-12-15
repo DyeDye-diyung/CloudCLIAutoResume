@@ -421,6 +421,30 @@ class CodexDecisionTest(unittest.TestCase):
         mismatched = replace(self.session, settings_verified=False, settings_reason="original_effort_mismatch")
         self.assertEqual(self.adapter.validate_resume(mismatched).reason, "original_effort_mismatch")
 
+    def test_validate_resume_accepts_verified_bypass_and_rejects_mismatched_profiles(self):
+        bypass = replace(
+            self.session,
+            effort="xhigh",
+            permission_mode="bypassPermissions",
+            effective_options={
+                "sandbox_policy": {"type": "danger-full-access"},
+                "approval_policy": "never",
+                "approvals_reviewer": "user",
+                "permission_profile": {"type": "disabled"},
+                "file_system_sandbox_policy": None,
+            },
+        )
+        self.assertEqual(self.adapter.validate_resume(bypass).status, "ready")
+        for bad_options in (
+            {**bypass.effective_options, "approval_policy": "on-request"},
+            {**bypass.effective_options, "sandbox_policy": {"type": "workspace-write"}},
+            {**bypass.effective_options, "file_system_sandbox_policy": {"kind": "restricted", "entries": []}},
+        ):
+            self.assertEqual(
+                self.adapter.validate_resume(replace(bypass, effective_options=bad_options)).status,
+                "attention",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,528 @@
+--- a/dist-server/server/index.js
++++ b/dist-server/server/index.js
+@@ -196,7 +196,9 @@
+         timestamp: new Date().toISOString(),
+         installMode,
+         version: RUNNING_VERSION,
+-        ...(process.env.CLOUDCLI_ANTIGRAVITY_REQUIRE_SANDBOX === '1' ? { antigravityStrictResume: 1 } : {}),
++        ...(process.env.CLOUDCLI_ANTIGRAVITY_REQUIRE_SANDBOX === '1'
++            ? { antigravityStrictResume: 1, antigravityStrictUnrestrictedResume: 1 }
++            : {}),
+     });
+ });
+ // The bridge entry a resident Codex process calls authenticates itself with
+--- a/dist-server/server/modules/providers/provider.routes.js
++++ b/dist-server/server/modules/providers/provider.routes.js
+@@ -14,6 +14,7 @@
+ import { sessionsStorageCleanupService, STORAGE_CLEANUP_RETENTION_OPTIONS, } from '../../modules/providers/services/sessions-storage-cleanup.service.js';
+ import { sessionsService } from '../../modules/providers/services/sessions.service.js';
+ import { providerCliService } from '../../modules/providers/services/provider-cli.service.js';
++import { readAntigravityRecentTurnProvenance, readAntigravityTurnProvenance, revokeAntigravityUnrestrictedProvenance } from './list/antigravity/antigravity-runtime.provider.js';
+ import { AppError, asyncHandler, createApiSuccessResponse, SIDE_QUESTION_ID_PATTERN } from '../../shared/utils.js';
+ const router = express.Router();
+ const readPathParam = (value, name) => {
+@@ -595,9 +596,14 @@
+         sessionId,
+         requestedModel,
+     });
++    const recentTurnProvenance = provider === 'antigravity'
++        ? readAntigravityRecentTurnProvenance(sessionId)
++        : [];
++    const lastTurnProvenance = recentTurnProvenance[0] ?? (provider === 'antigravity' ? readAntigravityTurnProvenance(sessionId) : null);
+     res.json(createApiSuccessResponse({
+         ...result,
+         permissionMode: providerModelsService.readSessionPermissionMode(sessionId),
++        ...(lastTurnProvenance ? { lastTurnProvenance, recentTurnProvenance } : {}),
+     }));
+ }));
+ router.post('/:provider/sessions/:sessionId/active-model', asyncHandler(async (req, res) => {
+@@ -643,6 +649,9 @@
+             code: 'INVALID_PERMISSION_MODE',
+             statusCode: 400,
+         });
++    }
++    if ((stored?.provider ?? provider) === 'antigravity' && permissionMode !== 'bypassPermissions') {
++        revokeAntigravityUnrestrictedProvenance(sessionId);
+     }
+     // Mirror active-model behavior for a composer that picked a mode just
+     // before the session gateway created its row.
+--- a/dist-server/server/modules/websocket/services/chat-websocket.service.js
++++ b/dist-server/server/modules/websocket/services/chat-websocket.service.js
+@@ -3,6 +3,7 @@
+ import { isValidReplaySeq, isValidStreamEpoch } from '../../../../shared/protocol/frameNarrowing.js';
+ import { sessionsDb } from '../../../modules/database/index.js';
+ import { MAX_CONCURRENT_SIDE_QUESTIONS_PER_SESSION, providerCapabilitiesService, providerModelsService, sessionsService, sideQuestionsService, } from '../../../modules/providers/index.js';
++import { revokeAntigravityUnrestrictedProvenance, verifyAntigravityStrictProvenance } from '../../../modules/providers/list/antigravity/antigravity-runtime.provider.js';
+ import { chatRunRegistry } from '../../../modules/websocket/services/chat-run-registry.service.js';
+ import { connectedClients, WS_OPEN_STATE } from '../../../modules/websocket/services/websocket-state.service.js';
+ import { getGlobalImageAssetsDir, isImageAttachmentDescriptor, normalizeAttachmentDescriptors, } from '../../../shared/image-attachments.js';
+@@ -49,6 +50,7 @@
+     'taskContinuationLifecycle',
+     'taskContinuationTarget',
+     'strictAntigravityResume',
++    'strictVerifiedUnrestricted',
+ ]);
+ /** Removes options that only the server may use to resume or register tasks. */
+ function readClientRuntimeOptions(value) {
+@@ -353,6 +355,8 @@
+         sendProtocolError(ws, 'STRICT_RESUME_UNAVAILABLE', 'Strict Antigravity resume is unavailable.', sessionId);
+         return;
+     }
++    const allowedPermissionModes = ['default', 'acceptEdits', 'plan', 'bypassPermissions'];
++    const requestedPermissionMode = options.permissionMode;
+     if (!strict || typeof strict.requestId !== 'string' || !/^[0-9a-f]{32}$/.test(strict.requestId)
+         || typeof strict.nativeId !== 'string' || !UUID_PATTERN.test(strict.nativeId)
+         || strict.nativeId !== session.provider_session_id || strict.projectPath !== session.project_path
+@@ -361,9 +365,12 @@
+         || typeof options.model !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(options.model)
+         || !['low', 'medium', 'high', 'xhigh', 'max'].includes(options.effort)
+         || strict.nativeModel !== options.model + '-' + options.effort
+-        || !['default', 'acceptEdits', 'plan'].includes(options.permissionMode)
++        || !allowedPermissionModes.includes(requestedPermissionMode)
++        || (strict.permissionMode !== undefined && strict.permissionMode !== requestedPermissionMode)
++        || (requestedPermissionMode === 'bypassPermissions' && strict.permissionMode !== 'bypassPermissions')
+         || options.model !== session.model || options.effort !== session.effort
+-        || options.permissionMode !== session.permission_mode || session.isArchived
++        || requestedPermissionMode !== session.permission_mode || session.isArchived
++        || !verifyAntigravityStrictProvenance(sessionId, strict, requestedPermissionMode)
+         || typeof data.content !== 'string' || !data.content.endsWith('[CloudCLIAutoResume:' + strict.requestId + ']')
+         || dependencies.runtime.isBackgroundWorkPending(sessionId)) {
+         sendProtocolError(ws, 'STRICT_RESUME_TARGET_CHANGED', 'Strict Antigravity resume target changed.', sessionId);
+@@ -437,8 +444,14 @@
+     if (typeof clientOptions.effort === 'string' && clientOptions.effort.trim()) {
+         providerModelsService.setSessionEffort(provider, sessionId, clientOptions.effort);
+     }
+-    if (typeof clientOptions.permissionMode === 'string' && clientOptions.permissionMode.trim()) {
+-        sessionsDb.setSessionPermissionMode(sessionId, clientOptions.permissionMode.trim());
++    const rawPermissionMode = typeof clientOptions.permissionMode === 'string' && clientOptions.permissionMode.trim()
++        ? clientOptions.permissionMode.trim()
++        : null;
++    if (rawPermissionMode) {
++        sessionsDb.setSessionPermissionMode(sessionId, rawPermissionMode);
++    }
++    if (provider === 'antigravity' && !extraRuntimeOptions.strictAntigravityResume && (rawPermissionMode ?? 'default') !== 'bypassPermissions') {
++        revokeAntigravityUnrestrictedProvenance(sessionId);
+     }
+     const attachmentCandidates = [
+         ...normalizeAttachmentDescriptors(clientOptions.images),
+--- a/dist-server/server/modules/providers/list/antigravity/antigravity-acp-session-manager.js
++++ b/dist-server/server/modules/providers/list/antigravity/antigravity-acp-session-manager.js
+@@ -138,7 +138,9 @@
+         }
+         const requireSandbox = process.env.CLOUDCLI_ANTIGRAVITY_REQUIRE_SANDBOX === '1';
+         const skipPermissions = options.skipPermissions === true;
+-        if (requireSandbox && skipPermissions && options.interactiveUnrestricted !== true) {
++        const authorizedUnrestricted = (options.interactiveUnrestricted === true && options.strictResume !== true)
++            || (options.strictResume === true && options.strictVerifiedUnrestricted === true && Boolean(options.resumeProviderSessionId));
++        if (requireSandbox && skipPermissions && !authorizedUnrestricted) {
+             throw new Error('Antigravity bypass permissions is disabled on this instance.');
+         }
+         const resumeId = existing?.handle?.sessionId ?? options.resumeProviderSessionId;
+@@ -204,7 +206,7 @@
+             opening.signal.throwIfAborted();
+             if (client.isClosed())
+                 throw new Error('Antigravity ACP closed during setup');
+-            session.handle = this.toHandle(client, payload, resumeId);
++            session.handle = this.toHandle(client, payload, resumeId, skipPermissions);
+             this.trackBackgroundCommands(appSessionId, session, session.handle.sessionId);
+             return session.handle;
+         }
+@@ -312,7 +314,7 @@
+             }
+         });
+     }
+-    toHandle(client, payload, resumeId) {
++    toHandle(client, payload, resumeId, skipPermissions = false) {
+         const reportedId = readOptionalString(payload?.sessionId);
+         const sessionId = reportedId ?? resumeId;
+         if (!payload || !sessionId || (resumeId && reportedId && reportedId !== resumeId)) {
+@@ -333,6 +335,7 @@
+                 .map((model) => readOptionalString(readObjectRecord(model)?.modelId))
+                 .filter((id) => Boolean(id)),
+             continuity: resumeId ? 'resumed' : 'started',
++            skipPermissions: Boolean(skipPermissions),
+         };
+     }
+     armIdleTimer(appSessionId, session) {
+--- a/dist-server/server/modules/providers/list/antigravity/antigravity-runtime.provider.js
++++ b/dist-server/server/modules/providers/list/antigravity/antigravity-runtime.provider.js
+@@ -9,8 +9,10 @@
+ import fsSync from 'node:fs';
+ import fsp from 'node:fs/promises';
+ import path from 'node:path';
++import { StringDecoder } from 'node:string_decoder';
+ import crossSpawn from 'cross-spawn';
+ import Database from 'better-sqlite3';
++import { getConnection, hasConnection } from '../../../../modules/database/index.js';
+ import { notifyRunFailed, notifyRunStopped, rememberSessionReplyPreview } from '../../../../modules/notifications/index.js';
+ import { connectedClients } from '../../../../modules/websocket/services/websocket-state.service.js';
+ import { appendFilesInputTag, appendImagesInputTag, normalizeAttachmentDescriptors, } from '../../../../shared/image-attachments.js';
+@@ -29,7 +31,244 @@
+ import { antigravityAcpCards, formatQuestionAnswers } from './antigravity-acp-bridge.js';
+ import { ANTIGRAVITY_QUESTION_TOOL as QUESTION_TOOL_NAME } from './antigravity-question.js';
+ 
+-function verifyStrictResumeHead(strict) {
++const initializedProvenanceDbs = new WeakSet();
++function ensureAntigravityTurnProvenanceTable(db) {
++    if (initializedProvenanceDbs.has(db))
++        return;
++    db.exec(`
++        CREATE TABLE IF NOT EXISTS antigravity_turn_provenance (
++            session_id TEXT NOT NULL,
++            native_id TEXT NOT NULL,
++            project_path TEXT NOT NULL,
++            native_step INTEGER NOT NULL,
++            native_model TEXT,
++            permission_mode TEXT NOT NULL,
++            skip_permissions INTEGER NOT NULL,
++            unrestricted_revoked INTEGER NOT NULL DEFAULT 0,
++            updated_at TEXT NOT NULL,
++            PRIMARY KEY (session_id, native_step)
++        )
++    `);
++    initializedProvenanceDbs.add(db);
++}
++function mapProvenanceRow(row) {
++    if (!row)
++        return null;
++    return {
++        sessionId: row.session_id,
++        nativeId: row.native_id,
++        projectPath: row.project_path,
++        nativeStep: row.native_step,
++        nativeModel: row.native_model ?? null,
++        permissionMode: row.permission_mode,
++        skipPermissions: row.skip_permissions === 1,
++        unrestrictedRevoked: row.unrestricted_revoked === 1,
++        updatedAt: row.updated_at,
++    };
++}
++export function readAntigravityRecentTurnProvenance(sessionId, limit = 8) {
++    if (!sessionId || typeof sessionId !== 'string' || !hasConnection())
++        return [];
++    try {
++        const db = getConnection();
++        ensureAntigravityTurnProvenanceTable(db);
++        const rows = db.prepare(
++            'SELECT session_id, native_id, project_path, native_step, native_model, permission_mode, '
++            + 'skip_permissions, unrestricted_revoked, updated_at '
++            + 'FROM antigravity_turn_provenance WHERE session_id = ? '
++            + 'ORDER BY native_step DESC LIMIT ?',
++        ).all(sessionId, limit);
++        return rows.map(mapProvenanceRow).filter(Boolean);
++    }
++    catch {
++        return [];
++    }
++}
++export function readAntigravityTurnProvenance(sessionId) {
++    return readAntigravityRecentTurnProvenance(sessionId, 1)[0] ?? null;
++}
++export function recordAntigravityTurnProvenance(entry) {
++    if (!entry?.sessionId || !hasConnection())
++        return;
++    try {
++        const db = getConnection();
++        ensureAntigravityTurnProvenanceTable(db);
++        db.prepare(
++            'INSERT INTO antigravity_turn_provenance ('
++            + 'session_id, native_id, project_path, native_step, native_model, '
++            + 'permission_mode, skip_permissions, unrestricted_revoked, updated_at'
++            + ') VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?) '
++            + 'ON CONFLICT(session_id, native_step) DO UPDATE SET '
++            + 'native_id = excluded.native_id, '
++            + 'project_path = excluded.project_path, '
++            + 'native_model = excluded.native_model, '
++            + 'permission_mode = excluded.permission_mode, '
++            + 'skip_permissions = excluded.skip_permissions, '
++            + 'unrestricted_revoked = 0, '
++            + 'updated_at = excluded.updated_at',
++        ).run(
++            entry.sessionId,
++            entry.nativeId,
++            entry.projectPath,
++            entry.nativeStep,
++            entry.nativeModel ?? null,
++            entry.permissionMode,
++            entry.skipPermissions ? 1 : 0,
++            new Date().toISOString(),
++        );
++        if (entry.permissionMode !== 'bypassPermissions' || !entry.skipPermissions) {
++            db.prepare(
++                'UPDATE antigravity_turn_provenance SET unrestricted_revoked = 1 WHERE session_id = ? AND native_step < ?',
++            ).run(entry.sessionId, entry.nativeStep);
++        }
++        db.prepare(
++            'DELETE FROM antigravity_turn_provenance WHERE session_id = ? AND native_step NOT IN ('
++            + 'SELECT native_step FROM antigravity_turn_provenance WHERE session_id = ? ORDER BY native_step DESC LIMIT 16'
++            + ')',
++        ).run(entry.sessionId, entry.sessionId);
++    }
++    catch (error) {
++        console.warn('[AntigravityAcp] Failed to record turn provenance:', error);
++    }
++}
++export function revokeAntigravityUnrestrictedProvenance(sessionId) {
++    if (!sessionId || typeof sessionId !== 'string' || !hasConnection())
++        return;
++    try {
++        const db = getConnection();
++        ensureAntigravityTurnProvenanceTable(db);
++        db.prepare(
++            'UPDATE antigravity_turn_provenance SET unrestricted_revoked = 1, updated_at = ? WHERE session_id = ?',
++        ).run(new Date().toISOString(), sessionId);
++    }
++    catch (error) {
++        console.warn('[AntigravityAcp] Failed to revoke unrestricted provenance:', error);
++    }
++}
++export function verifyAntigravityStrictProvenance(sessionId, strict, permissionMode) {
++    const row = readAntigravityTurnProvenance(sessionId);
++    if (permissionMode === 'bypassPermissions') {
++        return Boolean(
++            row
++            && row.nativeId === strict.nativeId
++            && row.projectPath === strict.projectPath
++            && row.nativeStep === strict.nativeStep
++            && row.permissionMode === 'bypassPermissions'
++            && row.skipPermissions === true
++            && row.unrestrictedRevoked === false
++            && (row.nativeModel === null || row.nativeModel === strict.nativeModel),
++        );
++    }
++    if (!['default', 'acceptEdits', 'plan'].includes(permissionMode))
++        return false;
++    if (row && row.nativeId === strict.nativeId && row.nativeStep === strict.nativeStep) {
++        return row.permissionMode === permissionMode && row.skipPermissions === false;
++    }
++    return true;
++}
++const NATIVE_TRANSCRIPT_MAX_BYTES = 64 * 1024 * 1024;
++const NATIVE_TRANSCRIPT_CHUNK_BYTES = 64 * 1024;
++function readTranscriptUserSteps(nativeId) {
++    let fd;
++    try {
++        const safeId = sanitizeLeafDirectoryName(nativeId, 'antigravity session id');
++        const transcriptPath = getAntigravityTranscriptCandidates(safeId).find((candidate) => fsSync.existsSync(candidate));
++        if (!transcriptPath)
++            return null;
++        fd = fsSync.openSync(transcriptPath, 'r');
++        const size = fsSync.fstatSync(fd).size;
++        if (size <= 0 || size > NATIVE_TRANSCRIPT_MAX_BYTES)
++            return null;
++        const buffer = Buffer.allocUnsafe(Math.min(size, NATIVE_TRANSCRIPT_CHUNK_BYTES));
++        const decoder = new StringDecoder('utf8');
++        const steps = [];
++        let carry = '';
++        let offset = 0;
++        while (offset < size) {
++            const toRead = Math.min(buffer.length, size - offset);
++            const bytesRead = fsSync.readSync(fd, buffer, 0, toRead, offset);
++            if (bytesRead <= 0)
++                break;
++            offset += bytesRead;
++            const chunk = carry + decoder.write(buffer.subarray(0, bytesRead));
++            const lines = chunk.split('\n');
++            carry = lines.pop() ?? '';
++            for (const line of lines) {
++                if (!line.includes('"USER_INPUT"'))
++                    continue;
++                try {
++                    const entry = JSON.parse(line);
++                    if (entry?.type === 'USER_INPUT' && Number.isSafeInteger(entry.step_index) && entry.step_index >= 0) {
++                        steps.push(entry.step_index);
++                    }
++                }
++                catch {
++                    return null;
++                }
++            }
++        }
++        carry += decoder.end();
++        if (carry.includes('"USER_INPUT"')) {
++            try {
++                const entry = JSON.parse(carry);
++                if (entry?.type === 'USER_INPUT' && Number.isSafeInteger(entry.step_index) && entry.step_index >= 0) {
++                    steps.push(entry.step_index);
++                }
++            }
++            catch {
++                // Ignore trailing partial line while agy is appending.
++            }
++        }
++        return steps;
++    }
++    catch {
++        return null;
++    }
++    finally {
++        if (fd !== undefined) {
++            try {
++                fsSync.closeSync(fd);
++            }
++            catch {
++                // Ignore close error on read-only descriptor.
++            }
++        }
++    }
++}
++function readNativeUserStep(nativeId) {
++    if (!nativeId || typeof nativeId !== 'string')
++        return null;
++    const transcriptSteps = readTranscriptUserSteps(nativeId);
++    const transcriptStep = transcriptSteps && transcriptSteps.length > 0
++        ? transcriptSteps[transcriptSteps.length - 1]
++        : null;
++    let summaryStep = null;
++    let db;
++    try {
++        db = new Database(getAntigravitySummariesDbPath(), { readonly: true, fileMustExist: true, timeout: 500 });
++        const row = db.prepare(
++            'SELECT last_user_input_step_index FROM conversation_summaries WHERE conversation_id = ? LIMIT 1',
++        ).get(nativeId);
++        const step = row?.last_user_input_step_index;
++        if (Number.isSafeInteger(step) && step >= 0) {
++            summaryStep = step;
++        }
++    }
++    catch {
++        summaryStep = null;
++    }
++    finally {
++        db?.close();
++    }
++    if (transcriptStep !== null && summaryStep !== null)
++        return Math.max(transcriptStep, summaryStep);
++    return transcriptStep ?? summaryStep;
++}
++function verifyStrictResumeHead(strict, sessionId, permissionMode) {
++    if (!verifyAntigravityStrictProvenance(sessionId, strict, permissionMode)) {
++        throw new Error('Strict Antigravity resume provenance changed');
++    }
++    const transcriptSteps = readTranscriptUserSteps(strict.nativeId);
+     const db = new Database(getAntigravitySummariesDbPath(), { readonly: true, fileMustExist: true, timeout: 500 });
+     try {
+         const rows = db.prepare(
+@@ -37,8 +276,16 @@
+             + 'FROM conversation_summaries WHERE conversation_id = ? LIMIT 2',
+         ).all(strict.nativeId);
+         const row = rows[0];
++        const summaryStep = row?.last_user_input_step_index === -1
++            && Array.isArray(transcriptSteps)
++            && transcriptSteps.length === 1
++            && transcriptSteps[0] === 0
++            ? 0
++            : row?.last_user_input_step_index;
++        const transcriptMatches = transcriptSteps === null
++            || (transcriptSteps.length > 0 && transcriptSteps[transcriptSteps.length - 1] === strict.nativeStep);
+         if (rows.length !== 1 || parseAntigravityWorkspacePath(row.workspace_uris) !== strict.projectPath
+-            || row.last_user_input_step_index !== strict.nativeStep
++            || summaryStep !== strict.nativeStep || !transcriptMatches
+             || row.not_fully_idle !== 0 || row.killed !== 0 || row.app_data_dir !== 'antigravity-cli') {
+             throw new Error('Strict Antigravity resume native head changed');
+         }
+@@ -1409,6 +1656,8 @@
+         let finishAgentTails;
+         let stopAbortedOutput;
+         let cleanupApprovalNotes;
++        let syncTurnProvenance;
++        let provenanceProbeTimer;
+         let capturedSessionId = sessionId ?? null;
+         const finishAborted = async () => {
+             clearWatchdog();
+@@ -1429,20 +1678,35 @@
+             return { sessionId: capturedSessionId, success: true, aborted: true };
+         };
+         try {
++            const strictResume = readObjectRecord(options.strictAntigravityResume);
++            if (strictResume && !verifyAntigravityStrictProvenance(sessionId, strictResume, permissionMode)) {
++                throw new Error('Strict Antigravity resume provenance rejected');
++            }
+             const handle = await manager.acquire(sessionKey, {
+                 cwd,
+                 resumeProviderSessionId: providerSessionId,
+                 skipPermissions: permissionMode === 'bypassPermissions',
+                 // A scheduler or Agent API run can inherit bypass as its default.
+-                // Only the chat WebSocket that submitted this turn can opt out.
+-                interactiveUnrestricted: options.permissionMode === 'bypassPermissions'
++                // Interactive WebSocket turns opt in directly; strict resume uses
++                // independent server-recorded turn provenance instead.
++                interactiveUnrestricted: !strictResume
++                    && options.permissionMode === 'bypassPermissions'
+                     && connectedClients.has(writer.options?.connection),
++                strictResume: Boolean(strictResume),
++                strictVerifiedUnrestricted: Boolean(
++                    strictResume
++                        && permissionMode === 'bypassPermissions'
++                        && verifyAntigravityStrictProvenance(sessionId, strictResume, 'bypassPermissions'),
++                ),
+             });
+             release = () => manager.release(sessionKey, handle);
+             capturedSessionId = handle.sessionId;
+-            const strictResume = options.strictAntigravityResume;
+             if (strictResume && (providerSessionId !== strictResume.nativeId || handle.sessionId !== strictResume.nativeId
+-                || cwd !== strictResume.projectPath || permissionMode === 'bypassPermissions')) {
++                || cwd !== strictResume.projectPath
++                || !['default', 'acceptEdits', 'plan', 'bypassPermissions'].includes(permissionMode)
++                || (strictResume.permissionMode !== undefined && strictResume.permissionMode !== permissionMode)
++                || (permissionMode === 'bypassPermissions' && strictResume.permissionMode !== 'bypassPermissions')
++                || Boolean(handle.skipPermissions) !== (permissionMode === 'bypassPermissions'))) {
+                 throw new Error('Strict Antigravity resume native target changed');
+             }
+             // agy's session/load replays the whole conversation history as live
+@@ -2402,6 +2666,7 @@
+                 if (params?.sessionId !== handle.sessionId)
+                     return;
+                 touchWatchdog();
++                syncTurnProvenance?.();
+                 const update = readObjectRecord(params.update);
+                 const updateKind = readOptionalString(update?.sessionUpdate);
+                 const toolCallId = readOptionalString(update?.toolCallId);
+@@ -2715,9 +2980,37 @@
+             await seedBoundSpawnIds();
+             cancellation.signal.throwIfAborted();
+             if (strictResume)
+-                verifyStrictResumeHead(strictResume);
++                verifyStrictResumeHead(strictResume, sessionId, permissionMode);
++            const prePromptNativeStep = sessionId ? readNativeUserStep(handle.sessionId) : null;
++            let recordedProvenanceStep = null;
++            syncTurnProvenance = () => {
++                if (!sessionId || !hasConnection())
++                    return;
++                const currentStep = readNativeUserStep(handle.sessionId);
++                if (currentStep === null)
++                    return;
++                if (prePromptNativeStep !== null && currentStep <= prePromptNativeStep)
++                    return;
++                if (recordedProvenanceStep === currentStep)
++                    return;
++                recordedProvenanceStep = currentStep;
++                recordAntigravityTurnProvenance({
++                    sessionId,
++                    nativeId: handle.sessionId,
++                    projectPath: cwd,
++                    nativeStep: currentStep,
++                    nativeModel: handle.currentModelId,
++                    permissionMode,
++                    skipPermissions: Boolean(handle.skipPermissions),
++                });
++            };
+             turnLoopActive = true;
+             let promptPromise = sendPrompt(promptWithAttachments);
++            provenanceProbeTimer = setTimeout(() => {
++                provenanceProbeTimer = undefined;
++                syncTurnProvenance?.();
++            }, 250);
++            provenanceProbeTimer.unref?.();
+             const awaitTurnEnd = () => Promise.race([
+                 promptPromise.then((result) => ({ ended: 'response', result })),
+                 handle.client.whenExit().then((info) => ({ ended: 'exit', info })),
+@@ -3140,6 +3433,8 @@
+             throw error instanceof Error ? error : new Error(failure);
+         }
+         finally {
++            clearTimeout(provenanceProbeTimer);
++            syncTurnProvenance?.();
+             cleanupApprovalNotes?.(cancellation.signal.aborted ? 'cancelled' : 'ended');
+             settled = true;
+             clearWatchdog();

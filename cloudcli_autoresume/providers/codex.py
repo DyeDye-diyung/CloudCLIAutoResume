@@ -362,9 +362,26 @@ def _positive_int(value: object, maximum: int) -> int | None:
     return value if type(value) is int and 0 < value <= maximum else None
 
 
+def _is_empty_auxiliary_rpc_bucket(bucket: dict, primary_plan: object) -> bool:
+    """True only for an explicit null-window RPC bucket carrying no independent constraints."""
+    plan = bucket.get("planType")
+    return (
+        ("primary" in bucket or "secondary" in bucket)
+        and bucket.get("primary") is None
+        and bucket.get("secondary") is None
+        and bucket.get("rateLimitReachedType") is None
+        and bucket.get("spendControlReached") in (None, False)
+        and bucket.get("individualLimit") is None
+        and (plan is None or primary_plan is None or plan == primary_plan)
+    )
+
+
 def _normalize_windows(response: dict) -> tuple[tuple[QuotaWindow, ...], bool]:
     buckets = {}
     invalid = False
+    primary = response.get("rateLimits")
+    primary_plan = primary.get("planType") if isinstance(primary, dict) else None
+    primary_id = _bucket_id(primary.get("limitId")) if isinstance(primary, dict) else None
     multi = response.get("rateLimitsByLimitId")
     if isinstance(multi, dict):
         for key, item in multi.items():
@@ -374,13 +391,13 @@ def _normalize_windows(response: dict) -> tuple[tuple[QuotaWindow, ...], bool]:
             if item.get("limitId") not in (None, key):
                 invalid = True
                 continue
+            if key != primary_id and _is_empty_auxiliary_rpc_bucket(item, primary_plan):
+                continue
             buckets[key] = item
     elif multi is not None:
         invalid = True
 
-    primary = response.get("rateLimits")
     if isinstance(primary, dict):
-        primary_id = _bucket_id(primary.get("limitId"))
         if primary_id is None:
             invalid = True
         elif primary_id not in buckets:
@@ -669,13 +686,25 @@ class CodexAdapter:
         if "sandbox_policy" in effective:
             native_sandbox = _as_object(effective["sandbox_policy"])
             profile = _as_object(effective.get("permission_profile"))
-            matches = (
-                native_sandbox.get("type") == sandbox
-                and effective.get("approval_policy") == approval
-                and profile.get("kind", profile.get("type")) == "managed"
-                and isinstance(effective.get("file_system_sandbox_policy"), dict)
-                and effective.get("approvals_reviewer") == "user"
-            )
+            profile_kind = profile.get("kind", profile.get("type"))
+            if session.permission_mode == "bypassPermissions":
+                matches = (
+                    native_sandbox == {"type": "danger-full-access"}
+                    and effective.get("approval_policy") == approval
+                    and effective.get("approvals_reviewer") == "user"
+                    and (
+                        (profile == {"type": "disabled"} and effective.get("file_system_sandbox_policy") is None)
+                        or (profile_kind == "managed" and isinstance(effective.get("file_system_sandbox_policy"), dict))
+                    )
+                )
+            else:
+                matches = (
+                    native_sandbox.get("type") == sandbox
+                    and effective.get("approval_policy") == approval
+                    and profile_kind == "managed"
+                    and isinstance(effective.get("file_system_sandbox_policy"), dict)
+                    and effective.get("approvals_reviewer") == "user"
+                )
         else:
             matches = effective == {"sandbox_mode": sandbox, "approval_policy": approval}
         if not matches:

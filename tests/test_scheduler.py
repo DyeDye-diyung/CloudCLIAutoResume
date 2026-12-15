@@ -446,6 +446,104 @@ class SchedulerTests(unittest.TestCase):
         snapshot = next(iter(self.store.read()["snapshots"].values()))
         self.assertEqual(snapshot["windows"][1]["resets_at"], old_reset + 61)
 
+    def test_codex_bypass_and_dec7_modes_survive_restart_disconnect_and_block_downgrade(self):
+        scope = AccountScope("codex", "local-acct", "chatgpt")
+        self.windows = (
+            QuotaWindow("codex", "primary", "five_hour", 300, 100, resets_at=self.now + 30),
+            QuotaWindow("codex", "secondary", "weekly", 10080, 40, resets_at=self.now + 7200),
+        )
+        codex_adapter = CodexAdapter(probe=lambda _: QuotaSnapshot("codex", scope, self.now, "available", self.windows))
+        self.scheduler = Scheduler(
+            StateStore(self.directory), self.config, {"codex": codex_adapter}, self.current.get, lambda: self.now,
+        )
+        bypass_opts = {
+            "sandbox_policy": {"type": "danger-full-access"},
+            "approval_policy": "never",
+            "approvals_reviewer": "user",
+            "permission_profile": {"type": "disabled"},
+            "file_system_sandbox_policy": None,
+            "collaboration_mode": "default",
+            "realtime_active": False,
+            "cyber_access_program": "standard",
+            "disabled_plugin_ids": [],
+        }
+        ev = self.event(1, 1, scope)
+        bypass_session = replace(
+            ev.session, model="gpt-6.2-sol", effort="xhigh",
+            permission_mode="bypassPermissions", effective_options=bypass_opts,
+        )
+        self.current[bypass_session.app_id] = bypass_session
+        self.record(replace(
+            ev, session=bypass_session, error_code="usageLimitExceeded",
+            bucket_ids=("codex",), retry_at=self.now + 30,
+        ))
+        self.assertEqual(self.tasks()[0]["status"], "waiting_quota")
+        initial_notices = []
+        deliver_due(self.store, initial_notices.append, self.now, 2, 10, "Asia/Shanghai")
+        self.assertEqual(len(initial_notices), 1)
+        self.assertIn("当前阶段：额度中断｜已进入等待队列", initial_notices[0])
+
+        # Restart sidecar while still waiting.
+        self.now += 15
+        self.scheduler = Scheduler(
+            StateStore(self.directory), self.config, {"codex": codex_adapter}, self.current.get, lambda: self.now,
+        )
+        self.scheduler.tick()
+        self.assertEqual(self.tasks()[0]["status"], "waiting_quota")
+
+        # Both windows recover -> ready + quota_recovered notice queued.
+        self.now += 20
+        self.windows = (
+            QuotaWindow("codex", "primary", "five_hour", 300, 0, resets_at=self.now + 18000),
+            QuotaWindow("codex", "secondary", "weekly", 10080, 40, resets_at=self.now + 6950),
+        )
+        self.scheduler.tick()
+        task = self.tasks()[0]
+        self.assertEqual(task["status"], "ready")
+        outbox = self.store.read()["notification_outbox"][task["group_id"]]["pending"]["kinds"]
+        self.assertIn("quota_recovered", outbox)
+
+        # Disconnect after send (`ambiguous`) never double-sends across restart and confirms once native work begins.
+        send_calls = []
+        def disconnected_send(sess, msg):
+            send_calls.append((sess.permission_mode, msg))
+            raise ConnectionError("socket dropped after send")
+
+        req_id = self.scheduler.dispatch_next(lambda _: True, disconnected_send)
+        self.assertIsNotNone(req_id)
+        self.assertEqual(len(send_calls), 1)
+        self.assertEqual(send_calls[0][0], "bypassPermissions")
+        self.assertEqual(self.tasks()[0]["status"], "dispatching")
+
+        # Restart after ambiguous disconnect: dispatch_next must NOT send a second time!
+        self.scheduler = Scheduler(
+            StateStore(self.directory), self.config, {"codex": codex_adapter}, self.current.get, lambda: self.now,
+        )
+        self.assertIsNone(self.scheduler.dispatch_next(lambda _: True, disconnected_send))
+        self.assertEqual(len(send_calls), 1)
+        self.scheduler.confirm_dispatches(lambda orig, claimed_at, _msg: claimed_at + 0.5 if orig.permission_mode == "bypassPermissions" else "mismatch")
+        self.assertEqual(self.tasks()[0]["status"], "resumed")
+        self.assertEqual(self.tasks()[0]["reason"], "native_run_confirmed")
+
+        # Second session: revoking bypassPermissions during waiting moves to needs_attention without downgrading.
+        ev2 = self.event(2, 1, scope)
+        bypass_session_2 = replace(
+            ev2.session, model="gpt-6.2-sol", effort="xhigh",
+            permission_mode="bypassPermissions", effective_options=bypass_opts,
+        )
+        self.current[bypass_session_2.app_id] = bypass_session_2
+        self.record(replace(
+            ev2, session=bypass_session_2, error_code="usageLimitExceeded",
+            bucket_ids=("codex",), retry_at=self.now + 20,
+        ))
+        self.current[bypass_session_2.app_id] = replace(bypass_session_2, permission_mode="acceptEdits")
+        self.now += 25
+        self.scheduler.tick()
+        task2 = next(t for t in self.tasks() if t["session"]["app_id"] == bypass_session_2.app_id)
+        self.assertEqual(task2["status"], "needs_attention")
+        self.assertEqual(task2["reason"], "original_permission_mode_changed")
+        self.assertEqual(task2["failure_stage"], "resume_failed")
+
 
 class ConfigTests(unittest.TestCase):
     def test_rejects_live_and_secret_config_and_accepts_example(self):
