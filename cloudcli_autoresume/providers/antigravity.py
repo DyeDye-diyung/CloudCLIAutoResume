@@ -41,6 +41,7 @@ EVIDENCE_GAPS = (
 _VERSION = re.compile(r"[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}")
 _BUCKET = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
 _MODEL_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}")
+_MACHINE_REASON = re.compile(r"^[A-Z][A-Z0-9_]{2,63}$")
 _NATIVE_MAX_BYTES = 64 * 1024 * 1024
 _DURATIONS = {"5h": 300, "weekly": 10080}
 _METER_PREFIXES = {"gemini": ("gemini-",), "3p": ("claude-", "gpt-")}
@@ -168,10 +169,12 @@ class ForkRuntime:
                 and type(health.get(STRICT_UNRESTRICTED_CAPABILITY)) is int
                 and health[STRICT_UNRESTRICTED_CAPABILITY] == 1
             )
-            details["structured_quota"] = (
-                type(health.get(STRUCTURED_QUOTA_CAPABILITY)) is int
-                and health[STRUCTURED_QUOTA_CAPABILITY] == 1
+            quota_cap = health.get(STRUCTURED_QUOTA_CAPABILITY)
+            structured_quota_version = (
+                quota_cap if type(quota_cap) is int and quota_cap in {1, 2} else 0
             )
+            details["structured_quota"] = structured_quota_version >= 1
+            details["structured_quota_version"] = structured_quota_version
             try:
                 fork_generation = [_file_version(app / "package.json"),
                                    *(_file_version(entry.parent / name) for name in _FORK_MODULES)]
@@ -297,80 +300,124 @@ def _iter_proto_fields(buffer):
             raise ValueError("unsupported protobuf wire type")
 
 
-def _classify_cortex_error_details(details_bytes):
-    user_message = ""
-    details_code = ""
-    rpc_details = []
-    for field_no, wire, value in _iter_proto_fields(details_bytes):
-        if wire != 2:
+def _classify_machine_reason(token: str) -> str:
+    if token == "QUOTA_EXHAUSTED":
+        return "quota"
+    if token in {"INSUFFICIENT_G1_CREDITS_BALANCE", "PREPAID_BALANCE_EXHAUSTED"}:
+        return "credits"
+    return "other"
+
+
+def _collect_rpc_detail_categories(items, categories: set[str]) -> None:
+    for item in items:
+        if not isinstance(item, dict):
+            categories.add("invalid")
             continue
-        if field_no == 1:
-            user_message = bytes(value).decode("utf-8", "replace").strip()
-        elif field_no == 5:
-            details_code = bytes(value).decode("utf-8", "replace").strip()
-        elif field_no == 10:
-            rpc_details.append(bytes(value).decode("utf-8", "replace").strip())
+        type_url = item.get("@type")
+        if not isinstance(type_url, str) or not type_url.strip():
+            categories.add("invalid")
+            continue
+        if not type_url.strip().endswith("/google.rpc.ErrorInfo"):
+            continue
+        reason = item.get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            categories.add("invalid")
+            continue
+        token = reason.strip()
+        if not _MACHINE_REASON.fullmatch(token):
+            categories.add("invalid")
+            continue
+        categories.add(_classify_machine_reason(token))
+
+
+def _classify_cortex_error_details(details_bytes):
+    is_benign = False
+    http_codes: set[int] = set()
+    details_values: list[str] = []
+    rpc_details: list[str] = []
+    for field_no, wire, value in _iter_proto_fields(details_bytes):
+        if wire == 0:
+            if field_no == 4 and bool(value):
+                is_benign = True
+            elif field_no == 7 and int(value) > 0:
+                http_codes.add(int(value))
+        elif wire == 2:
+            if field_no == 5:
+                text = bytes(value).decode("utf-8", "replace").strip()
+                if text:
+                    details_values.append(text)
+            elif field_no == 10:
+                rpc_details.append(bytes(value).decode("utf-8", "replace").strip())
+    if is_benign:
+        return "non_quota_error"
+    categories: set[str] = set()
     for raw_item in rpc_details:
+        if not raw_item:
+            categories.add("invalid")
+            continue
         try:
             parsed = json.loads(raw_item)
         except (ValueError, RecursionError):
+            categories.add("invalid")
             continue
-        if not isinstance(parsed, dict):
-            continue
-        type_url = parsed.get("@type")
-        if not isinstance(type_url, str) or not type_url.endswith("/google.rpc.ErrorInfo"):
-            continue
-        reason = parsed.get("reason")
-        if isinstance(reason, str) and reason.strip():
-            normalized = reason.strip()
-            if normalized == "QUOTA_EXHAUSTED":
-                return STRUCTURED_QUOTA_ERROR_CODE
-            if normalized in {"INSUFFICIENT_G1_CREDITS_BALANCE", "PREPAID_BALANCE_EXHAUSTED"}:
-                return STRUCTURED_CREDITS_ERROR_CODE
-            return "non_quota_error"
-    upper_details = details_code.upper()
-    if upper_details == "QUOTA_EXHAUSTED":
+        _collect_rpc_detail_categories([parsed], categories)
+    for detail_val in details_values:
+        if _MACHINE_REASON.fullmatch(detail_val):
+            if detail_val != "RESOURCE_EXHAUSTED":
+                categories.add(_classify_machine_reason(detail_val))
+        elif detail_val.startswith("{"):
+            try:
+                parsed_detail = json.loads(detail_val)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(parsed_detail, dict):
+                err_obj = (
+                    parsed_detail.get("error")
+                    if isinstance(parsed_detail.get("error"), dict)
+                    else parsed_detail
+                )
+                nested_details = err_obj.get("details")
+                if isinstance(nested_details, list):
+                    _collect_rpc_detail_categories(nested_details, categories)
+    if "quota" in categories and http_codes and not http_codes <= {8, 429}:
+        categories.add("http_status_conflict")
+    if not categories:
+        return "machine_code_missing"
+    if len(categories) > 1 or "invalid" in categories or "http_status_conflict" in categories:
+        return "conflicting_error_codes"
+    if categories == {"quota"}:
         return STRUCTURED_QUOTA_ERROR_CODE
-    if upper_details in {"INSUFFICIENT_G1_CREDITS_BALANCE", "PREPAID_BALANCE_EXHAUSTED"}:
-        return STRUCTURED_CREDITS_ERROR_CODE
-    if upper_details in {"RATE_LIMIT_EXCEEDED", "MODEL_CAPACITY_EXHAUSTED", "VALIDATION_REQUIRED"}:
-        return "non_quota_error"
-    if (
-        user_message == "You have exhausted your quota on this model."
-        or user_message.startswith("You have exhausted your quota on this model. ")
-    ):
-        return STRUCTURED_QUOTA_ERROR_CODE
-    if (
-        user_message == "Your AI credits balance is too low to continue."
-        or user_message.startswith("Your organization is out of prepaid AI credits.")
-    ):
+    if categories == {"credits"}:
         return STRUCTURED_CREDITS_ERROR_CODE
     return "non_quota_error"
 
 
 def _classify_cortex_error_step(payload):
     if not isinstance(payload, (bytes, bytearray, memoryview)):
-        raise ValueError("expected binary step payload")
-    raw = memoryview(payload)
-    error_message_bytes = None
-    for field_no, wire, value in _iter_proto_fields(raw):
-        if field_no == 24 and wire == 2:
-            error_message_bytes = value
-    if error_message_bytes is None:
-        return False, None
-    details_bytes = None
-    should_show_model = False
-    should_show_user = False
-    for field_no, wire, value in _iter_proto_fields(error_message_bytes):
-        if field_no == 3 and wire == 2:
-            details_bytes = value
-        elif field_no == 4 and wire == 0:
-            should_show_model = bool(value)
-        elif field_no == 5 and wire == 0:
-            should_show_user = bool(value)
-    if not should_show_user or should_show_model or details_bytes is None:
-        return False, None
-    return True, _classify_cortex_error_details(details_bytes)
+        return True, "turn_error_step_unverified"
+    try:
+        raw = memoryview(payload)
+        error_message_bytes = None
+        for field_no, wire, value in _iter_proto_fields(raw):
+            if field_no == 24 and wire == 2:
+                error_message_bytes = value
+        if error_message_bytes is None:
+            return False, None
+        details_bytes = None
+        should_show_model = False
+        should_show_user = False
+        for field_no, wire, value in _iter_proto_fields(error_message_bytes):
+            if field_no == 3 and wire == 2:
+                details_bytes = value
+            elif field_no == 4 and wire == 0:
+                should_show_model = bool(value)
+            elif field_no == 5 and wire == 0:
+                should_show_user = bool(value)
+        if not should_show_user or should_show_model or details_bytes is None:
+            return False, None
+        return True, _classify_cortex_error_details(details_bytes)
+    except ValueError:
+        return True, "turn_error_step_unverified"
 
 
 def classify_native_turn_error(root, provider_id, user_step):
@@ -406,24 +453,23 @@ def classify_native_turn_error(root, provider_id, user_step):
             ).fetchall()
         if len(rows) >= 4096:
             return "turn_error_step_unverified"
-        saw_terminal = False
-        terminal_code = None
+        terminal_codes: set[str] = set()
         for _, step_type, step_format, step_payload in rows:
             if step_type == 14:
                 return "superseded_by_newer_turn"
             if step_type == 15:
-                saw_terminal = False
-                terminal_code = None
+                terminal_codes.clear()
             elif step_type == 17:
                 if step_format != 0:
                     return "turn_error_step_unverified"
                 is_terminal, code = _classify_cortex_error_step(step_payload)
                 if is_terminal:
-                    saw_terminal = True
-                    terminal_code = code
-        if not saw_terminal:
+                    terminal_codes.add(code or "non_quota_error")
+        if not terminal_codes:
             return "turn_error_step_missing"
-        return terminal_code or "non_quota_error"
+        if len(terminal_codes) > 1:
+            return "conflicting_error_codes"
+        return next(iter(terminal_codes))
     except (AttributeError, TypeError, OSError, ValueError, sqlite3.Error):
         return "native_conversation_db_unavailable"
 
@@ -882,7 +928,18 @@ class AntigravityAdapter:
                 STRUCTURED_CREDITS_ERROR_CODE, event.bucket_ids, source="structured_auto", confirmed=True, resumable=False,
             )
         if event.kind in {"failed", "observed"}:
-            return Interruption(EVIDENCE_GAPS[0], source="cloudcli_observation", resumable=False)
+            diagnostic_code = (
+                event.error_code
+                if event.error_code in {
+                    "antigravity_machine_code_missing",
+                    "antigravity_conflicting_error_codes",
+                    "antigravity_non_quota_error",
+                    "antigravity_terminal_code_mismatch",
+                    "antigravity_turn_superseded",
+                }
+                else EVIDENCE_GAPS[0]
+            )
+            return Interruption(diagnostic_code, source="cloudcli_observation", resumable=False)
         return None
 
     def validate_resume(self, session):
@@ -950,6 +1007,9 @@ def _session_evidence(client, runtime, session):
     step = result["native_user_step"]
     if step is not None and result["native_active"] is False:
         result["native_model"] = _native_model(runtime.native_root, session.provider_id, step)
+        result["native_turn_error"] = classify_native_turn_error(
+            runtime.native_root, session.provider_id, step,
+        )
     return result
 
 

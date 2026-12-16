@@ -42,9 +42,9 @@ cloudcli_autoresume/
 
 ## Antigravity fork
 
-单实例侧车可同时观察独立的 fork。fork 自己持有 JWT、HTTP/WS、游标和子状态目录。生产观察器是共享 Codex 会话的唯一恢复来源。fork 的运行列表提供运行 ID（补丁版同时提供短时保留的近期完成运行摘要供侧车按 `expectedRunId` 精确重放基线之后的快速失败轮次），订阅同时核对该 ID、流代际与连续水位。侧车仅针对精确映射的 Antigravity 会话只读读取 agy 原生摘要索引、结构化 `conversations/<nativeId>.db` `steps` 错误元数据及用于模型和后继核对的紧凑 `transcript.jsonl`。
+单实例侧车可同时观察独立的 fork。fork 自己持有 JWT、HTTP/WS、游标和子状态目录。生产观察器是共享 Codex 会话的唯一恢复来源。fork 的运行列表提供运行 ID（补丁版同时提供短时保留的近期完成运行摘要供侧车按 `expectedRunId` 精确重放基线之后的快速失败轮次，支持有界跨轮询补收、断线按连续水位重连及重启去重），订阅同时核对该 ID、流代际与连续水位。侧车仅针对精确映射的 Antigravity 会话只读读取 agy 原生摘要索引、结构化 `conversations/<nativeId>.db` `steps` 错误元数据及用于模型和后继核对的紧凑 `transcript.jsonl`。
 
-fork 后端使用正式 agy 获取只读额度，并按模型组（`gemini`、`3p`）独立核验双窗口与重置时间。额度请求在观察线程之外运行，实例变化会废弃仍在途的旧快照。Antigravity 使用独立实例内的模型组作为计量范围。人工用精确 app ID 和原生用户步号标记额度中断（或在开启 `structured_auto`、fork 暴露 `antigravityStructuredQuota: 1`、侧车独立交叉核验原生 `CortexStepErrorMessage` 为 `QUOTA_EXHAUSTED` 且对应模型组存在阻塞窗口时自动入队；不可自动重置的付费积分耗尽直接转入人工处理）后，侧车按所属模型组的五小时及周窗口复查并调度。普通失败与瞬时流量 429 继续观察。
+fork 后端使用正式 agy 获取只读额度，并按模型组（`gemini`、`3p`）独立核验双窗口与重置时间。额度请求在观察线程之外运行，实例变化会废弃仍在途的旧快照。Antigravity 使用独立实例内的模型组作为计量范围。人工用精确 app ID 和原生用户步号标记额度中断（或在开启 `structured_auto`、fork 暴露 `antigravityStructuredQuota`、fork 与侧车统一按无序集合交叉核验同轮原生 `CortexStepErrorMessage` 机器码一致为 `QUOTA_EXHAUSTED` 且对应模型组存在阻塞窗口时自动入队；不可自动重置的付费积分耗尽转人工处理；仅错误文案、冲突机器码或 WS 与原生不一致均拒绝自动入队并保留人工标记兜底）后，侧车按所属模型组的五小时及周窗口复查并调度。普通失败与瞬时流量 429 继续观察。
 
 严格续聊沿用 fork 的 JWT WebSocket 和运行预留。fork 在服务端 SQLite 中记录每轮 ACP 实际执行的最小非敏感权限溯源（会话、原生步号、模型、权限模式、是否跳过权限及撤销标记），在发出 ACP prompt 前核对原生会话、当前用户步号、空闲状态、服务端权限溯源并等待确切模型和模式设置成功；无限制续跑通过独立的服务端严格溯源校验授权，不伪装交互连接，不放宽 HTTP Agent API 或定时任务。侧车先落盘单次发送意图，分开验证 fork 接纳、原生新轮次模型与新轮次实际执行权限。断线后只对账。直接在另一个入口操作同一原生会话仍有竞争窗口。
 

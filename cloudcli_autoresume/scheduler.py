@@ -111,16 +111,51 @@ class Scheduler:
         duplicate = next(
             (item for item in matches if self._same_failure(item, event)), None,
         )
+        if (
+            duplicate is None
+            and limit.confirmed
+            and limit.source == "operator_attested"
+        ):
+            duplicate = next(
+                (
+                    item
+                    for item in reversed(matches)
+                    if item["status"] == "observed"
+                    and item.get("turn_id") is None
+                    and item.get("dispatch") is None
+                    and item.get("resumed_at") is None
+                    and (item.get("interruption") or {}).get("source") != "operator_attested"
+                ),
+                None,
+            )
         diagnostic_upgrade = (
             duplicate is not None
             and duplicate["status"] == "observed"
             and duplicate.get("reason") in {None, "unknown", "unknown_failure"}
             and limit.kind not in {"unknown", "unknown_failure"}
         )
-        if duplicate is not None and (duplicate["status"] != "observed" or (not limit.confirmed and not diagnostic_upgrade)):
+        operator_override = (
+            duplicate is not None
+            and limit.confirmed
+            and limit.source == "operator_attested"
+            and duplicate.get("dispatch") is None
+            and duplicate.get("resumed_at") is None
+            and (duplicate.get("interruption") or {}).get("source") != "operator_attested"
+            and (
+                duplicate["status"] == "observed"
+                or (
+                    duplicate["status"] == "needs_attention"
+                    and duplicate.get("failure_stage") == "pre_queue"
+                )
+            )
+        )
+        if duplicate is not None and not operator_override and (
+            duplicate["status"] != "observed" or (not limit.confirmed and not diagnostic_upgrade)
+        ):
             return
         candidate_session = replace(session, latest_turn_id=event.turn_id, latest_status=event.kind)
         can_wait, reason = self._can_wait(adapter, event, limit, candidate_session)
+        old_group_id = None
         if duplicate is None:
             task_id = uuid4().hex
             task = {
@@ -130,6 +165,14 @@ class Scheduler:
             state["tasks"][task_id] = task
         else:
             task = duplicate
+            if can_wait:
+                old_group_id = task.get("group_id") if operator_override else None
+                if operator_override:
+                    task["group_id"] = None
+                    task["retry_count"] = 0
+                    task.pop("blocking_windows", None)
+                task.pop("failure_stage", None)
+                task["closed_at"] = None
         task.update(
             session=asdict(candidate_session), run_id=event.run_id, turn_id=event.turn_id,
             interruption=asdict(limit), status="waiting_quota" if can_wait else "observed",
@@ -142,6 +185,26 @@ class Scheduler:
             task["next_check_at"] = min(max(now, reset_check), now + self.config.waiting_quota_interval,
                                         task["retry_deadline_at"])
             self._attach_group(state, task, now)
+            if old_group_id and old_group_id != task.get("group_id"):
+                remaining_old = [
+                    other for other in state["tasks"].values() if other.get("group_id") == old_group_id
+                ]
+                if not remaining_old:
+                    outbox = state["notification_outbox"].get(old_group_id)
+                    if outbox and not outbox.get("delivery"):
+                        state["notification_outbox"].pop(old_group_id, None)
+                        state["quota_groups"].pop(old_group_id, None)
+                    elif outbox:
+                        outbox["pending"] = None
+            elif old_group_id:
+                has_attention = any(
+                    other.get("group_id") == old_group_id and other.get("status") == "needs_attention"
+                    for other in state["tasks"].values()
+                )
+                if not has_attention:
+                    pending = (state["notification_outbox"].get(old_group_id) or {}).get("pending")
+                    if isinstance(pending, dict) and isinstance(pending.get("kinds"), list):
+                        pending["kinds"] = [k for k in pending["kinds"] if k != "needs_attention"]
         elif (self.manual_review and self.manual_review(session) and limit.confirmed
               and (limit.resumable or limit.kind in {"credits_exhausted", "antigravity_credits_exhausted"})
               and event.turn_id and event.run_id and event.coverage_complete):

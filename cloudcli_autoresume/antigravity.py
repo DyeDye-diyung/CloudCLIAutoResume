@@ -139,6 +139,12 @@ def _runtime_diagnostic(
     )
     strict_unrestricted_ready = bool(strict_ready and facts.get("strict_unrestricted_resume"))
     structured_quota_ready = bool(strict_ready and facts.get("structured_quota"))
+    raw_quota_ver = facts.get("structured_quota_version")
+    structured_quota_version = (
+        raw_quota_ver
+        if structured_quota_ready and type(raw_quota_ver) is int and raw_quota_ver > 0
+        else (1 if structured_quota_ready else 0)
+    )
     tasks = list(state.get("tasks", {}).values())
     marked_waiting = sum(task.get("status") in {"waiting_quota", "ready"} for task in tasks)
     freshness = _diagnostic_freshness(config, marked_waiting=marked_waiting, strict_freshness=strict_freshness)
@@ -183,6 +189,7 @@ def _runtime_diagnostic(
         "strict_resume_ready": strict_ready,
         "strict_unrestricted_ready": strict_unrestricted_ready,
         "structured_quota_ready": structured_quota_ready,
+        "structured_quota_version": structured_quota_version,
         "verified_meters": verified_meters,
         "limited_meters": limited_meters,
         "unverified_meters": meter_diag["unverified_meters"],
@@ -325,6 +332,10 @@ def _annotate(
             )
             expect_credits = event.error_code == STRUCTURED_CREDITS_ERROR_CODE
             is_credits = native_code == STRUCTURED_CREDITS_ERROR_CODE
+            code_mismatch = (
+                native_code in {STRUCTURED_QUOTA_ERROR_CODE, STRUCTURED_CREDITS_ERROR_CODE}
+                and native_code != event.error_code
+            )
 
             def _compute_retry(scoped_snap):
                 if scoped_snap is None or scoped_snap.status != "available":
@@ -340,9 +351,15 @@ def _annotate(
                     default=None,
                 )
 
+            skip_quota_probe = (
+                expect_credits
+                or is_credits
+                or code_mismatch
+                or native_code in {"machine_code_missing", "conflicting_error_codes"}
+            )
             now = adapter.clock()
             if (
-                not (expect_credits or is_credits)
+                not skip_quota_probe
                 and (
                     adapter.snapshot is None
                     or adapter.snapshot.status != "observed"
@@ -353,12 +370,12 @@ def _annotate(
                 adapter.snapshot = adapter.read_quota()
             scoped = (
                 adapter.read_quota(target.scope)
-                if (not (expect_credits or is_credits) and target is not None and target.scope is not None)
+                if (not skip_quota_probe and target is not None and target.scope is not None)
                 else None
             )
             retry_at = _compute_retry(scoped)
             if (
-                not (expect_credits or is_credits)
+                not skip_quota_probe
                 and scoped is not None
                 and scoped.status == "available"
                 and retry_at is None
@@ -388,12 +405,20 @@ def _annotate(
                 failure_reason = "antigravity_native_step_mismatch"
             elif event.native_step is None and bool((facts or {}).get("structured_quota")):
                 failure_reason = "antigravity_native_step_unverified"
+            elif native_code == "machine_code_missing":
+                failure_reason = "antigravity_machine_code_missing"
+            elif native_code == "conflicting_error_codes":
+                failure_reason = "antigravity_conflicting_error_codes"
+            elif code_mismatch:
+                failure_reason = "antigravity_terminal_code_mismatch"
             elif is_credits:
                 failure_reason = STRUCTURED_CREDITS_ERROR_CODE
-            elif expect_credits and native_code != STRUCTURED_CREDITS_ERROR_CODE:
-                failure_reason = f"antigravity_{native_code}"
             elif native_code != STRUCTURED_QUOTA_ERROR_CODE:
-                failure_reason = f"antigravity_{native_code}"
+                failure_reason = (
+                    native_code
+                    if str(native_code).startswith("antigravity_")
+                    else f"antigravity_{native_code}"
+                )
             elif not target.settings_verified:
                 failure_reason = target.settings_reason or EVIDENCE_GAPS[2]
             elif target.permission_mode == "bypassPermissions" and not bool(
@@ -409,7 +434,7 @@ def _annotate(
 
             effective_code = (
                 STRUCTURED_CREDITS_ERROR_CODE
-                if is_credits
+                if (is_credits and expect_credits)
                 else STRUCTURED_QUOTA_ERROR_CODE
             )
             if failure_reason is None:
@@ -438,9 +463,32 @@ def _annotate(
                 )
             continue
         reason = mappings[session.app_id]
+        diag_code = None
+        if (
+            policy == "structured_auto"
+            and client is not None
+            and event.kind == "failed"
+            and event.coverage_complete
+            and event.error_code is None
+            and reason == "matched"
+        ):
+            target = resume_target(client, runtime, session.app_id)
+            target_step = _extract_target_step(target)
+            probe_pid = (target.provider_id if target is not None else None) or session.provider_id
+            if probe_pid and type(target_step) is int:
+                nc = classify_native_turn_error(runtime.native_root, probe_pid, target_step)
+                if nc in {"machine_code_missing", "conflicting_error_codes", "non_quota_error"}:
+                    diag_code = f"antigravity_{nc}"
+                    reason = diag_code
         if reason == "matched":
             reason = EVIDENCE_GAPS[2]
-        events.append(replace(event, session=replace(session, settings_reason=reason)))
+        events.append(
+            replace(
+                event,
+                session=replace(session, settings_reason=reason),
+                error_code=diag_code if diag_code is not None else event.error_code,
+            )
+        )
     batch.discovery["observed_native_mappings"] = dict(Counter(mappings.values()))
     return replace(batch, events=events)
 
@@ -480,6 +528,7 @@ def observe_fork(config, store, once, mode, stop=None):
             scheduler.recover_simulated_claims()
 
             while not stop.is_set():
+                pending_replay = False
                 now = time.monotonic()
                 if now >= next_runtime:
                     facts = runtime.inspect(public)
@@ -491,6 +540,7 @@ def observe_fork(config, store, once, mode, stop=None):
                                 "strict_resume": False,
                                 "strict_unrestricted_resume": False,
                                 "structured_quota": False,
+                                "structured_quota_version": 0,
                             }
                             if change == "fork_restart_required"
                             else facts
@@ -530,6 +580,10 @@ def observe_fork(config, store, once, mode, stop=None):
                     )
                     adapter.interruption_policy = effective_policy
                     batch = client.poll(store.read()["cursors"])
+                    pending_replay = any(
+                        isinstance(row, dict) and row.get("completed_replay")
+                        for row in batch.cursors.get("runs", {}).values()
+                    )
                     strict_live = mode in {"auto", "resume"} and diagnostic["strict_resume_ready"]
                     live = strict_live and diagnostic["auto_ready"]
                     batch.discovery.update(
@@ -607,6 +661,7 @@ def observe_fork(config, store, once, mode, stop=None):
                                 quota_refresh_pending=quota.next_read == 0,
                             )
                 except (CloudCLIError, ConfigError, OSError) as error:
+                    pending_replay = False
                     reason = str(error) if isinstance(error, (CloudCLIError, ConfigError)) else "antigravity_io_unavailable"
                     with store.edit() as state:
                         state["discovery"].pop("account_scope", None)
@@ -627,7 +682,7 @@ def observe_fork(config, store, once, mode, stop=None):
                                 live=live_notice)
                 if once:
                     break
-                stop.wait(config.poll_interval)
+                stop.wait(min(config.poll_interval, 0.25) if pending_replay else config.poll_interval)
     finally:
         public.close()
         if client:
@@ -696,7 +751,20 @@ def mark_interruption(config, store, app_id, step):
                 raise ConfigError("antigravity_instance_or_web_user_changed")
             if baseline is None:
                 record_runtime(state, facts, time.time())
-            if any(task["turn_id"] == event.turn_id for task in state["tasks"].values()):
+            def _blocks_manual_mark(existing):
+                if existing.get("turn_id") != event.turn_id:
+                    return False
+                if (existing.get("interruption") or {}).get("source") == "operator_attested":
+                    return True
+                if existing.get("dispatch") is not None or existing.get("resumed_at") is not None:
+                    return True
+                if existing.get("status") == "observed":
+                    return False
+                if existing.get("status") == "needs_attention" and existing.get("failure_stage") == "pre_queue":
+                    return False
+                return True
+
+            if any(_blocks_manual_mark(task) for task in state["tasks"].values()):
                 raise ConfigError("antigravity_turn_already_marked")
             task = scheduler.record_manual_interruption(state, event)
             if task is None:
@@ -834,6 +902,7 @@ def check_fork(config, store, query_quota, session_id=None, *, startup_wait=None
                 "strict_resume": False,
                 "strict_unrestricted_resume": False,
                 "structured_quota": False,
+                "structured_quota_version": 0,
             }
         diag = _runtime_diagnostic(state, facts, config=config, now=time.time())
         mode_info = _daemon_mode_info(config, store, state, live_ready=diag["auto_ready"])

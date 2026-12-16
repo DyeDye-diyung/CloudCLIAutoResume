@@ -1336,7 +1336,10 @@ class AntigravityInstanceTest(unittest.TestCase):
             write_conv_db(
                 native_b,
                 20,
-                make_error_step(user_msg="You have exhausted your quota on this model."),
+                make_error_step(
+                    user_msg="You have exhausted your quota on this model.",
+                    rpc_reason="QUOTA_EXHAUSTED",
+                ),
             )
             server_state["recent_terminal"] = [{
                 "sessionId": "app-bypass",
@@ -1397,6 +1400,16 @@ class AntigravityInstanceTest(unittest.TestCase):
                 b2, runtime, client=client, adapter=adapter, facts=facts, policy="structured_auto",
             )
             sched.record_observations(annotated2)
+            for _ in range(4):
+                if "app-bypass" not in cursors.get("runs", {}):
+                    break
+                b2_more = client.poll(cursors)
+                cursors = b2_more.cursors
+                sched.record_observations(
+                    antigravity._annotate(
+                        b2_more, runtime, client=client, adapter=adapter, facts=facts, policy="structured_auto",
+                    )
+                )
             by_app = {t["session"]["app_id"]: t for t in store.read()["tasks"].values()}
             self.assertEqual(by_app["app-bypass"]["status"], "waiting_quota")
             self.assertEqual(by_app["app-bypass"]["session"]["permission_mode"], "bypassPermissions")
@@ -1611,3 +1624,891 @@ class AntigravityInstanceTest(unittest.TestCase):
             token_file.chmod(0o644)
             with self.assertRaises(ConfigError):
                 antigravity.fork_client(self.config, authenticated=True)
+
+    def test_short_turn_ws_replay_delayed_frames_reconnect_multirun_and_strict_error_classification(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from threading import Event, Thread
+        from urllib.parse import urlsplit
+        from websockets.sync.server import serve as ws_serve
+
+        from cloudcli_autoresume.cloudcli import CloudCLIClient
+        from cloudcli_autoresume.providers.antigravity import (
+            STRUCTURED_CREDITS_ERROR_CODE,
+            STRUCTURED_QUOTA_ERROR_CODE,
+            _classify_cortex_error_details,
+            classify_native_turn_error,
+            resume_target,
+        )
+
+        def pb_varint(n):
+            out = bytearray()
+            while n >= 0x80:
+                out.append((n & 0x7F) | 0x80)
+                n >>= 7
+            out.append(n)
+            return bytes(out)
+
+        def pb_bytes(fno, data):
+            raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+            return pb_varint((fno << 3) | 2) + pb_varint(len(raw)) + raw
+
+        def pb_uint(fno, val):
+            return pb_varint((fno << 3) | 0) + pb_varint(int(val))
+
+        def make_details(*, user_msg="", details="", rpc_reasons=(), extra_raw_rpc=(), http_code=0, benign=False):
+            det = bytearray()
+            if user_msg:
+                det += pb_bytes(1, user_msg)
+            if benign:
+                det += pb_uint(4, 1)
+            if details:
+                det += pb_bytes(5, details)
+            if http_code:
+                det += pb_uint(7, http_code)
+            for reason in rpc_reasons:
+                det += pb_bytes(10, json.dumps({
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    "reason": reason,
+                }))
+            for raw in extra_raw_rpc:
+                det += pb_bytes(10, raw)
+            return bytes(det)
+
+        def wrap_error_step(details_blob, *, show_user=True, show_model=False):
+            inner = bytearray(pb_bytes(3, details_blob))
+            if show_model:
+                inner += pb_uint(4, 1)
+            if show_user:
+                inner += pb_uint(5, 1)
+            return bytes(pb_bytes(24, inner))
+
+        # --- Part A: Direct classifier verification (no text fallback, order-independent conflict rejection) ---
+        self.assertEqual(
+            _classify_cortex_error_details(make_details(user_msg="You have exhausted your quota on this model.")),
+            "machine_code_missing",
+        )
+        self.assertEqual(
+            _classify_cortex_error_details(make_details(user_msg="Your AI credits balance is too low to continue.")),
+            "machine_code_missing",
+        )
+        self.assertEqual(
+            _classify_cortex_error_details(make_details(
+                user_msg="You have exhausted your quota on this model.",
+                rpc_reasons=("QUOTA_EXHAUSTED", "QUOTA_EXHAUSTED"),
+                details="RESOURCE_EXHAUSTED",
+                http_code=429,
+                extra_raw_rpc=(json.dumps({"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "60s"}),),
+            )),
+            STRUCTURED_QUOTA_ERROR_CODE,
+        )
+        self.assertEqual(
+            _classify_cortex_error_details(make_details(
+                rpc_reasons=("INSUFFICIENT_G1_CREDITS_BALANCE", "PREPAID_BALANCE_EXHAUSTED"),
+            )),
+            STRUCTURED_CREDITS_ERROR_CODE,
+        )
+        for pair in (
+            ("QUOTA_EXHAUSTED", "RATE_LIMIT_EXCEEDED"),
+            ("RATE_LIMIT_EXCEEDED", "QUOTA_EXHAUSTED"),
+            ("QUOTA_EXHAUSTED", "INSUFFICIENT_G1_CREDITS_BALANCE"),
+            ("INSUFFICIENT_G1_CREDITS_BALANCE", "QUOTA_EXHAUSTED"),
+            ("QUOTA_EXHAUSTED", "MODEL_CAPACITY_EXHAUSTED"),
+            ("MODEL_CAPACITY_EXHAUSTED", "QUOTA_EXHAUSTED"),
+        ):
+            self.assertEqual(
+                _classify_cortex_error_details(make_details(
+                    user_msg="You have exhausted your quota on this model.",
+                    rpc_reasons=pair,
+                )),
+                "conflicting_error_codes",
+                msg=f"Order-dependent classification on {pair}",
+            )
+        self.assertEqual(
+            _classify_cortex_error_details(make_details(
+                rpc_reasons=("QUOTA_EXHAUSTED",),
+                details="RATE_LIMIT_EXCEEDED",
+            )),
+            "conflicting_error_codes",
+        )
+        self.assertEqual(
+            _classify_cortex_error_details(make_details(
+                rpc_reasons=("QUOTA_EXHAUSTED",),
+                extra_raw_rpc=("not-valid-json",),
+            )),
+            "conflicting_error_codes",
+        )
+
+        # --- Part B: Full HTTP + WS + Native SQLite + Scheduler pipeline for Round 3 counterexamples ---
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / "antigravity-cli"
+            root.mkdir()
+            project_path = str(root / "workspace")
+            Path(project_path).mkdir()
+            (root / "conversations").mkdir()
+            native_norm = "11111111-aaaa-4111-8111-111111111111"
+            native_byp = "22222222-bbbb-4222-8222-222222222222"
+
+            with sqlite3.connect(root / "conversation_summaries.db") as con:
+                con.execute(
+                    "CREATE TABLE conversation_summaries("
+                    "conversation_id, workspace_uris, last_user_input_step_index, not_fully_idle, killed, app_data_dir)"
+                )
+                con.execute(
+                    "INSERT INTO conversation_summaries VALUES(?, ?, 10, 0, 0, 'antigravity-cli')",
+                    (native_norm, project_path),
+                )
+                con.execute(
+                    "INSERT INTO conversation_summaries VALUES(?, ?, 20, 0, 0, 'antigravity-cli')",
+                    (native_byp, project_path),
+                )
+
+            def set_session_step(sid, nid, step, error_blobs=()):
+                log_dir = root / "brain" / nid / ".system_generated/logs"
+                log_dir.mkdir(parents=True, exist_ok=True)
+                (log_dir / "transcript.jsonl").write_text(
+                    json.dumps({"type": "USER_INPUT", "step_index": step, "content": "task"}) + "\n"
+                    + json.dumps({"type": "PLANNER_RESPONSE", "step_index": step + 1, "model": "gemini-4-neon-high"}) + "\n"
+                )
+                with sqlite3.connect(root / "conversation_summaries.db") as con:
+                    con.execute(
+                        "UPDATE conversation_summaries SET last_user_input_step_index = ? WHERE conversation_id = ?",
+                        (step, nid),
+                    )
+                db_path = root / "conversations" / f"{nid}.db"
+                with sqlite3.connect(db_path) as con:
+                    con.execute(
+                        "CREATE TABLE IF NOT EXISTS steps("
+                        "idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL, "
+                        "step_payload BLOB NOT NULL, step_format INTEGER NOT NULL DEFAULT 0)"
+                    )
+                    con.execute("DELETE FROM steps")
+                    con.execute("INSERT INTO steps VALUES(?, 14, 3, ?, 0)", (step, b"\x08\x0e"))
+                    for offset, blob in enumerate(error_blobs, start=1):
+                        con.execute("INSERT INTO steps VALUES(?, 17, 5, ?, 0)", (step + offset, blob))
+                server_state["sessions"][sid]["provenance"] = {
+                    **server_state["sessions"][sid]["provenance"],
+                    "nativeStep": step,
+                }
+
+            now = [float(int(antigravity.time.time()) - 1)]
+            server_state = {
+                "running": [],
+                "recent_terminal": [],
+                "quota": quota_frame(now[0], five_hour=0.0, weekly=0.5),
+                "subscriptions": [],
+                "ws_handlers": {},
+                "sessions": {
+                    "app-normal": {
+                        "native_id": native_norm,
+                        "mode": "acceptEdits",
+                        "provenance": {
+                            "sessionId": "app-normal",
+                            "nativeId": native_norm,
+                            "projectPath": project_path,
+                            "nativeStep": 10,
+                            "nativeModel": "gemini-4-neon-high",
+                            "permissionMode": "acceptEdits",
+                            "skipPermissions": False,
+                            "unrestrictedRevoked": False,
+                        },
+                    },
+                    "app-bypass": {
+                        "native_id": native_byp,
+                        "mode": "bypassPermissions",
+                        "provenance": {
+                            "sessionId": "app-bypass",
+                            "nativeId": native_byp,
+                            "projectPath": project_path,
+                            "nativeStep": 20,
+                            "nativeModel": "gemini-4-neon-high",
+                            "permissionMode": "bypassPermissions",
+                            "skipPermissions": True,
+                            "unrestrictedRevoked": False,
+                        },
+                    },
+                },
+            }
+
+            quota_blob = wrap_error_step(make_details(
+                user_msg="You have exhausted your quota on this model.",
+                rpc_reasons=("QUOTA_EXHAUSTED",),
+            ))
+            rate_blob = wrap_error_step(make_details(
+                user_msg="Too many requests",
+                rpc_reasons=("RATE_LIMIT_EXCEEDED",),
+            ))
+            set_session_step("app-normal", native_norm, 10, (quota_blob, rate_blob))
+            self.assertEqual(classify_native_turn_error(root, native_norm, 10), "conflicting_error_codes")
+            set_session_step("app-normal", native_norm, 10, (rate_blob, quota_blob))
+            self.assertEqual(classify_native_turn_error(root, native_norm, 10), "conflicting_error_codes")
+
+            set_session_step("app-normal", native_norm, 10, (quota_blob,))
+            set_session_step("app-bypass", native_byp, 20, (quota_blob,))
+
+            def _ws_handler(sock):
+                try:
+                    for raw in sock:
+                        msg = json.loads(raw)
+                        if msg.get("type") == "chat.subscribe":
+                            for target in list(msg.get("sessions", [])):
+                                sid = target["sessionId"]
+                                server_state["subscriptions"].append(dict(target))
+                                fn = server_state["ws_handlers"].get(sid)
+                                if fn:
+                                    fn(sock, target)
+                except Exception:
+                    return
+
+            ws_server = ws_serve(_ws_handler, "127.0.0.1", 0)
+            ws_port = ws_server.socket.getsockname()[1]
+            Thread(target=ws_server.serve_forever, daemon=True).start()
+            self.addCleanup(ws_server.shutdown)
+
+            class ForkHandler(BaseHTTPRequestHandler):
+                def log_message(self, *_args):
+                    return
+
+                def _json(self, payload, code=200):
+                    body = json.dumps(payload).encode("utf-8")
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def do_GET(self):
+                    p = urlsplit(self.path).path
+                    if p == "/health":
+                        self._json({
+                            "status": "ok",
+                            "version": "2.29.1",
+                            "antigravityStrictResume": 1,
+                            "antigravityStrictUnrestrictedResume": 1,
+                            "antigravityStructuredQuota": 2,
+                        })
+                    elif p == "/api/auth/user":
+                        self._json({"user": {"id": 1}})
+                    elif p == "/api/projects":
+                        self._json([{
+                            "projectId": "proj-1",
+                            "path": project_path,
+                            "fullPath": project_path,
+                            "displayName": "proj-1",
+                            "isArchived": False,
+                            "sessions": [
+                                {"id": "app-normal", "provider": "antigravity"},
+                                {"id": "app-bypass", "provider": "antigravity"},
+                            ],
+                            "sessionMeta": {"hasMore": False, "total": 2},
+                        }])
+                    elif p == "/api/providers/sessions/running":
+                        self._json({
+                            "success": True,
+                            "data": {
+                                "sessions": server_state["running"],
+                                "recentTerminal": server_state["recent_terminal"],
+                            },
+                        })
+                    elif p.startswith("/api/providers/sessions/") and p.endswith("/provider-id"):
+                        sid = p.split("/")[4]
+                        self._json({"success": True, "data": {"sessionId": server_state["sessions"][sid]["native_id"]}})
+                    elif p.startswith("/api/providers/sessions/"):
+                        sid = p.split("/")[4]
+                        self._json({
+                            "success": True,
+                            "data": {
+                                "sessionId": sid,
+                                "provider": "antigravity",
+                                "summary": sid,
+                                "isArchived": False,
+                                "project": {
+                                    "projectId": "proj-1",
+                                    "path": project_path,
+                                    "fullPath": project_path,
+                                    "displayName": "proj-1",
+                                    "isArchived": False,
+                                },
+                            },
+                        })
+                    elif p.startswith("/api/providers/antigravity/sessions/") and p.endswith("/active-model"):
+                        sid = p.split("/")[5]
+                        info = server_state["sessions"][sid]
+                        self._json({
+                            "success": True,
+                            "data": {
+                                "sessionId": sid,
+                                "provider": "antigravity",
+                                "source": "session",
+                                "model": "gemini-4-neon",
+                                "effort": "high",
+                                "permissionMode": info["mode"],
+                                "lastTurnProvenance": info["provenance"],
+                                "recentTurnProvenance": [info["provenance"]],
+                            },
+                        })
+                    elif p == "/api/providers/antigravity/models":
+                        self._json({"success": True, "data": model_catalog()})
+                    elif p == "/api/providers/quota":
+                        self._json(server_state["quota"])
+                    else:
+                        self._json({"error": p}, code=404)
+
+            http_server = ThreadingHTTPServer(("127.0.0.1", 0), ForkHandler)
+            http_port = http_server.server_address[1]
+            Thread(target=http_server.serve_forever, daemon=True).start()
+            self.addCleanup(http_server.server_close)
+            self.addCleanup(http_server.shutdown)
+
+            jwt_token = "eyJhbGciOiJIUzI1NiJ9.eyJ1c2VySWQiOjF9.sig"
+
+            def make_client():
+                c = CloudCLIClient(f"http://127.0.0.1:{http_port}", token=jwt_token, timeout=2, antigravity_fork=True)
+                c._ws_url = f"ws://127.0.0.1:{ws_port}/ws"
+                self.addCleanup(c.close)
+                return c
+
+            client = make_client()
+            facts = {
+                **self.facts,
+                "strict_resume": True,
+                "strict_unrestricted_resume": True,
+                "structured_quota": True,
+                "structured_quota_version": 2,
+            }
+            runtime = SimpleNamespace(native_root=root, inspect=Mock(return_value=facts))
+            adapter = AntigravityAdapter(client, clock=lambda: now[0], interruption_policy="structured_auto")
+            cfg = Config(antigravity_interruption_policy="structured_auto", notification_delay=0, launch_interval=1)
+            store = StateStore(root / "state")
+            sched = Scheduler(
+                store,
+                cfg,
+                {"antigravity": adapter},
+                lambda aid: resume_target(client, runtime, aid),
+                clock=lambda: now[0],
+                manual_review=lambda _: True,
+            )
+            sched.start_auto()
+
+            b0 = client.poll({})
+            cursors = b0.cursors
+            base_ms = cursors["baseline_ms"]
+
+            def ack_frame(sid, run_id, last_seq, *, after_seq=None):
+                frame = {
+                    "kind": "chat_subscribed",
+                    "sessionId": sid,
+                    "isProcessing": False,
+                    "lastSeq": last_seq,
+                    "streamEpoch": "ep-1",
+                    "activeRunId": run_id,
+                    "stale": False,
+                    "replayCompleteForCurrentRun": True,
+                    "pendingPermissions": [],
+                    "backgroundTasks": [],
+                    "backgroundWorkPending": False,
+                }
+                if after_seq is not None:
+                    frame["replayAfterSeq"] = after_seq
+                return frame
+
+            # 1. Multi-session concurrent poll + Exact 1300-frame delayed terminal frame (0.30s > 0.15s _WS_WINDOW):
+            # `app-normal` completes immediately in Poll 1, while `app-bypass` sends seq 1..1299 in Poll 1 and
+            # delays seq 1300 (`complete`) by 0.30s into a background sender thread.
+            sent_1300 = Event()
+
+            def handle_normal_fast(sock, target):
+                sock.send(json.dumps(ack_frame("app-normal", target.get("expectedRunId"), 1, after_seq=0)))
+                sock.send(json.dumps({
+                    "kind": "complete", "provider": "antigravity", "sessionId": "app-normal",
+                    "actualSessionId": "app-normal", "seq": 1, "streamEpoch": "ep-1",
+                    "exitCode": 1, "success": False, "aborted": False,
+                    "terminalCode": STRUCTURED_QUOTA_ERROR_CODE, "terminalNativeStep": 10,
+                }))
+
+            def handle_bypass_delayed_1300(sock, target):
+                sock.send(json.dumps(ack_frame("app-bypass", target.get("expectedRunId"), 1300, after_seq=0)))
+                for seq_no in range(1, 1300):
+                    sock.send(json.dumps({
+                        "kind": "assistant_message", "provider": "antigravity",
+                        "sessionId": "app-bypass", "seq": seq_no, "streamEpoch": "ep-1", "text": "x",
+                    }))
+
+                def send_late():
+                    antigravity.time.sleep(0.30)
+                    try:
+                        sock.send(json.dumps({
+                            "kind": "complete", "provider": "antigravity", "sessionId": "app-bypass",
+                            "actualSessionId": "app-bypass", "seq": 1300, "streamEpoch": "ep-1",
+                            "exitCode": 1, "success": False, "aborted": False,
+                            "terminalCode": STRUCTURED_QUOTA_ERROR_CODE, "terminalNativeStep": 20,
+                        }))
+                    finally:
+                        sent_1300.set()
+
+                Thread(target=send_late, daemon=True).start()
+
+            server_state["ws_handlers"]["app-normal"] = handle_normal_fast
+            server_state["ws_handlers"]["app-bypass"] = handle_bypass_delayed_1300
+            server_state["recent_terminal"] = [
+                {
+                    "sessionId": "app-normal", "runId": "run-normal-fast", "provider": "antigravity",
+                    "startedAt": base_ms + 100, "completedAt": base_ms + 200, "lastSeq": 1,
+                },
+                {
+                    "sessionId": "app-bypass", "runId": "run-bypass-fast", "provider": "antigravity",
+                    "startedAt": base_ms + 110, "completedAt": base_ms + 210, "lastSeq": 1300,
+                },
+            ]
+
+            p1 = client.poll(cursors)
+            cursors = p1.cursors
+            self.assertEqual(p1.discovery["coverage_gaps"], 0)
+            self.assertIn("run-normal-fast", cursors.get("terminal_runs", {}))
+            self.assertNotIn("run-bypass-fast", cursors.get("terminal_runs", {}))
+            self.assertIn("app-bypass", cursors["runs"])
+            self.assertTrue(cursors["runs"]["app-bypass"]["completed_replay"])
+            self.assertEqual(cursors["runs"]["app-bypass"]["last_seq"], 1299)
+            sched.record_observations(
+                antigravity._annotate(p1, runtime, client=client, adapter=adapter, facts=facts, policy="structured_auto")
+            )
+            # `app-normal` already enqueued in Poll 1 without being blocked by `app-bypass`!
+            by_app_p1 = {t["session"]["app_id"]: t for t in store.read()["tasks"].values()}
+            self.assertEqual(by_app_p1["app-normal"]["status"], "waiting_quota")
+            self.assertNotIn("app-bypass", by_app_p1)
+
+            self.assertTrue(sent_1300.wait(2.0))
+            antigravity.time.sleep(0.05)
+            p2 = client.poll(cursors)
+            cursors = p2.cursors
+            self.assertEqual(p2.discovery["coverage_gaps"], 0)
+            self.assertEqual([(e.session.app_id, e.kind, e.coverage_complete) for e in p2.events], [
+                ("app-bypass", "failed", True),
+            ])
+            self.assertIn("run-bypass-fast", cursors.get("terminal_runs", {}))
+            self.assertNotIn("app-bypass", cursors["runs"])
+            sched.record_observations(
+                antigravity._annotate(p2, runtime, client=client, adapter=adapter, facts=facts, policy="structured_auto")
+            )
+            by_app_p2 = [t for t in store.read()["tasks"].values() if t["session"]["app_id"] == "app-bypass"]
+            self.assertEqual(len(by_app_p2), 1)
+            self.assertEqual(by_app_p2[0]["status"], "waiting_quota")
+            self.assertEqual(by_app_p2[0]["session"]["permission_mode"], "bypassPermissions")
+
+            # Deduplicated on subsequent poll AND across simulated sidecar restart!
+            p3 = client.poll(cursors)
+            self.assertEqual(p3.events, [])
+            restarted_client = make_client()
+            p3_restart = restarted_client.poll(p3.cursors)
+            self.assertEqual(p3_restart.events, [])
+            restarted_client.close()
+
+            # 2. Delayed `chat_subscribed` ack across polls:
+            set_session_step("app-bypass", native_byp, 22, (quota_blob,))
+            ack_sent = Event()
+            allow_ack = Event()
+
+            def handle_delayed_ack(sock, target):
+                def send_delayed_ack():
+                    allow_ack.wait(2.0)
+                    try:
+                        sock.send(json.dumps(ack_frame("app-bypass", target.get("expectedRunId"), 2, after_seq=0)))
+                        sock.send(json.dumps({
+                            "kind": "assistant_message", "provider": "antigravity",
+                            "sessionId": "app-bypass", "seq": 1, "streamEpoch": "ep-1", "text": "x",
+                        }))
+                        sock.send(json.dumps({
+                            "kind": "complete", "provider": "antigravity", "sessionId": "app-bypass",
+                            "actualSessionId": "app-bypass", "seq": 2, "streamEpoch": "ep-1",
+                            "exitCode": 1, "success": False, "aborted": False,
+                            "terminalCode": STRUCTURED_QUOTA_ERROR_CODE, "terminalNativeStep": 22,
+                        }))
+                    finally:
+                        ack_sent.set()
+
+                Thread(target=send_delayed_ack, daemon=True).start()
+
+            server_state["ws_handlers"]["app-bypass"] = handle_delayed_ack
+            server_state["recent_terminal"] = [{
+                "sessionId": "app-bypass", "runId": "run-delayed-ack", "provider": "antigravity",
+                "startedAt": base_ms + 300, "completedAt": base_ms + 350, "lastSeq": 2,
+            }]
+            pa1 = client.poll(cursors)
+            cursors = pa1.cursors
+            self.assertEqual(pa1.discovery["coverage_gaps"], 0)
+            self.assertEqual([e.kind for e in pa1.events], ["started"])
+            self.assertNotIn("run-delayed-ack", cursors.get("terminal_runs", {}))
+            allow_ack.set()
+            self.assertTrue(ack_sent.wait(2.0))
+            antigravity.time.sleep(0.05)
+            pa2 = client.poll(cursors)
+            cursors = pa2.cursors
+            self.assertEqual([(e.kind, e.coverage_complete, e.error_code) for e in pa2.events], [
+                ("failed", True, STRUCTURED_QUOTA_ERROR_CODE),
+            ])
+            sched.record_observations(
+                antigravity._annotate(pa2, runtime, client=client, adapter=adapter, facts=facts, policy="structured_auto")
+            )
+            ack_tasks = [t for t in store.read()["tasks"].values() if t["run_id"] == "run-delayed-ack"]
+            self.assertEqual(len(ack_tasks), 1)
+            self.assertEqual(ack_tasks[0]["status"], "waiting_quota")
+
+            # 3. Disconnect mid-replay + sidecar restart resumes from persisted `(lastSeq, streamEpoch, expectedRunId)`:
+            set_session_step("app-bypass", native_byp, 24, (quota_blob,))
+            attempt_count = [0]
+
+            def handle_disconnect_then_resume(sock, target):
+                attempt_count[0] += 1
+                if attempt_count[0] == 1:
+                    sock.send(json.dumps(ack_frame("app-bypass", target.get("expectedRunId"), 4, after_seq=0)))
+                    for s in (1, 2):
+                        sock.send(json.dumps({
+                            "kind": "assistant_message", "provider": "antigravity",
+                            "sessionId": "app-bypass", "seq": s, "streamEpoch": "ep-1", "text": "x",
+                        }))
+                    sock.close()
+                else:
+                    self.assertEqual(target.get("lastSeq"), 2)
+                    self.assertEqual(target.get("streamEpoch"), "ep-1")
+                    self.assertEqual(target.get("expectedRunId"), "run-reconnect-restart")
+                    sock.send(json.dumps(ack_frame("app-bypass", target.get("expectedRunId"), 4)))
+                    sock.send(json.dumps({
+                        "kind": "assistant_message", "provider": "antigravity",
+                        "sessionId": "app-bypass", "seq": 3, "streamEpoch": "ep-1", "text": "x",
+                    }))
+                    sock.send(json.dumps({
+                        "kind": "complete", "provider": "antigravity", "sessionId": "app-bypass",
+                        "actualSessionId": "app-bypass", "seq": 4, "streamEpoch": "ep-1",
+                        "exitCode": 1, "success": False, "aborted": False,
+                        "terminalCode": STRUCTURED_QUOTA_ERROR_CODE, "terminalNativeStep": 24,
+                    }))
+
+            server_state["ws_handlers"]["app-bypass"] = handle_disconnect_then_resume
+            server_state["recent_terminal"] = [{
+                "sessionId": "app-bypass", "runId": "run-reconnect-restart", "provider": "antigravity",
+                "startedAt": base_ms + 500, "completedAt": base_ms + 550, "lastSeq": 4,
+            }]
+            pr1 = client.poll(cursors)
+            cursors = pr1.cursors
+            self.assertEqual(pr1.discovery["coverage_gaps"], 0)
+            self.assertEqual(cursors["runs"]["app-bypass"]["last_seq"], 2)
+            self.assertEqual(cursors["runs"]["app-bypass"]["stream_epoch"], "ep-1")
+            client.close()
+            client = make_client()
+            adapter.client = client
+            pr2 = client.poll(cursors)
+            cursors = pr2.cursors
+            self.assertEqual([(e.kind, e.coverage_complete, e.error_code) for e in pr2.events], [
+                ("failed", True, STRUCTURED_QUOTA_ERROR_CODE),
+            ])
+            sched.record_observations(
+                antigravity._annotate(pr2, runtime, client=client, adapter=adapter, facts=facts, policy="structured_auto")
+            )
+            rec_tasks = [t for t in store.read()["tasks"].values() if t["run_id"] == "run-reconnect-restart"]
+            self.assertEqual(len(rec_tasks), 1)
+            self.assertEqual(rec_tasks[0]["status"], "waiting_quota")
+
+            # 4. New-run replacement mid-replay: `run-old-stalled` never delivers complete, and `run-new-valid`
+            # replaces the session before Poll 2 -> `run-old-stalled` closes as gap (not queued) and `run-new-valid` queues!
+            set_session_step("app-bypass", native_byp, 26, (quota_blob,))
+
+            def handle_stalled_then_replaced(sock, target):
+                if target.get("expectedRunId") == "run-old-stalled":
+                    sock.send(json.dumps(ack_frame("app-bypass", "run-old-stalled", 2, after_seq=0)))
+                    sock.send(json.dumps({
+                        "kind": "assistant_message", "provider": "antigravity",
+                        "sessionId": "app-bypass", "seq": 1, "streamEpoch": "ep-1", "text": "x",
+                    }))
+                elif target.get("expectedRunId") == "run-new-valid":
+                    sock.send(json.dumps(ack_frame("app-bypass", "run-new-valid", 3, after_seq=2)))
+                    sock.send(json.dumps({
+                        "kind": "complete", "provider": "antigravity", "sessionId": "app-bypass",
+                        "actualSessionId": "app-bypass", "seq": 3, "streamEpoch": "ep-1",
+                        "exitCode": 1, "success": False, "aborted": False,
+                        "terminalCode": STRUCTURED_QUOTA_ERROR_CODE, "terminalNativeStep": 26,
+                    }))
+
+            server_state["ws_handlers"]["app-bypass"] = handle_stalled_then_replaced
+            server_state["recent_terminal"] = [{
+                "sessionId": "app-bypass", "runId": "run-old-stalled", "provider": "antigravity",
+                "startedAt": base_ms + 700, "completedAt": base_ms + 750, "lastSeq": 2,
+            }]
+            pn1 = client.poll(cursors)
+            cursors = pn1.cursors
+            self.assertIn("app-bypass", cursors["runs"])
+            # Now user starts & finishes `run-new-valid` at step 28!
+            set_session_step("app-bypass", native_byp, 28, (quota_blob,))
+            server_state["ws_handlers"]["app-bypass"] = lambda sock, target: (
+                sock.send(json.dumps(ack_frame("app-bypass", "run-new-valid", 3, after_seq=2))),
+                sock.send(json.dumps({
+                    "kind": "complete", "provider": "antigravity", "sessionId": "app-bypass",
+                    "actualSessionId": "app-bypass", "seq": 3, "streamEpoch": "ep-1",
+                    "exitCode": 1, "success": False, "aborted": False,
+                    "terminalCode": STRUCTURED_QUOTA_ERROR_CODE, "terminalNativeStep": 28,
+                })),
+            )
+            server_state["recent_terminal"] = [{
+                "sessionId": "app-bypass", "runId": "run-new-valid", "provider": "antigravity",
+                "startedAt": base_ms + 800, "completedAt": base_ms + 850, "lastSeq": 3,
+            }]
+            pn2 = client.poll(cursors)
+            cursors = pn2.cursors
+            self.assertIn("run-old-stalled", cursors["terminal_runs"])
+            self.assertIn("run-new-valid", cursors["terminal_runs"])
+            sched.record_observations(
+                antigravity._annotate(pn2, runtime, client=client, adapter=adapter, facts=facts, policy="structured_auto")
+            )
+            self.assertFalse(any(
+                t["run_id"] == "run-old-stalled" and t["status"] == "waiting_quota"
+                for t in store.read()["tasks"].values()
+            ))
+            new_tasks = [t for t in store.read()["tasks"].values() if t["run_id"] == "run-new-valid"]
+            self.assertEqual(len(new_tasks), 1)
+            self.assertEqual(new_tasks[0]["status"], "waiting_quota")
+
+            # 5. Counterexample 2 end-to-end:
+            # (a) Text-only native `step_type=17` (NO `rpc_reason`), even when WS carries `terminalCode` and quota
+            # window is 100% exhausted -> MUST NOT enter `waiting_quota`, stops in `needs_attention`
+            # (`antigravity_machine_code_missing`), AND manual `mark_interruption` fallback CAN still attest it!
+            text_only_blob = wrap_error_step(make_details(user_msg="You have exhausted your quota on this model."))
+            set_session_step("app-normal", native_norm, 12, (text_only_blob,))
+            server_state["ws_handlers"]["app-normal"] = lambda sock, target: (
+                sock.send(json.dumps(ack_frame("app-normal", target.get("expectedRunId"), 1, after_seq=0))),
+                sock.send(json.dumps({
+                    "kind": "complete", "provider": "antigravity", "sessionId": "app-normal",
+                    "actualSessionId": "app-normal", "seq": 1, "streamEpoch": "ep-1",
+                    "exitCode": 1, "success": False, "aborted": False,
+                    "terminalCode": STRUCTURED_QUOTA_ERROR_CODE, "terminalNativeStep": 12,
+                })),
+            )
+            server_state["recent_terminal"] = [{
+                "sessionId": "app-normal", "runId": "run-text-only", "provider": "antigravity",
+                "startedAt": base_ms + 900, "completedAt": base_ms + 950, "lastSeq": 1,
+            }]
+            pt = client.poll(cursors)
+            cursors = pt.cursors
+            sched.record_observations(
+                antigravity._annotate(pt, runtime, client=client, adapter=adapter, facts=facts, policy="structured_auto")
+            )
+            text_tasks = [t for t in store.read()["tasks"].values() if t["turn_id"] == f"agy:{native_norm}:12"]
+            self.assertEqual(len(text_tasks), 1)
+            self.assertEqual(text_tasks[0]["status"], "needs_attention")
+            self.assertEqual(text_tasks[0]["reason"], "antigravity_machine_code_missing")
+
+            # Manual `mark-antigravity-quota` fallback upgrades that undispatched turn to `waiting_quota` once!
+            with (
+                patch.object(antigravity, "FORK_URL", f"http://127.0.0.1:{http_port}"),
+                patch.object(antigravity, "fork_client", side_effect=lambda *_a, **_k: make_client()),
+                patch.object(antigravity, "ForkRuntime", return_value=runtime),
+            ):
+                marked_tid = antigravity.mark_interruption(cfg, store, "app-normal", 12)
+                self.assertEqual(marked_tid, text_tasks[0]["task_id"])
+                self.assertEqual(store.read()["tasks"][marked_tid]["status"], "waiting_quota")
+                self.assertEqual(store.read()["tasks"][marked_tid]["interruption"]["source"], "operator_attested")
+                with self.assertRaisesRegex(ConfigError, "already_marked"):
+                    antigravity.mark_interruption(cfg, store, "app-normal", 12)
+
+            # (b) Conflicting `ErrorInfo.reason` in both orders AND WS/native mismatch (`quota` vs `credits`) NEVER queue!
+            for step_no, reasons_pair in (
+                (14, ("QUOTA_EXHAUSTED", "RATE_LIMIT_EXCEEDED")),
+                (16, ("RATE_LIMIT_EXCEEDED", "QUOTA_EXHAUSTED")),
+            ):
+                conflict_blob = wrap_error_step(make_details(
+                    user_msg="You have exhausted your quota on this model.",
+                    rpc_reasons=reasons_pair,
+                ))
+                set_session_step("app-normal", native_norm, step_no, (conflict_blob,))
+                rid = f"run-conflict-{step_no}"
+                server_state["ws_handlers"]["app-normal"] = lambda sock, target, s=step_no: (
+                    sock.send(json.dumps(ack_frame("app-normal", target.get("expectedRunId"), 1, after_seq=0))),
+                    sock.send(json.dumps({
+                        "kind": "complete", "provider": "antigravity", "sessionId": "app-normal",
+                        "actualSessionId": "app-normal", "seq": 1, "streamEpoch": "ep-1",
+                        "exitCode": 1, "success": False, "aborted": False,
+                        "terminalCode": STRUCTURED_QUOTA_ERROR_CODE, "terminalNativeStep": s,
+                    })),
+                )
+                server_state["recent_terminal"] = [{
+                    "sessionId": "app-normal", "runId": rid, "provider": "antigravity",
+                    "startedAt": base_ms + 1000 + step_no, "completedAt": base_ms + 1010 + step_no, "lastSeq": 1,
+                }]
+                pc = client.poll(cursors)
+                cursors = pc.cursors
+                sched.record_observations(
+                    antigravity._annotate(pc, runtime, client=client, adapter=adapter, facts=facts, policy="structured_auto")
+                )
+                ctasks = [t for t in store.read()["tasks"].values() if t["run_id"] == rid]
+                self.assertEqual(len(ctasks), 1)
+                self.assertEqual(ctasks[0]["status"], "needs_attention")
+                self.assertEqual(ctasks[0]["reason"], "antigravity_conflicting_error_codes")
+
+            # (c) Mismatched WS (`quota`) vs Native DB (`credits`) -> `antigravity_terminal_code_mismatch`, NEVER queues!
+            credits_blob = wrap_error_step(make_details(rpc_reasons=("INSUFFICIENT_G1_CREDITS_BALANCE",)))
+            set_session_step("app-normal", native_norm, 18, (credits_blob,))
+            server_state["ws_handlers"]["app-normal"] = lambda sock, target: (
+                sock.send(json.dumps(ack_frame("app-normal", target.get("expectedRunId"), 1, after_seq=0))),
+                sock.send(json.dumps({
+                    "kind": "complete", "provider": "antigravity", "sessionId": "app-normal",
+                    "actualSessionId": "app-normal", "seq": 1, "streamEpoch": "ep-1",
+                    "exitCode": 1, "success": False, "aborted": False,
+                    "terminalCode": STRUCTURED_QUOTA_ERROR_CODE, "terminalNativeStep": 18,
+                })),
+            )
+            server_state["recent_terminal"] = [{
+                "sessionId": "app-normal", "runId": "run-code-mismatch", "provider": "antigravity",
+                "startedAt": base_ms + 1100, "completedAt": base_ms + 1150, "lastSeq": 1,
+            }]
+            pm = client.poll(cursors)
+            cursors = pm.cursors
+            sched.record_observations(
+                antigravity._annotate(pm, runtime, client=client, adapter=adapter, facts=facts, policy="structured_auto")
+            )
+            mtasks = [t for t in store.read()["tasks"].values() if t["run_id"] == "run-code-mismatch"]
+            self.assertEqual(len(mtasks), 1)
+            self.assertEqual(mtasks[0]["status"], "needs_attention")
+            self.assertEqual(mtasks[0]["reason"], "antigravity_terminal_code_mismatch")
+
+            # (d) Real dropped frame (`seq=2` missing between `1` and `3`) during cross-poll catch-up -> immediately
+            # marks `coverage_complete=False`, finalizes into `terminal_runs`, and NEVER auto-enqueues!
+            set_session_step("app-bypass", native_byp, 30, (quota_blob,))
+            server_state["ws_handlers"]["app-bypass"] = lambda sock, target: (
+                sock.send(json.dumps(ack_frame("app-bypass", target.get("expectedRunId"), 3, after_seq=0))),
+                sock.send(json.dumps({
+                    "kind": "assistant_message", "provider": "antigravity",
+                    "sessionId": "app-bypass", "seq": 1, "streamEpoch": "ep-1", "text": "x",
+                })),
+                sock.send(json.dumps({
+                    "kind": "complete", "provider": "antigravity", "sessionId": "app-bypass",
+                    "actualSessionId": "app-bypass", "seq": 3, "streamEpoch": "ep-1",
+                    "exitCode": 1, "success": False, "aborted": False,
+                    "terminalCode": STRUCTURED_QUOTA_ERROR_CODE, "terminalNativeStep": 30,
+                })),
+            )
+            server_state["recent_terminal"] = [{
+                "sessionId": "app-bypass", "runId": "run-real-drop", "provider": "antigravity",
+                "startedAt": base_ms + 1200, "completedAt": base_ms + 1250, "lastSeq": 3,
+            }]
+            pd = client.poll(cursors)
+            cursors = pd.cursors
+            self.assertEqual(pd.discovery["coverage_gaps"], 1)
+            self.assertIn("run-real-drop", cursors.get("terminal_runs", {}))
+            self.assertNotIn("app-bypass", cursors["runs"])
+            self.assertFalse(pd.events[-1].coverage_complete)
+            self.assertIsNone(pd.events[-1].error_code)
+            sched.record_observations(
+                antigravity._annotate(pd, runtime, client=client, adapter=adapter, facts=facts, policy="structured_auto")
+            )
+            self.assertFalse(any(
+                t["run_id"] == "run-real-drop" and t["status"] in {"waiting_quota", "needs_attention"}
+                for t in store.read()["tasks"].values()
+            ))
+
+            # 6. Reviewer regression coverage:
+            # (a) Same session `app-bypass` starting a NEW live run right after `completed_replay` finished must reset
+            # the server-audience WS before subscribing so live frames arriving before `chat_subscribed` never false-gap,
+            # AND a live run reconnecting at `(last_seq=0, stream_epoch="ep-1")` must not enter a `replayAfterSeq` gap loop!
+            set_session_step("app-bypass", native_byp, 32, (quota_blob,))
+            live_phase = [0]
+
+            def handle_live_zero_seq_reconnect(sock, target):
+                live_phase[0] += 1
+                if live_phase[0] == 1:
+                    self.assertEqual(target.get("replayScope"), "current_run")
+                    sock.send(json.dumps({
+                        "kind": "chat_subscribed", "sessionId": "app-bypass", "isProcessing": True,
+                        "lastSeq": 0, "replayAfterSeq": 0, "streamEpoch": "ep-1",
+                        "activeRunId": "run-live-zero", "stale": False, "replayCompleteForCurrentRun": True,
+                        "pendingPermissions": [], "backgroundTasks": [], "backgroundWorkPending": False,
+                    }))
+                    sock.close()
+                else:
+                    self.assertEqual(target.get("replayScope"), "current_run")
+                    sock.send(json.dumps({
+                        "kind": "chat_subscribed", "sessionId": "app-bypass", "isProcessing": True,
+                        "lastSeq": 1, "replayAfterSeq": 0, "streamEpoch": "ep-1",
+                        "activeRunId": "run-live-zero", "stale": False, "replayCompleteForCurrentRun": True,
+                        "pendingPermissions": [], "backgroundTasks": [], "backgroundWorkPending": False,
+                    }))
+                    sock.send(json.dumps({
+                        "kind": "complete", "provider": "antigravity", "sessionId": "app-bypass",
+                        "actualSessionId": "app-bypass", "seq": 1, "streamEpoch": "ep-1",
+                        "exitCode": 1, "success": False, "aborted": False,
+                        "terminalCode": STRUCTURED_QUOTA_ERROR_CODE, "terminalNativeStep": 32,
+                    }))
+
+            server_state["recent_terminal"] = []
+            server_state["running"] = [{
+                "sessionId": "app-bypass", "runId": "run-live-zero", "provider": "antigravity",
+                "startedAt": base_ms + 1300, "lastSeq": 0,
+            }]
+            server_state["ws_handlers"]["app-bypass"] = handle_live_zero_seq_reconnect
+            pl1 = client.poll(cursors)
+            cursors = pl1.cursors
+            self.assertEqual(pl1.discovery["coverage_gaps"], 0)
+            self.assertEqual(cursors["runs"]["app-bypass"]["last_seq"], 0)
+            self.assertEqual(cursors["runs"]["app-bypass"]["stream_epoch"], "ep-1")
+            server_state["running"][0]["lastSeq"] = 1
+            pl2 = client.poll(cursors)
+            cursors = pl2.cursors
+            server_state["running"] = []
+            self.assertEqual(pl2.discovery["coverage_gaps"], 0)
+            self.assertEqual([(e.kind, e.coverage_complete, e.error_code) for e in pl2.events], [
+                ("failed", True, STRUCTURED_QUOTA_ERROR_CODE),
+            ])
+            sched.record_observations(
+                antigravity._annotate(pl2, runtime, client=client, adapter=adapter, facts=facts, policy="structured_auto")
+            )
+
+            # (b) Fork v2 (`terminalCode` omitted on text-only error -> `observed` task with `turn_id=None`) upgraded
+            # in-place by `mark-antigravity-quota` without duplicate task rows, AND orphan `pre_queue` outbox cleaned,
+            # AND delayed `recentTerminal` catch-up after manual mark does NOT supersede the manual `waiting_quota` task!
+            set_session_step("app-normal", native_norm, 20, (text_only_blob,))
+            server_state["ws_handlers"]["app-normal"] = lambda sock, target: (
+                sock.send(json.dumps(ack_frame("app-normal", target.get("expectedRunId"), 1, after_seq=0))),
+                sock.send(json.dumps({
+                    "kind": "complete", "provider": "antigravity", "sessionId": "app-normal",
+                    "actualSessionId": "app-normal", "seq": 1, "streamEpoch": "ep-1",
+                    "exitCode": 1, "success": False, "aborted": False,
+                })),
+            )
+            completed_before_mark_ms = int((antigravity.time.time() - 2.0) * 1000)
+            server_state["recent_terminal"] = [{
+                "sessionId": "app-normal", "runId": "run-v2-text-no-code", "provider": "antigravity",
+                "startedAt": base_ms + 1400, "completedAt": completed_before_mark_ms, "lastSeq": 1,
+            }]
+            pv2 = client.poll(cursors)
+            cursors = pv2.cursors
+            sched.record_observations(
+                antigravity._annotate(pv2, runtime, client=client, adapter=adapter, facts=facts, policy="structured_auto")
+            )
+            v2_obs = [t for t in store.read()["tasks"].values() if t["run_id"] == "run-v2-text-no-code"]
+            self.assertEqual(len(v2_obs), 1)
+            self.assertEqual(v2_obs[0]["status"], "observed")
+            self.assertEqual(v2_obs[0]["reason"], "antigravity_machine_code_missing")
+
+            with (
+                patch.object(antigravity, "FORK_URL", f"http://127.0.0.1:{http_port}"),
+                patch.object(antigravity, "fork_client", side_effect=lambda *_a, **_k: make_client()),
+                patch.object(antigravity, "ForkRuntime", return_value=runtime),
+            ):
+                upgraded_tid = antigravity.mark_interruption(cfg, store, "app-normal", 20)
+            self.assertEqual(upgraded_tid, v2_obs[0]["task_id"])
+            self.assertEqual(store.read()["tasks"][upgraded_tid]["status"], "waiting_quota")
+            # Verify zero orphan 0-task pending notification groups exist in `notification_outbox`!
+            final_state = store.read()
+            for gid, outbox in final_state["notification_outbox"].items():
+                if outbox.get("pending"):
+                    group_tasks = [t for t in final_state["tasks"].values() if t.get("group_id") == gid]
+                    self.assertGreater(len(group_tasks), 0)
+
+            # Simulate a delayed `recentTerminal` catch-up arriving AFTER the operator marked step 20:
+            # Because `completedAt` preceded `interrupted_at` of the manual mark, `"started"` MUST NOT supersede it!
+            server_state["recent_terminal"] = [{
+                "sessionId": "app-normal", "runId": "run-v2-delayed-after-mark", "provider": "antigravity",
+                "startedAt": base_ms + 1405, "completedAt": completed_before_mark_ms, "lastSeq": 1,
+            }]
+            plate = client.poll(cursors)
+            cursors = plate.cursors
+            sched.record_observations(
+                antigravity._annotate(plate, runtime, client=client, adapter=adapter, facts=facts, policy="structured_auto")
+            )
+            self.assertEqual(store.read()["tasks"][upgraded_tid]["status"], "waiting_quota")

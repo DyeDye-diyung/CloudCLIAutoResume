@@ -104,7 +104,7 @@ cd /home/research/workspace/projects/CloudCLIAutoResume
 
 `dry-run` 可演练队列与额度判定。隔离 `resume` 只允许 `resume_session_ids` 中的会话。严格接口经过核验后，`auto` 可派发人工标记的任务。发出后断线时只查原生对账，结果不明转人工。fork 接纳与原生开始分开记录。原生确认要求立即后继的输入标记和实际模型一致。一个原生会话应始终由同一入口推进。
 
-`check --instance antigravity --quota` 使用 fork 宿主的官方只读额度命令，并按模型组（`gemini`、`3p`）独立核验五小时与周窗口及有效 `resetTime`；单个模型组缺失重置时间不会拖垮另一独立完整模型组。有任一模型组的两个窗口清楚可读时，`verified_meters` 显示该组；当额度不可核验时 `auto_ready` 保持 `false`。`check --instance antigravity --session-id <网页会话ID>` 在满足标记条件时直接给出可复制执行的 `mark_command`。默认中断策略 `antigravity_interruption_policy` 为 `operator_attested`（人工标记）；应用下方结构化额度补丁后可设为 `structured_auto`，由 fork 从 `agy` 原生 SQLite 轨迹库 `CortexStepErrorMessage` 结构化错误提取模型额度耗尽信号（区分可自动恢复的 `QUOTA_EXHAUSTED`、需人工处理的付费积分耗尽 `INSUFFICIENT_G1_CREDITS_BALANCE` / `PREPAID_BALANCE_EXHAUSTED` 及瞬时流量 429），经 WebSocket 实时流与短轮次 `expectedRunId` 重放传回侧车并独立复核原生库后自动入队，不依赖聊天文本或裸 429，且继续保留人工标记命令兜底。`check` 与 `status` 同时显示配置策略 `interruption_policy`、实际生效策略 `effective_interruption_policy` 及 `structured_quota_ready`。 [Google Antigravity 额度文档](https://antigravity.google/docs/cli/commands/usage/)
+`check --instance antigravity --quota` 使用 fork 宿主的官方只读额度命令，并按模型组（`gemini`、`3p`）独立核验五小时与周窗口及有效 `resetTime`；单个模型组缺失重置时间不会拖垮另一独立完整模型组。有任一模型组的两个窗口清楚可读时，`verified_meters` 显示该组；当额度不可核验时 `auto_ready` 保持 `false`。`check --instance antigravity --session-id <网页会话ID>` 在满足标记条件时直接给出可复制执行的 `mark_command`。默认中断策略 `antigravity_interruption_policy` 为 `operator_attested`（人工标记）；应用下方结构化额度补丁后可设为 `structured_auto`，由 fork 与侧车统一按无序集合校核 `agy` 原生 SQLite 轨迹库 `CortexStepErrorMessage` 中的结构化机器码（仅当同轮机器码一致为 `QUOTA_EXHAUSTED` 且对应模型组存在已耗尽窗口时自动入队；`INSUFFICIENT_G1_CREDITS_BALANCE` / `PREPAID_BALANCE_EXHAUSTED` 付费积分耗尽直接转人工处理；瞬时限流 429、仅有系统错误文案、多个冲突错误码或 WS 与原生证据不一致均不自动入队，并保留明确诊断与人工标记兜底），经 WebSocket 实时流及支持跨轮询有界补收的短轮次 `expectedRunId` 重放传回侧车。`check` 与 `status` 同时显示配置策略 `interruption_policy`、实际生效策略 `effective_interruption_policy`、`structured_quota_ready` 及 `structured_quota_version`。 [Google Antigravity 额度文档](https://antigravity.google/docs/cli/commands/usage/)
 
 ### fork 严格续聊、无限制权限溯源与结构化额度中断补丁
 
@@ -112,34 +112,36 @@ fork 2.29.1 的普通发送可能在模型设置失败时沿用旧模型，`agy`
 - 基础严格续聊补丁：`deploy/antigravity-strict-resume-2.29.1.patch`（`/health` 暴露 `antigravityStrictResume: 1`）。
 - 严格无限制续聊与轮次溯源增量补丁：`deploy/antigravity-strict-unrestricted-resume-2.29.1.patch`（`/health` 暴露 `antigravityStrictUnrestrictedResume: 1`，在服务端 SQLite 记录单轮最小非敏感权限溯源与撤销标记，不放宽 HTTP Agent API 或定时任务）。
 - 结构化额度中断识别增量补丁：`deploy/antigravity-structured-quota-2.29.1.patch`（基于已应用上一增量补丁的 fork 2.29.1，`/health` 暴露 `antigravityStructuredQuota: 1`，打通 `CortexStepErrorMessage` → `createCompleteMessage` 与消息契约 → WebSocket 实时流及短轮次 `expectedRunId` 重放）。
+- 结构化机器码一致性与冲突阻断增量补丁：`deploy/antigravity-structured-quota-strict-codes-2.29.1.patch`（基于已应用前序补丁的 fork 2.29.1，`/health` 暴露 `antigravityStructuredQuota: 2`，移除系统错误文案回退并按无序机器码集合拦截冲突错误码）。
 
-在无活跃 Antigravity 对话的空闲维护窗口，以 `research` 在宿主应用结构化额度增量补丁并启用 `structured_auto`（含重启后 `/health` 有界就绪等待）：
+对已上线 `antigravityStructuredQuota: 1` 的实例，在无活跃 Antigravity 对话的空闲维护窗口执行以下最短命令升级至 `antigravityStructuredQuota: 2`（含预检、`/health` 有界就绪等待与验收）：
 
 ```bash
 cd /home/research/workspace/projects/CloudCLIAutoResume
 fork_app=/home/research/services/cloudcli-antigravity/app
-quota_patch="$PWD/deploy/antigravity-structured-quota-2.29.1.patch"
-patch --batch --forward --fuzz=0 --dry-run -p1 -d "$fork_app" -i "$quota_patch" &&
-patch --batch --forward --fuzz=0 -p1 -d "$fork_app" -i "$quota_patch" &&
+strict_patch="$PWD/deploy/antigravity-structured-quota-strict-codes-2.29.1.patch"
+patch --batch --forward --fuzz=0 --dry-run -p1 -d "$fork_app" -i "$strict_patch" &&
+patch --batch --forward --fuzz=0 -p1 -d "$fork_app" -i "$strict_patch" &&
 pm2 restart cloudcli-antigravity &&
 for _ in $(seq 1 30); do
-  curl --noproxy 127.0.0.1 -fsS http://127.0.0.1:3102/health 2>/dev/null | grep -q '"antigravityStructuredQuota":1' && break
+  curl --noproxy 127.0.0.1 -fsS http://127.0.0.1:3102/health 2>/dev/null | grep -q '"antigravityStructuredQuota":2' && break
   sleep 0.5
 done &&
-curl --noproxy 127.0.0.1 -fsS http://127.0.0.1:3102/health | grep -q '"antigravityStructuredQuota":1' &&
+curl --noproxy 127.0.0.1 -fsS http://127.0.0.1:3102/health | grep -q '"antigravityStructuredQuota":2' &&
 .venv/bin/python -c '
 import json, pathlib
 p = pathlib.Path("~/.config/cloudcli-autoresume/config.json").expanduser()
 cfg = json.loads(p.read_text(encoding="utf-8"))
-cfg["antigravity_interruption_policy"] = "structured_auto"
-p.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+if cfg.get("antigravity_interruption_policy") != "structured_auto":
+    cfg["antigravity_interruption_policy"] = "structured_auto"
+    p.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 ' &&
 pm2 restart ecosystem.config.cjs --only cloudcli-autoresume --env auto --update-env &&
 pm2 save &&
 .venv/bin/python -B -m cloudcli_autoresume check --instance antigravity --quota --auto-ready
 ```
 
-预期见到 `fork_runtime: verified`、`strict_resume_ready: true`、`strict_unrestricted_ready: true`、`structured_quota_ready: true`、`effective_interruption_policy: structured_auto`、`effective_mode: auto`、`auto_ready: true` 和可读的模型组。补丁不能预检时停止，并核对当前 fork 版本。已应用的结构化额度增量补丁可在空闲维护窗口执行 `patch --batch --fuzz=0 -R -p1 -d "$fork_app" -i "$quota_patch" && pm2 restart cloudcli-antigravity` 回滚（侧车检测到 `structured_quota_ready: false` 会自动回退为 `effective_interruption_policy: operator_attested`，也可同步将 `config.json` 中 `antigravity_interruption_policy` 改回 `operator_attested` 并重启侧车）。
+预期见到 `fork_runtime: verified`、`strict_resume_ready: true`、`strict_unrestricted_ready: true`、`structured_quota_ready: true`、`structured_quota_version: 2`、`effective_interruption_policy: structured_auto`、`effective_mode: auto`、`auto_ready: true` 和可读的模型组。补丁不能预检时停止，并核对当前 fork 版本。可在空闲维护窗口按逆序执行 `patch --batch --fuzz=0 -R -p1 -d "$fork_app" -i "$strict_patch" && pm2 restart cloudcli-antigravity` 独立回滚该增量补丁。
 
 ### 专用会话隔离验收
 

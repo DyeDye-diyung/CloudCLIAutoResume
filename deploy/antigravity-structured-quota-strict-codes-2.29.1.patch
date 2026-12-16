@@ -1,0 +1,264 @@
+--- a/dist-server/server/index.js
++++ b/dist-server/server/index.js
+@@ -200,7 +200,7 @@
+             ? {
+                 antigravityStrictResume: 1,
+                 antigravityStrictUnrestrictedResume: 1,
+-                antigravityStructuredQuota: 1,
++                antigravityStructuredQuota: 2,
+             }
+             : {}),
+     });
+--- a/dist-server/server/modules/providers/list/antigravity/antigravity-runtime.provider.js
++++ b/dist-server/server/modules/providers/list/antigravity/antigravity-runtime.provider.js
+@@ -315,86 +315,144 @@
+     }
+     return fields;
+ }
++const ANTIGRAVITY_MACHINE_REASON_PATTERN = /^[A-Z][A-Z0-9_]{2,63}$/;
++function classifyAntigravityMachineReason(token) {
++    if (token === 'QUOTA_EXHAUSTED')
++        return 'quota';
++    if (token === 'INSUFFICIENT_G1_CREDITS_BALANCE' || token === 'PREPAID_BALANCE_EXHAUSTED')
++        return 'credits';
++    return 'other';
++}
++function collectAntigravityRpcDetailCategories(items, categories) {
++    for (const item of items) {
++        if (!item || typeof item !== 'object' || Array.isArray(item)) {
++            categories.add('invalid');
++            continue;
++        }
++        const typeUrl = typeof item['@type'] === 'string' ? item['@type'].trim() : '';
++        if (!typeUrl) {
++            categories.add('invalid');
++            continue;
++        }
++        if (!typeUrl.endsWith('/google.rpc.ErrorInfo'))
++            continue;
++        const reason = typeof item.reason === 'string' ? item.reason.trim() : '';
++        if (!reason || !ANTIGRAVITY_MACHINE_REASON_PATTERN.test(reason)) {
++            categories.add('invalid');
++            continue;
++        }
++        categories.add(classifyAntigravityMachineReason(reason));
++    }
++}
+ function classifyAntigravityCortexErrorDetails(detailsBytes) {
+-    let userMessage = '';
+-    let detailsCode = '';
++    let isBenign = false;
++    const httpCodes = new Set();
++    const detailsValues = [];
+     const rpcDetails = [];
+     for (const field of iterateProtoFields(detailsBytes)) {
+-        if (field.wireType !== 2 || !Buffer.isBuffer(field.value))
++        if (field.wireType === 0 && typeof field.value === 'number') {
++            if (field.fieldNo === 4 && Boolean(field.value))
++                isBenign = true;
++            else if (field.fieldNo === 7 && field.value > 0)
++                httpCodes.add(field.value);
++        }
++        else if (field.wireType === 2 && Buffer.isBuffer(field.value)) {
++            if (field.fieldNo === 5) {
++                const text = field.value.toString('utf8').trim();
++                if (text)
++                    detailsValues.push(text);
++            }
++            else if (field.fieldNo === 10) {
++                rpcDetails.push(field.value.toString('utf8').trim());
++            }
++        }
++    }
++    if (isBenign)
++        return null;
++    const categories = new Set();
++    for (const rawItem of rpcDetails) {
++        if (!rawItem) {
++            categories.add('invalid');
+             continue;
+-        if (field.fieldNo === 1)
+-            userMessage = field.value.toString('utf8').trim();
+-        else if (field.fieldNo === 5)
+-            detailsCode = field.value.toString('utf8').trim();
+-        else if (field.fieldNo === 10)
+-            rpcDetails.push(field.value.toString('utf8').trim());
+-    }
+-    for (const rawItem of rpcDetails) {
++        }
+         try {
+             const parsed = JSON.parse(rawItem);
+-            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
+-                continue;
+-            const typeUrl = typeof parsed['@type'] === 'string' ? parsed['@type'] : '';
+-            if (!typeUrl.endsWith('/google.rpc.ErrorInfo'))
+-                continue;
+-            const reason = typeof parsed.reason === 'string' ? parsed.reason.trim() : '';
+-            if (!reason)
+-                continue;
+-            if (reason === 'QUOTA_EXHAUSTED')
+-                return 'antigravity_model_quota_exhausted';
+-            if (reason === 'INSUFFICIENT_G1_CREDITS_BALANCE' || reason === 'PREPAID_BALANCE_EXHAUSTED')
+-                return 'antigravity_credits_exhausted';
+-            return null;
++            collectAntigravityRpcDetailCategories([parsed], categories);
+         }
+         catch {
+-            // Ignore malformed detail fragments.
+-        }
+-    }
+-    const upperDetails = detailsCode.toUpperCase();
+-    if (upperDetails === 'QUOTA_EXHAUSTED')
++            categories.add('invalid');
++        }
++    }
++    for (const detailVal of detailsValues) {
++        if (ANTIGRAVITY_MACHINE_REASON_PATTERN.test(detailVal)) {
++            if (detailVal !== 'RESOURCE_EXHAUSTED')
++                categories.add(classifyAntigravityMachineReason(detailVal));
++        }
++        else if (detailVal.startsWith('{')) {
++            try {
++                const parsedDetail = JSON.parse(detailVal);
++                if (parsedDetail && typeof parsedDetail === 'object' && !Array.isArray(parsedDetail)) {
++                    const errObj = parsedDetail.error && typeof parsedDetail.error === 'object' && !Array.isArray(parsedDetail.error)
++                        ? parsedDetail.error
++                        : parsedDetail;
++                    if (Array.isArray(errObj.details)) {
++                        collectAntigravityRpcDetailCategories(errObj.details, categories);
++                    }
++                }
++            }
++            catch {
++                // Non-JSON diagnostic text in field 5 is ignored.
++            }
++        }
++    }
++    if (categories.has('quota') && httpCodes.size > 0) {
++        for (const code of httpCodes) {
++            if (code !== 8 && code !== 429) {
++                categories.add('http_status_conflict');
++            }
++        }
++    }
++    if (categories.size !== 1 || categories.has('invalid') || categories.has('http_status_conflict'))
++        return null;
++    if (categories.has('quota'))
+         return 'antigravity_model_quota_exhausted';
+-    if (upperDetails === 'INSUFFICIENT_G1_CREDITS_BALANCE' || upperDetails === 'PREPAID_BALANCE_EXHAUSTED')
++    if (categories.has('credits'))
+         return 'antigravity_credits_exhausted';
+-    if (upperDetails === 'RATE_LIMIT_EXCEEDED' || upperDetails === 'MODEL_CAPACITY_EXHAUSTED' || upperDetails === 'VALIDATION_REQUIRED')
+-        return null;
+-    if (userMessage === 'You have exhausted your quota on this model.'
+-        || userMessage.startsWith('You have exhausted your quota on this model. ')) {
+-        return 'antigravity_model_quota_exhausted';
+-    }
+-    if (userMessage === 'Your AI credits balance is too low to continue.'
+-        || userMessage.startsWith('Your organization is out of prepaid AI credits.')) {
+-        return 'antigravity_credits_exhausted';
+-    }
+     return null;
+ }
+ function classifyAntigravityErrorStepPayload(payload) {
+     if (!Buffer.isBuffer(payload))
+-        return { isTerminal: false, terminalCode: null };
+-    let errorMessageBytes = null;
+-    for (const field of iterateProtoFields(payload)) {
+-        if (field.fieldNo === 24 && field.wireType === 2 && Buffer.isBuffer(field.value)) {
+-            errorMessageBytes = field.value;
+-        }
+-    }
+-    if (!errorMessageBytes)
+-        return { isTerminal: false, terminalCode: null };
+-    let detailsBytes = null;
+-    let shouldShowModel = false;
+-    let shouldShowUser = false;
+-    for (const field of iterateProtoFields(errorMessageBytes)) {
+-        if (field.fieldNo === 3 && field.wireType === 2 && Buffer.isBuffer(field.value))
+-            detailsBytes = field.value;
+-        else if (field.fieldNo === 4 && field.wireType === 0)
+-            shouldShowModel = Boolean(field.value);
+-        else if (field.fieldNo === 5 && field.wireType === 0)
+-            shouldShowUser = Boolean(field.value);
+-    }
+-    if (!shouldShowUser || shouldShowModel || !detailsBytes)
+-        return { isTerminal: false, terminalCode: null };
+-    return {
+-        isTerminal: true,
+-        terminalCode: classifyAntigravityCortexErrorDetails(detailsBytes),
+-    };
++        return { isTerminal: true, terminalCode: null };
++    try {
++        let errorMessageBytes = null;
++        for (const field of iterateProtoFields(payload)) {
++            if (field.fieldNo === 24 && field.wireType === 2 && Buffer.isBuffer(field.value)) {
++                errorMessageBytes = field.value;
++            }
++        }
++        if (!errorMessageBytes)
++            return { isTerminal: false, terminalCode: null };
++        let detailsBytes = null;
++        let shouldShowModel = false;
++        let shouldShowUser = false;
++        for (const field of iterateProtoFields(errorMessageBytes)) {
++            if (field.fieldNo === 3 && field.wireType === 2 && Buffer.isBuffer(field.value))
++                detailsBytes = field.value;
++            else if (field.fieldNo === 4 && field.wireType === 0)
++                shouldShowModel = Boolean(field.value);
++            else if (field.fieldNo === 5 && field.wireType === 0)
++                shouldShowUser = Boolean(field.value);
++        }
++        if (!shouldShowUser || shouldShowModel || !detailsBytes)
++            return { isTerminal: false, terminalCode: null };
++        return {
++            isTerminal: true,
++            terminalCode: classifyAntigravityCortexErrorDetails(detailsBytes),
++        };
++    }
++    catch {
++        return { isTerminal: true, terminalCode: null };
++    }
+ }
+ export function inspectAntigravityNativeTurnFailure(nativeId, minExclusiveUserStep = null) {
+     const dbPath = resolveNativeConversationDbPath(nativeId);
+@@ -420,15 +478,13 @@
+         if (rows.length >= 4096) {
+             return { settled: true, terminalCode: null, nativeStep: turnUserStep };
+         }
+-        let sawTerminalError = false;
+-        let terminalCode = null;
++        const terminalCodes = new Set();
+         for (const row of rows) {
+             if (row.step_type === 14) {
+                 return { settled: true, terminalCode: null, nativeStep: null };
+             }
+             if (row.step_type === 15) {
+-                sawTerminalError = false;
+-                terminalCode = null;
++                terminalCodes.clear();
+             }
+             else if (row.step_type === 17) {
+                 if (row.step_format !== 0) {
+@@ -436,14 +492,14 @@
+                 }
+                 const parsed = classifyAntigravityErrorStepPayload(row.step_payload);
+                 if (parsed.isTerminal) {
+-                    sawTerminalError = true;
+-                    terminalCode = parsed.terminalCode;
+-                }
+-            }
+-        }
++                    terminalCodes.add(parsed.terminalCode ?? 'non_quota_error');
++                }
++            }
++        }
++        const singleCode = terminalCodes.size === 1 ? Array.from(terminalCodes)[0] : null;
+         return {
+-            settled: sawTerminalError,
+-            terminalCode: sawTerminalError ? terminalCode : null,
++            settled: terminalCodes.size > 0,
++            terminalCode: singleCode && singleCode !== 'non_quota_error' ? singleCode : null,
+             nativeStep: turnUserStep,
+         };
+     }

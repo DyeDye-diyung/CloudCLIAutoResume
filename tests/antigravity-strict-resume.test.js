@@ -402,17 +402,38 @@ function encodeBoolField(fieldNo, flag) {
     return Buffer.concat([encodeVarint((fieldNo << 3) | 0), encodeVarint(flag ? 1 : 0)]);
 }
 
-function buildCortexErrorStep({ userMessage = '', details = '', rpcReason = '', showUser = true, showModel = false }) {
+function buildCortexErrorStep({
+    userMessage = '',
+    details = '',
+    rpcReason = '',
+    rpcReasons = [],
+    includeRetryInfo = false,
+    errorCode = 0,
+    isBenign = false,
+    showUser = true,
+    showModel = false,
+}) {
     const detParts = [];
     if (userMessage)
         detParts.push(encodeBytesField(1, userMessage));
+    if (isBenign)
+        detParts.push(encodeBoolField(4, true));
     if (details)
         detParts.push(encodeBytesField(5, details));
-    if (rpcReason) {
+    if (errorCode > 0)
+        detParts.push(Buffer.concat([encodeVarint((7 << 3) | 0), encodeVarint(errorCode)]));
+    const reasons = rpcReasons.length > 0 ? rpcReasons : (rpcReason ? [rpcReason] : []);
+    for (const reason of reasons) {
         detParts.push(encodeBytesField(10, JSON.stringify({
             '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
-            reason: rpcReason,
+            reason,
             domain: 'cloudcode-pa.googleapis.com',
+        })));
+    }
+    if (includeRetryInfo) {
+        detParts.push(encodeBytesField(10, JSON.stringify({
+            '@type': 'type.googleapis.com/google.rpc.RetryInfo',
+            retryDelay: '3600s',
         })));
     }
     const errMsg = Buffer.concat([
@@ -441,28 +462,82 @@ test('structured terminalCode and terminalNativeStep traverse ChatSessionWriter 
             payload: buildCortexErrorStep({
                 userMessage: 'You have exhausted your quota on this model.',
                 rpcReason: 'QUOTA_EXHAUSTED',
+                includeRetryInfo: true,
+                errorCode: 429,
             }),
             expectedCode: 'antigravity_model_quota_exhausted',
         },
         {
+            // Duplicate identical QUOTA_EXHAUSTED reasons remain valid.
             step: 32,
             promptErr: 'You have exhausted your quota on this model.',
             payload: buildCortexErrorStep({
                 userMessage: 'You have exhausted your quota on this model.',
+                rpcReasons: ['QUOTA_EXHAUSTED', 'QUOTA_EXHAUSTED'],
+                details: 'RESOURCE_EXHAUSTED',
             }),
             expectedCode: 'antigravity_model_quota_exhausted',
         },
         {
+            // Text-only quota message without structured machine code MUST NOT classify as quota!
             step: 34,
+            promptErr: 'You have exhausted your quota on this model.',
+            payload: buildCortexErrorStep({
+                userMessage: 'You have exhausted your quota on this model.',
+            }),
+            expectedCode: undefined,
+        },
+        {
+            // Text-only credits message without structured machine code MUST NOT classify as credits!
+            step: 36,
             promptErr: 'Your AI credits balance is too low to continue.',
             payload: buildCortexErrorStep({
                 userMessage: 'Your AI credits balance is too low to continue.',
-                rpcReason: 'INSUFFICIENT_G1_CREDITS_BALANCE',
+            }),
+            expectedCode: undefined,
+        },
+        {
+            // Semantically consistent credits reasons classify as credits exhausted.
+            step: 38,
+            promptErr: 'Your AI credits balance is too low to continue.',
+            payload: buildCortexErrorStep({
+                userMessage: 'Your AI credits balance is too low to continue.',
+                rpcReasons: ['INSUFFICIENT_G1_CREDITS_BALANCE', 'PREPAID_BALANCE_EXHAUSTED'],
             }),
             expectedCode: 'antigravity_credits_exhausted',
         },
         {
-            step: 36,
+            // Conflicting reasons (forward order) MUST NOT classify as quota!
+            step: 40,
+            promptErr: 'You have exhausted your quota on this model.',
+            payload: buildCortexErrorStep({
+                userMessage: 'You have exhausted your quota on this model.',
+                rpcReasons: ['QUOTA_EXHAUSTED', 'RATE_LIMIT_EXCEEDED'],
+            }),
+            expectedCode: undefined,
+        },
+        {
+            // Conflicting reasons (reverse order) MUST produce the exact same rejection!
+            step: 42,
+            promptErr: 'You have exhausted your quota on this model.',
+            payload: buildCortexErrorStep({
+                userMessage: 'You have exhausted your quota on this model.',
+                rpcReasons: ['RATE_LIMIT_EXCEEDED', 'QUOTA_EXHAUSTED'],
+            }),
+            expectedCode: undefined,
+        },
+        {
+            // Conflicting quota vs credits reasons in either order MUST reject!
+            step: 44,
+            promptErr: 'You have exhausted your quota on this model.',
+            payload: buildCortexErrorStep({
+                userMessage: 'You have exhausted your quota on this model.',
+                rpcReasons: ['QUOTA_EXHAUSTED', 'INSUFFICIENT_G1_CREDITS_BALANCE'],
+            }),
+            expectedCode: undefined,
+        },
+        {
+            step: 46,
             promptErr: 'Our servers are experiencing high traffic right now, please try again in a minute.',
             payload: buildCortexErrorStep({
                 userMessage: 'Our servers are experiencing high traffic right now, please try again in a minute.',
@@ -471,7 +546,7 @@ test('structured terminalCode and terminalNativeStep traverse ChatSessionWriter 
             expectedCode: undefined,
         },
         {
-            step: 38,
+            step: 48,
             promptErr: 'Internal tool execution error',
             payload: buildCortexErrorStep({
                 userMessage: 'Internal tool execution error',
