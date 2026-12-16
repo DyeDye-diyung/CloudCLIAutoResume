@@ -665,4 +665,5 @@ test.after(async () => {
     chatRunRegistry.clearAll();
     closeConnection();
     summary.close();
+    fs.rmSync(fixture, { recursive: true, force: true });
 });
