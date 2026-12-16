@@ -73,6 +73,32 @@ readline.createInterface({input: process.stdin}).on('line', line => {
         .run(Number(process.env.STRICT_TEST_NEXT_STEP), process.env.STRICT_TEST_NATIVE);
       db.close();
     }
+    if (process.env.STRICT_TEST_CONTROL_FILE && fs.existsSync(process.env.STRICT_TEST_CONTROL_FILE)) {
+      const ctl = JSON.parse(fs.readFileSync(process.env.STRICT_TEST_CONTROL_FILE, 'utf8'));
+      const Database = require(SQLITE_MODULE);
+      const path = require('node:path');
+      if (ctl.summaryStep !== undefined) {
+        const sdb = new Database(path.join(process.env.CLOUDCLI_ANTIGRAVITY_DATA_DIR, 'conversation_summaries.db'));
+        sdb.prepare('UPDATE conversation_summaries SET last_user_input_step_index = ? WHERE conversation_id = ?')
+          .run(Number(ctl.summaryStep), process.env.STRICT_TEST_NATIVE);
+        sdb.close();
+      }
+      if (ctl.convDb && ctl.userStep !== undefined) {
+        const cdb = new Database(ctl.convDb);
+        cdb.exec('CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL, step_payload BLOB NOT NULL, step_format INTEGER NOT NULL DEFAULT 0)');
+        const uStep = Number(ctl.userStep);
+        cdb.prepare('INSERT OR REPLACE INTO steps(idx, step_type, status, step_payload, step_format) VALUES (?, 14, 3, ?, 0)')
+          .run(uStep, Buffer.from([0x08, 14]));
+        if (ctl.errorPayloadHex) {
+          cdb.prepare('INSERT OR REPLACE INTO steps(idx, step_type, status, step_payload, step_format) VALUES (?, 17, 5, ?, 0)')
+            .run(uStep + 1, Buffer.from(ctl.errorPayloadHex, 'hex'));
+        }
+        cdb.close();
+      }
+      if (ctl.promptError) {
+        error = { code: -32603, message: ctl.promptError };
+      }
+    }
     if (process.env.STRICT_TEST_TRANSCRIPT_FILE && process.env.STRICT_TEST_TRANSCRIPT_STEP !== undefined) {
       const filler = JSON.stringify({ type: 'TOOL_CALL', step_index: 1, summary: '中文多字节边界测试'.repeat(600) }) + '\\n';
       fs.writeFileSync(
@@ -354,6 +380,209 @@ test('first-turn step 0 with summary -1 and multi-chunk UTF-8 transcript records
 
     fs.rmSync(transcriptPath, { force: true });
     summary.prepare('UPDATE conversation_summaries SET last_user_input_step_index = 17, not_fully_idle = 0 WHERE conversation_id = ?').run(nativeId);
+});
+
+function encodeVarint(num) {
+    const out = [];
+    let val = BigInt(num);
+    while (val >= 0x80n) {
+        out.push(Number((val & 0x7fn) | 0x80n));
+        val >>= 7n;
+    }
+    out.push(Number(val));
+    return Buffer.from(out);
+}
+
+function encodeBytesField(fieldNo, buf) {
+    const data = Buffer.isBuffer(buf) ? buf : Buffer.from(buf, 'utf8');
+    return Buffer.concat([encodeVarint((fieldNo << 3) | 2), encodeVarint(data.length), data]);
+}
+
+function encodeBoolField(fieldNo, flag) {
+    return Buffer.concat([encodeVarint((fieldNo << 3) | 0), encodeVarint(flag ? 1 : 0)]);
+}
+
+function buildCortexErrorStep({ userMessage = '', details = '', rpcReason = '', showUser = true, showModel = false }) {
+    const detParts = [];
+    if (userMessage)
+        detParts.push(encodeBytesField(1, userMessage));
+    if (details)
+        detParts.push(encodeBytesField(5, details));
+    if (rpcReason) {
+        detParts.push(encodeBytesField(10, JSON.stringify({
+            '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+            reason: rpcReason,
+            domain: 'cloudcode-pa.googleapis.com',
+        })));
+    }
+    const errMsg = Buffer.concat([
+        encodeBytesField(3, Buffer.concat(detParts)),
+        ...(showModel ? [encodeBoolField(4, true)] : []),
+        ...(showUser ? [encodeBoolField(5, true)] : []),
+    ]);
+    return encodeBytesField(24, errMsg);
+}
+
+test('structured terminalCode and terminalNativeStep traverse ChatSessionWriter contract and expectedRunId WS replay', async () => {
+    await closeAntigravityAcpSessions();
+    chatRunRegistry.clearAll();
+    const convDbPath = path.join(fixture, 'conversations', `${nativeId}.db`);
+    const quotaAppId = 'quota-chain-app';
+    sessionsDb.createAppSession(quotaAppId, 'antigravity', workspace);
+    sessionsDb.assignProviderSessionId(quotaAppId, nativeId);
+    sessionsDb.setSessionModel(quotaAppId, settings.model);
+    sessionsDb.setSessionEffort(quotaAppId, settings.effort);
+    sessionsDb.setSessionPermissionMode(quotaAppId, 'bypassPermissions');
+
+    const cases = [
+        {
+            step: 30,
+            promptErr: 'You have exhausted your quota on this model.',
+            payload: buildCortexErrorStep({
+                userMessage: 'You have exhausted your quota on this model.',
+                rpcReason: 'QUOTA_EXHAUSTED',
+            }),
+            expectedCode: 'antigravity_model_quota_exhausted',
+        },
+        {
+            step: 32,
+            promptErr: 'You have exhausted your quota on this model.',
+            payload: buildCortexErrorStep({
+                userMessage: 'You have exhausted your quota on this model.',
+            }),
+            expectedCode: 'antigravity_model_quota_exhausted',
+        },
+        {
+            step: 34,
+            promptErr: 'Your AI credits balance is too low to continue.',
+            payload: buildCortexErrorStep({
+                userMessage: 'Your AI credits balance is too low to continue.',
+                rpcReason: 'INSUFFICIENT_G1_CREDITS_BALANCE',
+            }),
+            expectedCode: 'antigravity_credits_exhausted',
+        },
+        {
+            step: 36,
+            promptErr: 'Our servers are experiencing high traffic right now, please try again in a minute.',
+            payload: buildCortexErrorStep({
+                userMessage: 'Our servers are experiencing high traffic right now, please try again in a minute.',
+                rpcReason: 'RATE_LIMIT_EXCEEDED',
+            }),
+            expectedCode: undefined,
+        },
+        {
+            step: 38,
+            promptErr: 'Internal tool execution error',
+            payload: buildCortexErrorStep({
+                userMessage: 'Internal tool execution error',
+            }),
+            expectedCode: undefined,
+        },
+    ];
+
+    const liveConn = { readyState: 1, sent: [], send(raw) { this.sent.push(JSON.parse(raw)); } };
+    const controlFile = path.join(fixture, 'prompt-control.json');
+    connectedClients.add(liveConn);
+    try {
+        process.env.STRICT_TEST_CONTROL_FILE = controlFile;
+        for (const item of cases) {
+            liveConn.sent.length = 0;
+            summary.prepare('UPDATE conversation_summaries SET last_user_input_step_index = ? WHERE conversation_id = ?')
+                .run(item.step - 1, nativeId);
+            fs.writeFileSync(controlFile, JSON.stringify({
+                convDb: convDbPath,
+                summaryStep: item.step,
+                userStep: item.step,
+                errorPayloadHex: item.payload.toString('hex'),
+                promptError: item.promptErr,
+            }));
+
+            const run = chatRunRegistry.startRun({
+                appSessionId: quotaAppId,
+                userId: 1,
+                provider: 'antigravity',
+                providerSessionId: nativeId,
+                connection: liveConn,
+            });
+            assert.ok(run);
+            await assert.rejects(
+                runtime.run('trigger turn', {
+                    ...settings, permissionMode: 'bypassPermissions', sessionId: quotaAppId, cwd: workspace,
+                }, run.writer, context),
+            );
+
+            const completeFrame = liveConn.sent.find((f) => f.kind === 'complete');
+            assert.ok(completeFrame, 'live complete frame emitted');
+            assert.equal(completeFrame.success, false);
+            assert.equal(completeFrame.aborted, false);
+            assert.equal(completeFrame.exitCode, 1);
+            assert.equal(completeFrame.terminalCode, item.expectedCode);
+            assert.equal(
+                completeFrame.terminalNativeStep,
+                item.expectedCode ? item.step : undefined,
+            );
+
+            // Fast sub-100ms bypassPermissions failure recorded turn provenance before complete!
+            const prov = readAntigravityTurnProvenance(quotaAppId);
+            assert.equal(prov?.nativeStep, item.step);
+            assert.equal(prov?.permissionMode, 'bypassPermissions');
+            assert.equal(prov?.skipPermissions, true);
+
+            // Verify recentCompleted listing + chat.subscribe(expectedRunId) WS replay vs normal browser subscribe.
+            const recent = chatRunRegistry.listRecentCompletedRuns().find((r) => r.sessionId === quotaAppId);
+            assert.ok(recent);
+            assert.equal(recent.runId, run.runId);
+            assert.equal(recent.lastSeq, completeFrame.seq);
+
+            const subSocket = new EventEmitter();
+            subSocket.readyState = 1;
+            const subFrames = [];
+            subSocket.send = (raw) => subFrames.push(JSON.parse(raw));
+            handleChatConnection(subSocket, { user: { id: 1 } }, {
+                runtime: {
+                    hasRuntime: () => true,
+                    hasBackgroundWork: () => false,
+                    isBackgroundWorkPending: () => false,
+                    getPendingApprovalsForSession: () => [],
+                    getBackgroundTasksForSession: () => [],
+                },
+            });
+            const sendSub = (frame) => subSocket.listeners('message')[0](JSON.stringify(frame));
+
+            // Normal browser subscribe (no expectedRunId) does NOT replay completed frames.
+            sendSub({ type: 'chat.subscribe', sessions: [{ sessionId: quotaAppId, lastSeq: 0 }] });
+            assert.equal(subFrames.filter((f) => f.kind === 'complete').length, 0);
+
+            // Sidecar subscribe with expectedRunId replays exact run frames ending with complete + terminalCode!
+            subFrames.length = 0;
+            sendSub({
+                type: 'chat.subscribe',
+                sessions: [{
+                    sessionId: quotaAppId,
+                    lastSeq: 0,
+                    replayScope: 'current_run',
+                    expectedRunId: run.runId,
+                }],
+            });
+            const ack = subFrames.find((f) => f.kind === 'chat_subscribed');
+            assert.ok(ack);
+            assert.equal(ack.activeRunId, run.runId);
+            assert.equal(ack.stale, false);
+            assert.equal(ack.replayCompleteForCurrentRun, true);
+            const replayedComplete = subFrames.find((f) => f.kind === 'complete');
+            assert.ok(replayedComplete);
+            assert.equal(replayedComplete.terminalCode, item.expectedCode);
+            assert.equal(replayedComplete.terminalNativeStep, item.expectedCode ? item.step : undefined);
+            subSocket.emit('close');
+        }
+    }
+    finally {
+        delete process.env.STRICT_TEST_CONTROL_FILE;
+        connectedClients.delete(liveConn);
+        fs.rmSync(controlFile, { force: true });
+        fs.rmSync(convDbPath, { force: true });
+        summary.prepare('UPDATE conversation_summaries SET last_user_input_step_index = 17, not_fully_idle = 0 WHERE conversation_id = ?').run(nativeId);
+    }
 });
 
 test.after(async () => {

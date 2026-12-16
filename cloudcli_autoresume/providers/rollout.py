@@ -13,7 +13,9 @@ from .base import Session
 
 
 _MAX_HEADER = 1024 * 1024
-_MAX_TAIL = 8 * 1024 * 1024
+_FAST_TAIL = 8 * 1024 * 1024
+_MAX_TAIL = 256 * 1024 * 1024
+_MAX_LINE = 64 * 1024 * 1024
 _OPTION_KEYS = (
     "approval_policy", "approvals_reviewer", "sandbox_policy", "permission_profile",
     "file_system_sandbox_policy",
@@ -294,19 +296,44 @@ class CodexRollout:
         self.sessions = Path(codex_home) / "sessions"
 
     def latest(self, session: Session) -> TurnEvidence | None:
-        turns = self._read(session)
-        return turns[-1][0] if turns else None
+        return self.latest_with_issue(session)[0]
+
+    def latest_with_issue(self, session: Session) -> tuple[TurnEvidence | None, str | None]:
+        turns, meta = self._read_with_meta(session, min_turns=1)
+        if turns:
+            return turns[-1][0], None
+        if meta.get("at_ceiling") and meta.get("orphan_turn_event"):
+            return None, "rollout_turn_exceeds_scan_limit"
+        return None, None
 
     def terminal_for_run(self, session: Session, started_at: float, observed_at: float) -> TurnEvidence | None:
         """Reject the candidate if the run boundary spans an intervening turn."""
-        candidates = [turn for turn, _ in self._read(session) if turn.started_at >= started_at]
+        return self.terminal_for_run_with_issue(session, started_at, observed_at)[0]
+
+    def terminal_for_run_with_issue(
+        self, session: Session, started_at: float, observed_at: float,
+    ) -> tuple[TurnEvidence | None, str | None]:
+        turns, meta = self._read_with_meta(session, min_turns=1, cover_since=started_at)
+        candidates = [turn for turn, _ in turns if turn.started_at >= started_at]
+        if len(candidates) > 1:
+            return None, None
+        if meta.get("at_ceiling"):
+            first_ts = meta.get("first_ts")
+            predecessor_covered = (
+                (bool(turns) and turns[0][0].started_at < started_at)
+                or (first_ts is not None and first_ts < started_at - 2)
+            )
+            if not candidates and meta.get("orphan_turn_event"):
+                return None, "rollout_turn_exceeds_scan_limit"
+            if len(candidates) == 1 and meta.get("orphan_turn_event") and not predecessor_covered:
+                return None, "rollout_turn_exceeds_scan_limit"
         if len(candidates) != 1:
-            return None
+            return None, None
         turn = candidates[0]
         if (turn.started_at - started_at <= 120 and turn.finished_at is not None
                 and turn.started_at <= turn.finished_at <= observed_at + 2):
-            return turn
-        return None
+            return turn, None
+        return None, None
 
     def creator_matches(
         self, session: Session, account_id: str, user_id: str, *, cloudcli: bool = False,
@@ -326,18 +353,26 @@ class CodexRollout:
     def match_resume(
         self, session: Session, previous_turn_id: str, sent_after: float, message: str,
     ) -> TurnEvidence | None:
+        return self.match_resume_with_issue(session, previous_turn_id, sent_after, message)[0]
+
+    def match_resume_with_issue(
+        self, session: Session, previous_turn_id: str, sent_after: float, message: str,
+    ) -> tuple[TurnEvidence | None, str | None]:
         if not message or not previous_turn_id:
-            return None
-        turns = self._read(session, message)
+            return None, None
+        turns, meta = self._read_with_meta(session, message, min_turns=2)
         if len(turns) < 2:
-            return None
+            if meta.get("at_ceiling") and meta.get("orphan_turn_event"):
+                if not turns or (len(turns) == 1 and turns[0][1] and turns[0][0].started_at >= sent_after):
+                    return None, "resume_rollout_exceeds_scan_limit"
+            return None, None
         previous = turns[-2][0]
         turn, matches = turns[-1]
         if (previous.turn_id == previous_turn_id and previous.status in ("completed", "failed")
                 and previous.finished_at is not None and previous.finished_at <= sent_after
                 and turn.started_at >= sent_after and matches):
-            return turn
-        return None
+            return turn, None
+        return None, None
 
     def _path(self, provider_id: str) -> Path | None:
         thread_id = UUID(provider_id)
@@ -380,30 +415,80 @@ class CodexRollout:
         return meta
 
     def _read(self, session: Session, message: str | None = None) -> list[tuple[TurnEvidence, bool]]:
+        return self._read_with_meta(session, message, min_turns=1)[0]
+
+    def _read_with_meta(
+        self,
+        session: Session,
+        message: str | None = None,
+        *,
+        min_turns: int = 1,
+        cover_since: float | None = None,
+    ) -> tuple[list[tuple[TurnEvidence, bool]], dict]:
         try:
             with self._open(session) as stream:
                 fd = stream.fileno()
                 info = os.fstat(fd)
+                initial_size = info.st_size
                 self._header(stream, session)
                 head_end = stream.tell()
-                start = max(head_end, info.st_size - _MAX_TAIL)
-                stream.seek(start)
-                remaining = info.st_size - start
-                if start > head_end:
-                    stream.seek(start - 1)
-                    if stream.read(1) != b"\n":
-                        remaining -= len(stream.readline(remaining))
-                turns = self._turns(stream, remaining, session, message)
-                if os.fstat(fd).st_size != info.st_size:
-                    return []
-                return turns
+                ceiling = max(1, _MAX_TAIL)
+                window = min(_FAST_TAIL, ceiling)
+                while True:
+                    start = max(head_end, initial_size - window)
+                    truncated = start > head_end
+                    stream.seek(start)
+                    remaining = initial_size - start
+                    if truncated:
+                        stream.seek(start - 1)
+                        if stream.read(1) != b"\n":
+                            skipped = stream.readline(min(remaining, _MAX_LINE))
+                            if not skipped.endswith(b"\n") and len(skipped) < remaining:
+                                return [], {"corrupt": True}
+                            remaining -= len(skipped)
+                    turns, meta = self._turns_with_meta(stream, remaining, session, message, truncated=truncated)
+                    if os.fstat(fd).st_size != initial_size:
+                        return [], {"concurrent_change": True}
+                    if meta["corrupt"]:
+                        return [], meta
+                    need_more = False
+                    if truncated and not meta["rolled_back"]:
+                        if len(turns) < min_turns:
+                            need_more = True
+                        elif cover_since is not None:
+                            first_ts = meta["first_ts"]
+                            covered = (
+                                (bool(turns) and turns[0][0].started_at < cover_since)
+                                or (
+                                    first_ts is not None
+                                    and first_ts < cover_since - 2
+                                    and not meta["orphan_turn_event"]
+                                )
+                            )
+                            if not covered:
+                                need_more = True
+                    if need_more and window < ceiling:
+                        window = min(ceiling, max(window * 4, _FAST_TAIL))
+                        continue
+                    return turns, {
+                        **meta,
+                        "truncated": truncated,
+                        "at_ceiling": truncated and window >= ceiling,
+                    }
         except (OSError, ValueError, OverflowError, RecursionError):
-            return []
+            return [], {"corrupt": True}
 
     @staticmethod
     def _turns(
         stream: BinaryIO, remaining: int, session: Session, message: str | None,
     ) -> list[tuple[TurnEvidence, bool]]:
+        turns, meta = CodexRollout._turns_with_meta(stream, remaining, session, message, truncated=False)
+        return [] if meta["corrupt"] else turns
+
+    @staticmethod
+    def _turns_with_meta(
+        stream: BinaryIO, remaining: int, session: Session, message: str | None, *, truncated: bool = False,
+    ) -> tuple[list[tuple[TurnEvidence, bool]], dict]:
         turns: list[tuple[TurnEvidence, bool]] = []
         seen_turns: set[str] = set()
         turn = None
@@ -416,12 +501,17 @@ class CodexRollout:
         pending_applied: list[dict] = []
         candidate = False
         user_count = 0
+        orphan_turn_event = False
+        rolled_back = False
+        first_ts: float | None = None
         while remaining > 0:
-            line = stream.readline(remaining)
-            if not line.endswith(b"\n"):
-                return []
+            line = stream.readline(min(remaining, _MAX_LINE))
+            if not line or not line.endswith(b"\n"):
+                return [], {"corrupt": True, "orphan_turn_event": orphan_turn_event, "rolled_back": rolled_back, "first_ts": first_ts}
             remaining -= len(line)
             row = _record(json.loads(line))
+            if first_ts is None and isinstance(row.get("timestamp"), str):
+                first_ts = _timestamp(row.get("timestamp"))
             payload = _record(row.get("payload"))
             entry = row.get("type")
             if entry not in ("turn_context", "event_msg"):
@@ -430,7 +520,7 @@ class CodexRollout:
             turn_id = payload.get("turn_id")
             if event in ("task_started", "turn_started"):
                 if not _text(turn_id) or turn_id in seen_turns:
-                    return []
+                    return [], {"corrupt": True, "orphan_turn_event": orphan_turn_event, "rolled_back": rolled_back, "first_ts": first_ts}
                 seen_turns.add(turn_id)
                 turn = TurnEvidence(turn_id, _timestamp(row.get("timestamp")))
                 if "collaboration_mode_kind" in payload:
@@ -455,8 +545,12 @@ class CodexRollout:
                 # A rollback invalidates the observed predecessor relationship.
                 turns.clear()
                 turn = None
+                rolled_back = True
+                orphan_turn_event = False
                 continue
             if turn is None:
+                if truncated and not rolled_back:
+                    orphan_turn_event = True
                 continue
             if event == "thread_settings_applied":
                 if payload.get("thread_id") in (None, session.provider_id):
@@ -501,7 +595,7 @@ class CodexRollout:
                         turn.meter_bucket = turn.meter_plan = None
                 continue
             if event == "turn_aborted" and not turn_id:
-                return []
+                return [], {"corrupt": True, "orphan_turn_event": orphan_turn_event, "rolled_back": rolled_back, "first_ts": first_ts}
             if event in ("user_message", "agent_message") and turn_id not in (None, turn.turn_id):
                 continue
             if event == "user_message":
@@ -513,11 +607,11 @@ class CodexRollout:
                 turn.work_started |= bool((_text(payload.get("message")) or "").strip())
             elif turn_id != turn.turn_id:
                 if event == "turn_context" or event in ("task_complete", "turn_complete", "turn_aborted"):
-                    return []
+                    return [], {"corrupt": True, "orphan_turn_event": orphan_turn_event, "rolled_back": rolled_back, "first_ts": first_ts}
                 continue
             elif event == "turn_context":
                 if payload.get("cwd") != session.project_path:
-                    return []
+                    return [], {"corrupt": True, "orphan_turn_event": orphan_turn_event, "rolled_back": rolled_back, "first_ts": first_ts}
                 _record_context(turn, payload, start_collaboration=start_collaboration)
                 if pending_applied and turn.model is not None:
                     for applied in pending_applied:
@@ -538,4 +632,9 @@ class CodexRollout:
                 _record_terminal(turn, payload.get("error"), effective_limits,
                                  billing_reached=billing_reached, meter_conflict=meter_conflict)
             turns[-1] = (turn, candidate)
-        return turns
+        return turns, {
+            "corrupt": False,
+            "orphan_turn_event": orphan_turn_event,
+            "rolled_back": rolled_back,
+            "first_ts": first_ts,
+        }

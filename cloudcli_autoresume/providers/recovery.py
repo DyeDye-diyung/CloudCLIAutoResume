@@ -22,8 +22,15 @@ class CodexRecovery:
             return None
         if not session or session.provider != "codex":
             return session
-        turn = self.rollout.latest(session)
-        return self._session_with_turn(session, turn) if turn else session
+        if hasattr(self.rollout, "latest_with_issue"):
+            turn, scan_issue = self.rollout.latest_with_issue(session)
+        else:
+            turn, scan_issue = self.rollout.latest(session), None
+        if turn:
+            return self._session_with_turn(session, turn)
+        if scan_issue:
+            return replace(session, settings_verified=False, settings_reason=scan_issue)
+        return session
 
     def _session_with_turn(self, session, turn):
         scope = self._scope(session, turn)
@@ -100,8 +107,34 @@ class CodexRecovery:
             ):
                 del self.awaiting_terminal[app_id]
                 continue
-            turn = self.rollout.terminal_for_run(native, run_at, event.observed_at)
+            if hasattr(self.rollout, "terminal_for_run_with_issue"):
+                turn, scan_issue = self.rollout.terminal_for_run_with_issue(native, run_at, event.observed_at)
+            else:
+                turn, scan_issue = self.rollout.terminal_for_run(native, run_at, event.observed_at), None
             if not turn:
+                if scan_issue:
+                    del self.awaiting_terminal[app_id]
+                    baseline = batch.cursors.get("baseline_ms", 0) / 1000
+                    if baseline < event.observed_at:
+                        updated_event = replace(
+                            event,
+                            session=replace(native, settings_verified=False, settings_reason=scan_issue),
+                            kind="failed",
+                            coverage_complete=True,
+                            error_code=scan_issue,
+                            confirmed=False,
+                        )
+                        replaced = False
+                        for idx, item in enumerate(events):
+                            if (
+                                item.session.app_id == app_id
+                                and item.run_id == event.run_id
+                                and not item.confirmed
+                            ):
+                                events[idx] = updated_event
+                                replaced = True
+                        if not replaced:
+                            events.append(updated_event)
                 continue
             del self.awaiting_terminal[app_id]
             baseline = batch.cursors.get("baseline_ms", 0) / 1000
@@ -125,8 +158,13 @@ class CodexRecovery:
         for name in ("app_id", "provider_id", "provider", "project_id", "project_path"):
             if getattr(current, name) != getattr(session, name):
                 return "resume_session_identity_mismatch"
-        turn = self.rollout.match_resume(session, session.latest_turn_id, sent_after, message)
+        if hasattr(self.rollout, "match_resume_with_issue"):
+            turn, scan_issue = self.rollout.match_resume_with_issue(session, session.latest_turn_id, sent_after, message)
+        else:
+            turn, scan_issue = self.rollout.match_resume(session, session.latest_turn_id, sent_after, message), None
         if not turn:
+            if scan_issue and current.running is False:
+                return scan_issue
             return None
         if turn.settings_issue:
             return turn.settings_issue

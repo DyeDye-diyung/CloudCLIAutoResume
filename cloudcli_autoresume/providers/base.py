@@ -88,6 +88,7 @@ class RunEvent:
     bucket_ids: tuple[str, ...] = ()
     retry_at: float | None = None
     confirmed: bool = False
+    native_step: int | None = None
 
 
 @dataclass(frozen=True)

@@ -336,6 +336,31 @@ class CodexBindingTest(unittest.TestCase):
         with self.assertRaisesRegex(_Unverified, "runtime_rollout_turn_changed"):
             _rollout_bucket(*args, 0, "turn-a", identity)
 
+        # >4 MiB single turn still resolves meter bucket cleanly via bounded backward streaming.
+        filler = json.dumps(frame("response_item", opaque="z" * 65536)) + "\n"
+        with path.open("w") as stream:
+            stream.write(json.dumps(frames[0]) + "\n")
+            stream.write(json.dumps(frames[1]) + "\n")
+            stream.write(json.dumps(frames[2]) + "\n")
+            for _ in range(90):  # ~5.8 MiB > old 4 MiB _rollout_bucket tail
+                stream.write(filler)
+            stream.write(json.dumps(frames[3]) + "\n")
+        self.assertGreater(path.stat().st_size, 5 * 1024 * 1024)
+        self.assertEqual(_rollout_bucket(*args, 0, "turn-a", identity), "codex")
+
+        # Mid-file line exceeding _MAX_LINE must fail closed rather than breaking early and accepting prior meter.
+        with patch("cloudcli_autoresume.providers.binding._MAX_LINE", 1024):
+            with self.assertRaisesRegex(_Unverified, "runtime_rollout_frame_invalid"):
+                _rollout_bucket(*args, 0, "turn-a", identity)
+
+        # Turn whose entire scan ceiling consists of post-start response_item lines raises scan-limit error.
+        with (
+            patch("cloudcli_autoresume.providers.binding._ROLLOUT_READ_LIMIT", 64 * 1024),
+            patch("cloudcli_autoresume.providers.binding._ROLLOUT_MAX_SCAN", 128 * 1024),
+        ):
+            with self.assertRaisesRegex(_Unverified, "runtime_rollout_turn_exceeds_scan_limit"):
+                _rollout_bucket(*args, 0, "turn-a", identity)
+
     def test_capture_reads_meter_after_captured_child_has_exited(self):
         now = time.time()
         uptime = float(Path("/proc/uptime").read_text().split()[0])

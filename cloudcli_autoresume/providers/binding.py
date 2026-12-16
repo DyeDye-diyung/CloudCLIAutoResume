@@ -27,6 +27,7 @@ from .rollout import (
     _BUCKET,
     _CREDIT_LIMITS,
     _KNOWN_REACHED_TYPES,
+    _MAX_LINE,
     is_empty_auxiliary_rate_limit,
 )
 
@@ -55,6 +56,7 @@ _RECHECKABLE_CONFIG = {
 }
 _METADATA_LIMIT = 128 * 1024
 _ROLLOUT_READ_LIMIT = 4 * 1024 * 1024
+_ROLLOUT_MAX_SCAN = 256 * 1024 * 1024
 
 
 class _Unverified(ValueError):
@@ -697,66 +699,97 @@ def _rollout_bucket(
             "codex_sdk_ts", "openai", identity[0], identity[1],
         ):
             raise _Unverified("runtime_rollout_identity_unverified")
-        start = source.tell()
+        head_end = source.tell()
         end = os.fstat(source.fileno()).st_size
-        if end - start > _ROLLOUT_READ_LIMIT:
-            source.seek(end - _ROLLOUT_READ_LIMIT - 1)
-            if source.read(1) != b"\n":
-                source.readline(_ROLLOUT_READ_LIMIT)
-        frames = source.read(end - source.tell())
-    seen_turn = False
-    completed = False
-    picked_model = None
-    buckets = set()
-    for frame in frames.split(b"\n")[:-1]:
-        data = json.loads(frame)
-        if not isinstance(data, dict):
-            raise _Unverified("runtime_rollout_frame_invalid")
-        if data.get("type") not in {"turn_context", "event_msg"}:
-            continue
-        stamp = datetime.fromisoformat(data["timestamp"])
-        if stamp.tzinfo is None:
-            raise _Unverified("runtime_rollout_timestamp_invalid")
-        if stamp.timestamp() * 1000 < started_ms:
-            continue
-        payload = data["payload"]
-        if not isinstance(payload, dict):
-            raise _Unverified("runtime_rollout_frame_invalid")
-        if data["type"] == "event_msg" and payload.get("type") == "task_started":
-            if seen_turn or payload.get("turn_id") != turn_id:
-                raise _Unverified("runtime_rollout_turn_changed")
-            seen_turn = True
-        elif not seen_turn or completed:
-            continue
-        elif data["type"] == "turn_context" and payload.get("turn_id") == turn_id:
-            picked_model = payload.get("model")
-        elif data["type"] == "event_msg" and payload.get("type") == "token_count" and picked_model == session.model:
-            meter = payload.get("rate_limits")
-            if isinstance(meter, dict):
-                lid = meter.get("limit_id")
-                reached = meter.get("rate_limit_reached_type")
-                spend = meter.get("spend_control_reached")
-                if (not isinstance(lid, str) or not _BUCKET.fullmatch(lid)
-                        or spend not in (None, False)
-                        or (reached is not None and (not isinstance(reached, str)
-                                                     or reached not in _KNOWN_REACHED_TYPES
-                                                     or reached in _CREDIT_LIMITS | {"spend_control_reached"}))
-                        or any(meter.get(w) is not None and not isinstance(meter.get(w), dict)
-                               for w in ("primary", "secondary"))):
-                    raise _Unverified("runtime_model_bucket_unverified")
-                if is_empty_auxiliary_rate_limit(meter) and lid not in buckets:
-                    if meter.get("plan_type") not in (None, identity[2]):
-                        raise _Unverified("runtime_rollout_plan_unverified")
+        ceiling = max(1, _ROLLOUT_MAX_SCAN)
+        window = min(_ROLLOUT_READ_LIMIT, ceiling)
+        while True:
+            seek_start = max(head_end, end - window)
+            truncated = seek_start > head_end
+            source.seek(seek_start)
+            remaining = end - seek_start
+            if truncated:
+                source.seek(seek_start - 1)
+                if source.read(1) != b"\n":
+                    skipped = source.readline(min(remaining, _MAX_LINE))
+                    if not skipped.endswith(b"\n") and len(skipped) < remaining:
+                        raise _Unverified("runtime_rollout_frame_invalid")
+                    remaining -= len(skipped)
+            seen_turn = False
+            completed = False
+            picked_model = None
+            buckets = set()
+            saw_post_start_frame = False
+            first_ts_ms = None
+            while remaining > 0:
+                frame = source.readline(min(remaining, _MAX_LINE))
+                if not frame:
+                    break
+                remaining -= len(frame)
+                if not frame.endswith(b"\n"):
+                    if remaining > 0 or len(frame) >= _MAX_LINE:
+                        raise _Unverified("runtime_rollout_frame_invalid")
+                    # Trailing partial write while the live turn is still appending.
+                    break
+                data = json.loads(frame)
+                if not isinstance(data, dict):
+                    raise _Unverified("runtime_rollout_frame_invalid")
+                stamp = datetime.fromisoformat(data["timestamp"])
+                if stamp.tzinfo is None:
+                    raise _Unverified("runtime_rollout_timestamp_invalid")
+                ts_ms = stamp.timestamp() * 1000
+                if first_ts_ms is None:
+                    first_ts_ms = ts_ms
+                if ts_ms < started_ms:
                     continue
-                if meter.get("plan_type") != identity[2]:
-                    raise _Unverified("runtime_rollout_plan_unverified")
-                buckets.add(lid)
-        elif data["type"] == "event_msg" and payload.get("type") in {"task_complete", "turn_aborted"}:
-            if payload.get("turn_id") != turn_id:
-                raise _Unverified("runtime_rollout_turn_changed")
-            if payload.get("type") == "turn_aborted" or payload.get("error") is not None:
-                raise _Unverified("runtime_turn_unsuccessful")
-            completed = True
+                saw_post_start_frame = True
+                if data.get("type") not in {"turn_context", "event_msg"}:
+                    continue
+                payload = data["payload"]
+                if not isinstance(payload, dict):
+                    raise _Unverified("runtime_rollout_frame_invalid")
+                if data["type"] == "event_msg" and payload.get("type") == "task_started":
+                    if seen_turn or payload.get("turn_id") != turn_id:
+                        raise _Unverified("runtime_rollout_turn_changed")
+                    seen_turn = True
+                elif not seen_turn or completed:
+                    continue
+                elif data["type"] == "turn_context" and payload.get("turn_id") == turn_id:
+                    picked_model = payload.get("model")
+                elif data["type"] == "event_msg" and payload.get("type") == "token_count" and picked_model == session.model:
+                    meter = payload.get("rate_limits")
+                    if isinstance(meter, dict):
+                        lid = meter.get("limit_id")
+                        reached = meter.get("rate_limit_reached_type")
+                        spend = meter.get("spend_control_reached")
+                        if (not isinstance(lid, str) or not _BUCKET.fullmatch(lid)
+                                or spend not in (None, False)
+                                or (reached is not None and (not isinstance(reached, str)
+                                                             or reached not in _KNOWN_REACHED_TYPES
+                                                             or reached in _CREDIT_LIMITS | {"spend_control_reached"}))
+                                or any(meter.get(w) is not None and not isinstance(meter.get(w), dict)
+                                       for w in ("primary", "secondary"))):
+                            raise _Unverified("runtime_model_bucket_unverified")
+                        if is_empty_auxiliary_rate_limit(meter) and lid not in buckets:
+                            if meter.get("plan_type") not in (None, identity[2]):
+                                raise _Unverified("runtime_rollout_plan_unverified")
+                            continue
+                        if meter.get("plan_type") != identity[2]:
+                            raise _Unverified("runtime_rollout_plan_unverified")
+                        buckets.add(lid)
+                elif data["type"] == "event_msg" and payload.get("type") in {"task_complete", "turn_aborted"}:
+                    if payload.get("turn_id") != turn_id:
+                        raise _Unverified("runtime_rollout_turn_changed")
+                    if payload.get("type") == "turn_aborted" or payload.get("error") is not None:
+                        raise _Unverified("runtime_turn_unsuccessful")
+                    completed = True
+            if truncated and not seen_turn and (first_ts_ms is None or first_ts_ms >= started_ms - 2000):
+                if window < ceiling:
+                    window = min(ceiling, max(window * 4, _ROLLOUT_READ_LIMIT))
+                    continue
+                if saw_post_start_frame:
+                    raise _Unverified("runtime_rollout_turn_exceeds_scan_limit")
+            break
     if session.model and picked_model == session.model and buckets == {"codex"}:
         return "codex"
     if not completed and not buckets:

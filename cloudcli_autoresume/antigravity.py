@@ -13,11 +13,14 @@ from .cloudcli import CloudCLIClient, CloudCLIError
 from .config import ConfigError, credential
 from .notify import deliver_due, log_notice, queue_notice, send_wechat
 from .providers.antigravity import (
+    _TRANSIENT_STARTUP_STATUSES,
     AntigravityAdapter,
     EVIDENCE_GAPS,
     FORK_URL,
     ForkRuntime,
+    STRUCTURED_CREDITS_ERROR_CODE,
     STRUCTURED_QUOTA_ERROR_CODE,
+    classify_native_turn_error,
     confirm_resume,
     inspect_native,
     inspect_session,
@@ -78,6 +81,17 @@ def record_runtime(state, facts, now, *, live_notice=False):
         change = "initial_discovery"
     else:
         state.pop("fork_quarantined", None)
+        prev_gen = previous.get("fork_generation")
+        curr_gen = facts.get("fork_generation")
+        if (
+            isinstance(prev_gen, list)
+            and isinstance(curr_gen, list)
+            and len(prev_gen) < len(curr_gen)
+            and curr_gen[:len(prev_gen)] == prev_gen
+            and previous.get("process") == facts.get("process")
+        ):
+            previous = {**previous, "fork_generation": curr_gen}
+            state["fork_runtime"] = {**previous}
         agy_changed = previous["agy_generation"] != facts["agy_generation"]
         fork_changed = previous["fork_generation"] != facts["fork_generation"]
         if fork_changed and facts.get("strict_resume") and previous["process"] == facts["process"]:
@@ -124,10 +138,16 @@ def _runtime_diagnostic(
         facts["status"] == "verified" and facts.get("strict_resume") and not state.get("fork_quarantined")
     )
     strict_unrestricted_ready = bool(strict_ready and facts.get("strict_unrestricted_resume"))
+    structured_quota_ready = bool(strict_ready and facts.get("structured_quota"))
     tasks = list(state.get("tasks", {}).values())
     marked_waiting = sum(task.get("status") in {"waiting_quota", "ready"} for task in tasks)
     freshness = _diagnostic_freshness(config, marked_waiting=marked_waiting, strict_freshness=strict_freshness)
     policy = config.antigravity_interruption_policy if config is not None else "operator_attested"
+    effective_policy = (
+        "structured_auto"
+        if policy == "structured_auto" and structured_quota_ready
+        else "operator_attested"
+    )
     effective_snapshot = snapshot if snapshot is not None else state.get("snapshots", {}).get("antigravity:unbound")
     meter_diag = meter_diagnostics_from_snapshot(
         effective_snapshot, meter_reasons=meter_reasons, freshness=freshness, now=now,
@@ -150,6 +170,8 @@ def _runtime_diagnostic(
     gaps = []
     if not strict_ready:
         gaps.append("antigravity_strict_resume_unavailable")
+    if policy == "structured_auto" and not structured_quota_ready:
+        gaps.append("antigravity_structured_quota_unavailable")
     if not verified_meters:
         gaps.append(EVIDENCE_GAPS[1])
     return {
@@ -160,6 +182,7 @@ def _runtime_diagnostic(
         "meter_policy": "model_family",
         "strict_resume_ready": strict_ready,
         "strict_unrestricted_ready": strict_unrestricted_ready,
+        "structured_quota_ready": structured_quota_ready,
         "verified_meters": verified_meters,
         "limited_meters": limited_meters,
         "unverified_meters": meter_diag["unverified_meters"],
@@ -168,12 +191,41 @@ def _runtime_diagnostic(
         "dispatchable_tasks": dispatchable,
         "auto_ready": auto_ready,
         "interruption_policy": policy,
+        "effective_interruption_policy": effective_policy,
         "evidence_gaps": tuple(gaps),
         "instance_quarantined": bool(state.get("fork_quarantined")),
     }
 
 
-def _annotate(batch, runtime, *, client=None, adapter=None, facts=None, policy="operator_attested", freshness=120):
+def _extract_target_step(target):
+    if target is None:
+        return None
+    if isinstance(target.effective_options, dict):
+        step = target.effective_options.get("native_step")
+        if type(step) is int and step >= 0:
+            return step
+    if isinstance(target.latest_turn_id, str) and target.latest_turn_id.startswith("agy:"):
+        parts = target.latest_turn_id.rsplit(":", 1)
+        if len(parts) == 2 and parts[1].isdigit():
+            return int(parts[1])
+    return None
+
+
+def _annotate(
+    batch,
+    runtime,
+    *,
+    client=None,
+    adapter=None,
+    facts=None,
+    policy="operator_attested",
+    freshness=120,
+    settle_timeout=2.5,
+    settle_interval=0.1,
+    sleep=time.sleep,
+    monotonic=time.monotonic,
+    should_stop=None,
+):
     events = []
     mappings = {}
     for event in batch.events:
@@ -186,58 +238,205 @@ def _annotate(batch, runtime, *, client=None, adapter=None, facts=None, policy="
             and adapter is not None
             and event.kind == "failed"
             and event.coverage_complete
-            and event.error_code == STRUCTURED_QUOTA_ERROR_CODE
+            and event.error_code in {STRUCTURED_QUOTA_ERROR_CODE, STRUCTURED_CREDITS_ERROR_CODE}
             and event.run_id
         ):
-            target = resume_target(client, runtime, session.app_id)
+            deadline = monotonic() + max(0.0, float(settle_timeout))
+            target = None
+            target_step = None
+            native_code = None
+            superseded = False
+            while True:
+                target = resume_target(client, runtime, session.app_id)
+                target_step = _extract_target_step(target)
+                if event.native_step is not None and target_step is not None and target_step > event.native_step:
+                    superseded = True
+                    break
+                probe_provider_id = (target.provider_id if target is not None else None) or session.provider_id
+                probe_step = event.native_step if event.native_step is not None else target_step
+                native_code = (
+                    classify_native_turn_error(runtime.native_root, probe_provider_id, probe_step)
+                    if probe_provider_id and type(probe_step) is int
+                    else "native_turn_arguments_unverified"
+                )
+                if native_code == "superseded_by_newer_turn":
+                    superseded = True
+                    break
+                still_running = (
+                    target is not None
+                    and target.archived is False
+                    and (
+                        target.running is not False
+                        or target.background_active is not False
+                        or target.settings_reason == "antigravity_native_session_active"
+                    )
+                )
+                step_pending = (
+                    target is not None
+                    and target.archived is False
+                    and event.native_step is not None
+                    and (target_step is None or target_step < event.native_step)
+                )
+                db_pending = (
+                    target is not None
+                    and target.archived is False
+                    and native_code in {"turn_user_step_missing", "turn_error_step_missing"}
+                )
+                if not (still_running or step_pending or db_pending):
+                    break
+                if should_stop is not None and should_stop():
+                    break
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    break
+                sleep(min(max(0.01, float(settle_interval)), remaining))
+
+            if mappings.get(session.app_id) != "matched" and target is not None:
+                mappings[session.app_id] = inspect_native(runtime.native_root, target)["mapping"]
+
+            if superseded:
+                events.append(
+                    replace(
+                        event,
+                        session=replace(session, settings_verified=False, settings_reason="antigravity_turn_superseded"),
+                        error_code="antigravity_turn_superseded",
+                        confirmed=False,
+                    )
+                )
+                continue
+
+            if native_code == "non_quota_error":
+                events.append(
+                    replace(
+                        event,
+                        session=replace(session, settings_verified=False, settings_reason="antigravity_non_quota_error"),
+                        error_code="antigravity_non_quota_error",
+                        confirmed=False,
+                    )
+                )
+                continue
+
+            base_session = target if target is not None else session
+            provider_id = base_session.provider_id or session.provider_id
+            resolved_turn_id = (
+                f"agy:{provider_id}:{event.native_step}"
+                if provider_id and type(event.native_step) is int
+                else (target.latest_turn_id if target is not None and target.latest_turn_id else None)
+            )
+            expect_credits = event.error_code == STRUCTURED_CREDITS_ERROR_CODE
+            is_credits = native_code == STRUCTURED_CREDITS_ERROR_CODE
+
+            def _compute_retry(scoped_snap):
+                if scoped_snap is None or scoped_snap.status != "available":
+                    return None
+                return max(
+                    (
+                        window.resets_at
+                        for window in scoped_snap.windows
+                        if window.used_percent is not None
+                        and window.used_percent >= 100
+                        and window.resets_at is not None
+                    ),
+                    default=None,
+                )
+
+            now = adapter.clock()
             if (
-                target is not None
-                and target.latest_turn_id
-                and target.running is False
-                and target.background_active is False
-                and target.archived is False
-            ):
-                now = adapter.clock()
-                if (
+                not (expect_credits or is_credits)
+                and (
                     adapter.snapshot is None
                     or adapter.snapshot.status != "observed"
+                    or adapter.snapshot.observed_at < event.observed_at
                     or not -1 <= now - adapter.snapshot.observed_at < freshness
-                ):
-                    adapter.snapshot = adapter.read_quota()
-                scoped = adapter.read_quota(target.scope) if target.scope is not None else None
-                bucket_ids = tuple(window.bucket_id for window in scoped.windows) if scoped is not None else ()
-                failure_reason = None
-                if not target.settings_verified:
-                    failure_reason = target.settings_reason or EVIDENCE_GAPS[2]
-                elif target.permission_mode == "bypassPermissions" and not bool(
-                    (facts or {}).get("strict_unrestricted_resume")
-                ):
-                    failure_reason = "antigravity_strict_unrestricted_unavailable"
-                elif not supported_model(client, target):
-                    failure_reason = "antigravity_model_or_effort_unverified"
-                elif scoped is None or scoped.status != "available":
-                    failure_reason = (scoped.reason if scoped is not None else None) or EVIDENCE_GAPS[1]
-                if failure_reason is None:
-                    events.append(
-                        replace(
-                            event,
-                            session=target,
-                            turn_id=target.latest_turn_id,
-                            bucket_ids=bucket_ids,
-                            confirmed=True,
-                        )
+                )
+            ):
+                adapter.snapshot = adapter.read_quota()
+            scoped = (
+                adapter.read_quota(target.scope)
+                if (not (expect_credits or is_credits) and target is not None and target.scope is not None)
+                else None
+            )
+            retry_at = _compute_retry(scoped)
+            if (
+                not (expect_credits or is_credits)
+                and scoped is not None
+                and scoped.status == "available"
+                and retry_at is None
+                and float(settle_timeout) > 0
+                and not (should_stop is not None and should_stop())
+            ):
+                sleep(min(0.5, float(settle_timeout)))
+                adapter.snapshot = adapter.read_quota()
+                scoped = adapter.read_quota(target.scope)
+                retry_at = _compute_retry(scoped)
+            bucket_ids = tuple(window.bucket_id for window in scoped.windows) if scoped is not None else ()
+
+            failure_reason = None
+            if target is None:
+                failure_reason = "antigravity_app_session_unverified"
+            elif target.archived is not False:
+                failure_reason = "antigravity_session_archived"
+            elif target.running is not False or target.background_active is not False:
+                failure_reason = (
+                    target.settings_reason
+                    if target.settings_reason == "antigravity_native_session_active"
+                    else "antigravity_session_still_running"
+                )
+            elif not resolved_turn_id or target_step is None:
+                failure_reason = target.settings_reason or "antigravity_original_turn_unverified"
+            elif event.native_step is not None and target_step != event.native_step:
+                failure_reason = "antigravity_native_step_mismatch"
+            elif event.native_step is None and bool((facts or {}).get("structured_quota")):
+                failure_reason = "antigravity_native_step_unverified"
+            elif is_credits:
+                failure_reason = STRUCTURED_CREDITS_ERROR_CODE
+            elif expect_credits and native_code != STRUCTURED_CREDITS_ERROR_CODE:
+                failure_reason = f"antigravity_{native_code}"
+            elif native_code != STRUCTURED_QUOTA_ERROR_CODE:
+                failure_reason = f"antigravity_{native_code}"
+            elif not target.settings_verified:
+                failure_reason = target.settings_reason or EVIDENCE_GAPS[2]
+            elif target.permission_mode == "bypassPermissions" and not bool(
+                (facts or {}).get("strict_unrestricted_resume")
+            ):
+                failure_reason = "antigravity_strict_unrestricted_unavailable"
+            elif not supported_model(client, target):
+                failure_reason = "antigravity_model_or_effort_unverified"
+            elif scoped is None or scoped.status != "available":
+                failure_reason = (scoped.reason if scoped is not None else None) or EVIDENCE_GAPS[1]
+            elif retry_at is None:
+                failure_reason = "antigravity_quota_window_not_exhausted"
+
+            effective_code = (
+                STRUCTURED_CREDITS_ERROR_CODE
+                if is_credits
+                else STRUCTURED_QUOTA_ERROR_CODE
+            )
+            if failure_reason is None:
+                events.append(
+                    replace(
+                        event,
+                        session=target,
+                        turn_id=resolved_turn_id,
+                        error_code=effective_code,
+                        bucket_ids=bucket_ids,
+                        retry_at=retry_at,
+                        confirmed=True,
                     )
-                else:
-                    events.append(
-                        replace(
-                            event,
-                            session=replace(target, settings_verified=False, settings_reason=failure_reason),
-                            turn_id=target.latest_turn_id,
-                            bucket_ids=bucket_ids,
-                            confirmed=True,
-                        )
+                )
+            else:
+                events.append(
+                    replace(
+                        event,
+                        session=replace(base_session, settings_verified=False, settings_reason=failure_reason),
+                        turn_id=resolved_turn_id,
+                        error_code=effective_code,
+                        bucket_ids=bucket_ids,
+                        retry_at=retry_at,
+                        confirmed=True,
                     )
-                continue
+                )
+            continue
         reason = mappings[session.app_id]
         if reason == "matched":
             reason = EVIDENCE_GAPS[2]
@@ -260,6 +459,8 @@ def observe_fork(config, store, once, mode, stop=None):
     current_facts = {"status": "unchecked"}
     try:
         with store.daemon_lock():
+            with store.edit() as state:
+                state["discovery"].update(instance="antigravity", mode=mode)
             def review_eligible(session):
                 return mode != "resume" or session.app_id in config.resume_session_ids
 
@@ -285,7 +486,12 @@ def observe_fork(config, store, once, mode, stop=None):
                     with store.edit() as state:
                         change = record_runtime(state, facts, time.time(), live_notice=live_notice)
                         current_facts = (
-                            {**facts, "strict_resume": False, "strict_unrestricted_resume": False}
+                            {
+                                **facts,
+                                "strict_resume": False,
+                                "strict_unrestricted_resume": False,
+                                "structured_quota": False,
+                            }
                             if change == "fork_restart_required"
                             else facts
                         )
@@ -319,6 +525,10 @@ def observe_fork(config, store, once, mode, stop=None):
                         scheduler.adapters["antigravity"] = adapter
                         scheduler.session_state = lambda app_id: resume_target(client, runtime, app_id)
                         quota.invalidate()
+                    effective_policy = diagnostic.get(
+                        "effective_interruption_policy", "operator_attested",
+                    )
+                    adapter.interruption_policy = effective_policy
                     batch = client.poll(store.read()["cursors"])
                     strict_live = mode in {"auto", "resume"} and diagnostic["strict_resume_ready"]
                     live = strict_live and diagnostic["auto_ready"]
@@ -329,17 +539,22 @@ def observe_fork(config, store, once, mode, stop=None):
                         effective_mode=mode if live or mode == "dry-run" else "observe",
                         quota_refresh_pending=quota.next_read == 0,
                     )
-                    scheduler.record_observations(
-                        _annotate(
-                            batch,
-                            runtime,
-                            client=client,
-                            adapter=adapter,
-                            facts=current_facts,
-                            policy=config.antigravity_interruption_policy,
-                            freshness=config.quota_freshness,
-                        )
+                    annotated = _annotate(
+                        batch,
+                        runtime,
+                        client=client,
+                        adapter=adapter,
+                        facts=current_facts,
+                        policy=effective_policy,
+                        freshness=config.quota_freshness,
+                        should_stop=stop.is_set,
                     )
+                    if any(
+                        item.confirmed and item.error_code == STRUCTURED_QUOTA_ERROR_CODE
+                        for item in annotated.events
+                    ):
+                        quota.invalidate()
+                    scheduler.record_observations(annotated)
                     if not stop.is_set():
                         scheduler.confirm_dispatches(
                             lambda *args: confirm_resume(client, runtime, *args), stop.is_set,
@@ -354,7 +569,11 @@ def observe_fork(config, store, once, mode, stop=None):
                             adapter.snapshot = snapshot
                             adapter._meter_reasons = dict(quota.last_meter_reasons)
                             if strict_live or mode == "dry-run":
-                                scheduler.tick(stop.is_set, eligible=dispatch_eligible)
+                                scheduler.tick(
+                                    stop.is_set,
+                                    quota_changed="antigravity",
+                                    eligible=dispatch_eligible,
+                                )
                         diagnostic = _runtime_diagnostic(
                             store.read(),
                             current_facts,
@@ -438,10 +657,16 @@ def _mark_target_error(client, runtime, facts, app_id, step=None):
     return current, None
 
 
+def _startup_wait_budget(config):
+    if config is None:
+        return 5.0
+    return min(max(float(config.cloudcli_timeout), 1.0), 8.0)
+
+
 def mark_interruption(config, store, app_id, step):
     runtime, public, client = ForkRuntime(), fork_client(config), fork_client(config, authenticated=True)
     try:
-        facts = runtime.inspect(public)
+        facts = runtime.inspect(public, startup_wait=_startup_wait_budget(config))
         if facts["status"] != "verified":
             raise ConfigError("antigravity_fork_instance_unverified")
         user = client._authenticated_user()
@@ -555,26 +780,79 @@ def fork_worker(config, store, once, mode, stop):
         LOG.error("Antigravity 观察暂停 [%s]", type(error).__name__)
 
 
-def check_fork(config, store, query_quota, session_id=None):
+def _daemon_mode_info(config, store, state, *, live_ready=None):
+    parent_active = bool(config.antigravity_enabled) and StateStore(store.directory.parent).is_daemon_running()
+    daemon_active = store.is_daemon_running() or parent_active
+    discovery = state.get("discovery", {})
+    last_mode = discovery.get("effective_mode") or discovery.get("mode")
+    daemon_mode = (discovery.get("mode") or config.mode) if daemon_active else None
+    if not daemon_active or daemon_mode is None:
+        effective_mode = "observe"
+    elif daemon_mode == "dry-run":
+        effective_mode = "dry-run"
+    elif daemon_mode in {"auto", "resume"}:
+        if live_ready is not None:
+            effective_mode = daemon_mode if live_ready else "observe"
+        else:
+            effective_mode = discovery.get("effective_mode") or "observe"
+    else:
+        effective_mode = "observe"
+    return {
+        "check_mode": "read_only",
+        "configured_mode": config.mode,
+        "daemon_active": daemon_active,
+        "daemon_mode": daemon_mode,
+        "last_observed_mode": last_mode,
+        "effective_mode": effective_mode,
+    }
+
+
+def check_fork(config, store, query_quota, session_id=None, *, startup_wait=None):
     runtime, public = ForkRuntime(), fork_client(config)
     client = None
-    result = {"instance": "antigravity", "origin": FORK_URL, "effective_mode": "observe", "auto_ready": False}
+    wait_budget = _startup_wait_budget(config) if startup_wait is None else max(0.0, float(startup_wait))
+    state = store.read()
+    mode_info = _daemon_mode_info(config, store, state)
+    cached_snapshot = state.get("snapshots", {}).get("antigravity:unbound")
+    cached_observed_at = cached_snapshot.get("observed_at") if isinstance(cached_snapshot, dict) else None
+    result = {
+        "instance": "antigravity",
+        "origin": FORK_URL,
+        **mode_info,
+        "quota_source": "cached_state" if cached_snapshot is not None else "none",
+        "quota_observed_at": cached_observed_at,
+        "auto_ready": False,
+    }
     try:
-        facts = runtime.inspect(public)
+        facts = runtime.inspect(public, startup_wait=wait_budget)
         state = store.read()
+        cached_snapshot = state.get("snapshots", {}).get("antigravity:unbound")
+        cached_observed_at = cached_snapshot.get("observed_at") if isinstance(cached_snapshot, dict) else None
         if record_runtime(state, facts, time.time()) == "fork_restart_required":
-            facts = {**facts, "strict_resume": False, "strict_unrestricted_resume": False}
+            facts = {
+                **facts,
+                "strict_resume": False,
+                "strict_unrestricted_resume": False,
+                "structured_quota": False,
+            }
+        diag = _runtime_diagnostic(state, facts, config=config, now=time.time())
+        mode_info = _daemon_mode_info(config, store, state, live_ready=diag["auto_ready"])
         result = {
             "instance": "antigravity",
             "origin": FORK_URL,
-            "effective_mode": "observe",
-            **_runtime_diagnostic(state, facts, config=config, now=time.time()),
+            **mode_info,
+            "quota_source": "cached_state" if cached_snapshot is not None else "none",
+            "quota_observed_at": cached_observed_at,
+            **diag,
         }
         if facts["status"] not in {"verified", "fork_process_unavailable"} or result["instance_quarantined"]:
+            if facts["status"] in _TRANSIENT_STARTUP_STATUSES:
+                result["cloudcli"] = {"connection": facts["status"]}
             return result
         if not ANTIGRAVITY_TOKEN_FILE.exists():
             result["cloudcli"] = {"connection": "antigravity_cloudcli_login_required"}
             result["auto_ready"] = False
+            result.update(_daemon_mode_info(config, store, state, live_ready=False))
             return result
         client = fork_client(config, authenticated=True)
         result["cloudcli"] = client.check()
@@ -583,17 +861,22 @@ def check_fork(config, store, query_quota, session_id=None):
         )
         if query_quota:
             adapter.snapshot = adapter.read_quota()
-            result.update(
-                _runtime_diagnostic(
-                    state,
-                    facts,
-                    config=config,
-                    snapshot=adapter.snapshot,
-                    meter_reasons=adapter._meter_reasons,
-                    now=time.time(),
-                    strict_freshness=True,
-                )
+            state = store.read()
+            live_diag = _runtime_diagnostic(
+                state,
+                facts,
+                config=config,
+                snapshot=adapter.snapshot,
+                meter_reasons=adapter._meter_reasons,
+                now=time.time(),
+                strict_freshness=True,
             )
+            result.update(
+                _daemon_mode_info(config, store, state, live_ready=live_diag["auto_ready"]),
+                **live_diag,
+            )
+            result["quota_source"] = "live_query"
+            result["quota_observed_at"] = adapter.snapshot.observed_at
             result["quota"] = asdict(adapter.snapshot)
         if session_id is not None:
             session_info = inspect_session(client, runtime, session_id)

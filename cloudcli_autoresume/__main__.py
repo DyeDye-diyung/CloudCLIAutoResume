@@ -181,7 +181,7 @@ def _status(store, config, machine):
         if snapshot.get("recheck_after_dispatch"):
             freshness = "派发后待复查"
         else:
-            freshness = "新鲜" if 0 <= age < config.quota_freshness else "陈旧"
+            freshness = "新鲜" if -1 <= age < config.quota_freshness else "陈旧"
         print(f"{snapshot['provider']}  额度 {snapshot['status']}  {freshness}  "
               f"{'已绑定范围' if snapshot['scope'] else '会话身份待验证'}  {snapshot['reason'] or ''}")
         for window in snapshot["windows"]:
@@ -240,6 +240,8 @@ def _observe(config, store, once, mode, *, service_log=False):
                 log_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
                 logging.getLogger().addHandler(log_handler)
             LOG.info("观察程序启动 [%s]", mode)
+            with store.edit() as state:
+                state["discovery"]["mode"] = mode
             if config.antigravity_enabled and not once and mode != "resume":
                 fork_thread = Thread(target=fork_worker, name="antigravity-observer", daemon=True,
                                      args=(config, fork_store(store), False, mode, stop))
@@ -354,25 +356,59 @@ def _observe(config, store, once, mode, *, service_log=False):
             signal.signal(sig, handler)
 
 
-def _check(config, store, query_quota, auto_ready=False):
+def _check(config, store, query_quota, auto_ready=False, *, startup_wait=None):
     # A temporary lock probes write access without altering the persisted queue.
-    store.read()
+    wait_budget = (
+        min(max(float(config.cloudcli_timeout), 1.0), 8.0)
+        if startup_wait is None
+        else max(0.0, float(startup_wait))
+    )
+    deadline = time.monotonic() + wait_budget
     client = _client(config)
     compatible = False
+    cloud = {}
     try:
-        try:
-            cloud = client.check()
-            if auto_ready:
-                health = client._get("/health")
-                compatible = isinstance(health, dict) and health.get("version") in _RESUME_SERVER_VERSIONS
-        except CloudCLIError as error:
-            cloud = {"connection": str(error)}
+        while True:
+            try:
+                cloud = client.check()
+                if auto_ready:
+                    health = client._get("/health")
+                    compatible = isinstance(health, dict) and health.get("version") in _RESUME_SERVER_VERSIONS
+                break
+            except CloudCLIError as error:
+                cloud = {"connection": str(error)}
+                remaining = deadline - time.monotonic()
+                if error.status not in (None, 502, 503, 504) or remaining <= 0:
+                    break
+                time.sleep(min(0.25, max(0.01, remaining)))
     finally:
         client.close()
     binding = _binding(config, instance_only=True)
     bstatus = binding.instance_status()
+    state = store.read()
+    daemon_active = store.is_daemon_running()
+    last_mode = state.get("discovery", {}).get("mode")
+    daemon_mode = (last_mode or config.mode) if daemon_active else None
+    has_cached_quota = any(
+        isinstance(row, dict) and row.get("provider") == "codex"
+        for row in state.get("snapshots", {}).values()
+    )
+    if not daemon_active or daemon_mode is None:
+        effective_mode = "observe"
+    elif daemon_mode in {"dry-run", "resume"}:
+        effective_mode = daemon_mode
+    elif daemon_mode == "auto":
+        effective_mode = "auto" if bstatus == "verified" else "observe"
+    else:
+        effective_mode = "observe"
     result = {
         "mode": config.mode,
+        "check_mode": "read_only",
+        "configured_mode": config.mode,
+        "daemon_active": daemon_active,
+        "daemon_mode": daemon_mode,
+        "effective_mode": effective_mode,
+        "quota_source": "live_query" if (query_quota or auto_ready) else ("cached_state" if has_cached_quota else "none"),
         "state": "readable",
         "codex_instance_binding": bstatus,
         "codex_instance_binding_category": describe_binding_status(bstatus),
@@ -415,7 +451,8 @@ def main(argv=None):
             client = fork_client(config) if fork else CloudCLIClient(config.cloudcli_url, timeout=config.cloudcli_timeout)
             try:
                 if fork:
-                    facts = ForkRuntime().inspect(client)
+                    wait_budget = min(max(float(config.cloudcli_timeout), 1.0), 8.0)
+                    facts = ForkRuntime().inspect(client, startup_wait=wait_budget)
                     if facts["status"] not in {"verified", "fork_process_unavailable"}:
                         raise ConfigError(facts["status"])
                     interactive_login(client, FORK_URL, token_file=ANTIGRAVITY_TOKEN_FILE)
@@ -492,13 +529,20 @@ def main(argv=None):
                     zone = ZoneInfo(config.timezone)
                     quota_row = quota or {}
                     policy = discovery.get("interruption_policy", config.antigravity_interruption_policy)
+                    effective_policy = discovery.get("effective_interruption_policy", "operator_attested")
+                    policy_label = (
+                        policy
+                        if effective_policy == policy
+                        else f"{policy}（实际生效 {effective_policy}）"
+                    )
                     strict_label = "就绪" if discovery.get("strict_resume_ready") else "未就绪"
                     unrestricted_label = "就绪" if discovery.get("strict_unrestricted_ready") else "未就绪"
+                    structured_label = "就绪" if discovery.get("structured_quota_ready") else "未就绪"
                     print(f"Antigravity {FORK_URL}  {discovery.get('connection', '尚无观测')}  "
-                          f"模式 {discovery.get('effective_mode', 'observe')}  策略 {policy}")
+                          f"模式 {discovery.get('effective_mode', 'observe')}  策略 {policy_label}")
                     print(f"fork {discovery.get('fork_version') or '未知'}  agy {discovery.get('agy_version') or '未知'}  "
                           f"运行实例 {discovery.get('fork_runtime', 'unchecked')}  "
-                          f"严格续聊 {strict_label}  无限制续聊 {unrestricted_label}")
+                          f"严格续聊 {strict_label}  无限制续聊 {unrestricted_label}  自动中断识别 {structured_label}")
                     print(f"项目 {discovery.get('projects', 0)}  会话 "
                           f"{discovery.get('sessions_by_provider', {}).get('antigravity', 0)}  "
                           f"运行 {discovery.get('running_by_provider', {}).get('antigravity', 0)}  "

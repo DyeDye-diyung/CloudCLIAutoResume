@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import stat
 import tempfile
+import time
 
 
 class StateError(RuntimeError):
@@ -56,7 +57,7 @@ class StateStore:
         self.path = self.directory / "state.json"
 
     @contextmanager
-    def _lock(self, name, mode):
+    def _lock(self, name, mode, *, retries=0, retry_delay=0.025):
         try:
             _make_private_directory(self.directory)
             info = self.directory.stat(follow_symlinks=False)
@@ -64,7 +65,16 @@ class StateStore:
                 raise StateError("state directory must be private and owned by the current user")
             descriptor = os.open(self.directory / name, os.O_CREAT | os.O_RDWR, 0o600)
             try:
-                fcntl.flock(descriptor, mode)
+                attempt = 0
+                while True:
+                    try:
+                        fcntl.flock(descriptor, mode)
+                        break
+                    except BlockingIOError:
+                        if attempt >= retries:
+                            raise
+                        attempt += 1
+                        time.sleep(retry_delay)
             except BaseException:
                 os.close(descriptor)
                 raise
@@ -78,7 +88,31 @@ class StateStore:
             os.close(descriptor)
 
     def daemon_lock(self):
-        return self._lock("daemon.lock", fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return self._lock("daemon.lock", fcntl.LOCK_EX | fcntl.LOCK_NB, retries=6, retry_delay=0.025)
+
+    def is_daemon_running(self) -> bool:
+        lock_path = self.directory / "daemon.lock"
+        try:
+            info = lock_path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                return False
+            descriptor = os.open(lock_path, os.O_RDONLY)
+        except OSError:
+            return False
+        try:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            except OSError:
+                return False
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            return False
+        finally:
+            os.close(descriptor)
 
     def read(self) -> dict:
         with self._lock("state.lock", fcntl.LOCK_SH):

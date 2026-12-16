@@ -598,6 +598,8 @@ class CodexAdapter:
             return Interruption("billing", source=source, confirmed=strong, resumable=False)
         if code in ("httpConnectionFailed", "responseStreamDisconnected", "networkError"):
             return Interruption("network", source=source, confirmed=strong, resumable=False)
+        if code == "rollout_turn_exceeds_scan_limit":
+            return Interruption("rollout_turn_exceeds_scan_limit", source="provider_terminal", resumable=False)
         return Interruption("unknown", source="cloudcli_observation")
 
     def decide_readiness(
@@ -623,7 +625,7 @@ class CodexAdapter:
             return Decision("attention", "quota_authentication_required")
         if snapshot.status != "available":
             return Decision("unknown", "quota_snapshot_unavailable")
-        if not 0 <= now - snapshot.observed_at <= self.freshness:
+        if not -1 <= now - snapshot.observed_at <= self.freshness:
             return Decision("unknown", "quota_snapshot_stale")
         if temporary and snapshot.observed_at < interruption.retry_at:
             return Decision("unknown", "quota_snapshot_precedes_retry")

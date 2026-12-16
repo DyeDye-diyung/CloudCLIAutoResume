@@ -111,7 +111,13 @@ class Scheduler:
         duplicate = next(
             (item for item in matches if self._same_failure(item, event)), None,
         )
-        if duplicate is not None and (duplicate["status"] != "observed" or not limit.confirmed):
+        diagnostic_upgrade = (
+            duplicate is not None
+            and duplicate["status"] == "observed"
+            and duplicate.get("reason") in {None, "unknown", "unknown_failure"}
+            and limit.kind not in {"unknown", "unknown_failure"}
+        )
+        if duplicate is not None and (duplicate["status"] != "observed" or (not limit.confirmed and not diagnostic_upgrade)):
             return
         candidate_session = replace(session, latest_turn_id=event.turn_id, latest_status=event.kind)
         can_wait, reason = self._can_wait(adapter, event, limit, candidate_session)
@@ -136,7 +142,8 @@ class Scheduler:
             task["next_check_at"] = min(max(now, reset_check), now + self.config.waiting_quota_interval,
                                         task["retry_deadline_at"])
             self._attach_group(state, task, now)
-        elif (self.manual_review and self.manual_review(session) and limit.confirmed and limit.resumable
+        elif (self.manual_review and self.manual_review(session) and limit.confirmed
+              and (limit.resumable or limit.kind in {"credits_exhausted", "antigravity_credits_exhausted"})
               and event.turn_id and event.run_id and event.coverage_complete):
             self._attach_group(state, task, now)
             self._attention(state, task, reason, now)
@@ -253,7 +260,7 @@ class Scheduler:
             elif (snapshot.provider != original.provider or not original.scope
                     or snapshot.scope != original.scope):
                 self._update(task, retry="quota_scope_unverified")
-            elif not 0 <= self.clock() - snapshot.observed_at < self.config.quota_freshness:
+            elif not -1 <= self.clock() - snapshot.observed_at < self.config.quota_freshness:
                 self._update(task, retry="quota_snapshot_stale", snapshot=snapshot)
             elif decision.status == "ready":
                 self._update(task, ready=True, snapshot=snapshot)
@@ -511,7 +518,7 @@ class Scheduler:
             if (saved != task or now >= task["next_check_at"] or not quota
                     or quota.get("recheck_after_dispatch")
                     or saved.get("dispatch") is not None
-                    or not 0 <= now - quota["observed_at"] < self.config.quota_freshness):
+                    or not -1 <= now - quota["observed_at"] < self.config.quota_freshness):
                 return None
             snapshot = QuotaSnapshot(**{
                 **quota,

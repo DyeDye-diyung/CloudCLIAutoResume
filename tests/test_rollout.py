@@ -342,3 +342,73 @@ class CodexRolloutTests(unittest.TestCase):
         self.write(event("task_started", 0, turn_id="omitted-roots"), omitted_roots,
                    event("task_complete", 1, turn_id="omitted-roots"))
         self.assertIsNone(self.reader.latest(SESSION).runtime_issue())
+
+    def test_long_turn_over_8mib_and_two_turn_resume_and_scan_ceiling_fail_closed(self):
+        filler_line = json.dumps(row("response_item", 1, opaque="x" * 65536)) + "\n"
+        quota_token = event("token_count", 2, rate_limits={
+            "limit_id": "codex",
+            "plan_type": "plus",
+            "rate_limit_reached_type": "rate_limit_reached",
+            "primary": {"used_percent": 100.0, "resets_at": T0 + 18000},
+            "secondary": {"used_percent": 40.0, "resets_at": T0 + 604800},
+        })
+        terminal = event("task_complete", 3, turn_id="long-9m", error={
+            "message": "quota hit", "codex_error_info": "usage_limit_exceeded",
+        })
+        with self.path.open("w", encoding="utf-8") as handle:
+            handle.write(json.dumps(self.header) + "\n")
+            for record in start("long-9m", 0):
+                handle.write(json.dumps(record) + "\n")
+            for _ in range(150):  # ~9.6 MiB > 8 MiB _FAST_TAIL
+                handle.write(filler_line)
+            handle.write(json.dumps(quota_token) + "\n")
+            handle.write(json.dumps(terminal) + "\n")
+
+        self.assertGreater(self.path.stat().st_size, 9 * 1024 * 1024)
+        latest_turn, latest_issue = self.reader.latest_with_issue(SESSION)
+        self.assertIsNone(latest_issue)
+        self.assertEqual(latest_turn.turn_id, "long-9m")
+        self.assertEqual(latest_turn.error_code, "usageLimitExceeded")
+        self.assertEqual((latest_turn.bucket_ids, latest_turn.window_ids, latest_turn.retry_at),
+                         (("codex",), ("primary",), T0 + 18000))
+        self.assertIsNone(latest_turn.runtime_issue())
+
+        run_turn, run_issue = self.reader.terminal_for_run_with_issue(SESSION, T0, T0 + 4)
+        self.assertIsNone(run_issue)
+        self.assertEqual(run_turn.turn_id, "long-9m")
+        self.assertEqual(run_turn.error_code, "usageLimitExceeded")
+
+        # Append a second >5 MiB resumed turn so both turns cross the 8 MiB fast-tail boundary (~15 MiB total).
+        user = item("resumed-9m", 5, "UserMessage", content=[{"type": "text", "text": "resume-token"}])
+        output = item("resumed-9m", 6, "AgentMessage", content=[{"type": "Text", "text": "continuing"}])
+        with self.path.open("a", encoding="utf-8") as handle:
+            for record in start("resumed-9m", 4):
+                handle.write(json.dumps(record) + "\n")
+            handle.write(json.dumps(user) + "\n")
+            for _ in range(80):  # ~5.2 MiB inside successor turn
+                handle.write(filler_line)
+            handle.write(json.dumps(output) + "\n")
+            handle.write(json.dumps(quota_token) + "\n")
+            handle.write(json.dumps(event("task_complete", 7, turn_id="resumed-9m")) + "\n")
+
+        matched, match_issue = self.reader.match_resume_with_issue(
+            SESSION, "long-9m", T0 + 3.5, "resume-token",
+        )
+        self.assertIsNone(match_issue)
+        self.assertIsNotNone(matched)
+        self.assertEqual(matched.turn_id, "resumed-9m")
+        self.assertTrue(matched.work_started)
+
+        # When _MAX_TAIL is capped below the single turn's span, fail closed with sanitized scan-limit reason.
+        with (
+            patch("cloudcli_autoresume.providers.rollout._FAST_TAIL", 2 * 1024 * 1024),
+            patch("cloudcli_autoresume.providers.rollout._MAX_TAIL", 4 * 1024 * 1024),
+        ):
+            capped_latest, capped_issue = self.reader.latest_with_issue(SESSION)
+            self.assertIsNone(capped_latest)
+            self.assertEqual(capped_issue, "rollout_turn_exceeds_scan_limit")
+            capped_match, capped_match_issue = self.reader.match_resume_with_issue(
+                SESSION, "long-9m", T0 + 3.5, "resume-token",
+            )
+            self.assertIsNone(capped_match)
+            self.assertEqual(capped_match_issue, "resume_rollout_exceeds_scan_limit")

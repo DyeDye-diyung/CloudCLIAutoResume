@@ -24,6 +24,7 @@ _MAX_HTTP_BYTES = 16 * 1024 * 1024
 _MAX_SEQ = (1 << 53) - 1  # JavaScript's maximum safe integer
 _WS_WINDOW = 0.15
 _WS_FRAME_LIMIT = 1024
+_WS_REPLAY_FRAME_LIMIT = 6144
 _PROVIDERS = frozenset({"claude", "codex", "cursor", "opencode"})
 _RESUME_SERVER_VERSION = "1.37.11"
 _RESUME_SERVER_VERSIONS = frozenset({"1.37.11", "1.37.13"})
@@ -74,6 +75,15 @@ class _Running:
     registry_id: str | None = None
 
 
+@dataclass(frozen=True)
+class _RecentTerminal:
+    provider: str
+    started_ms: int
+    completed_ms: int
+    last_seq: int
+    registry_id: str
+
+
 @dataclass
 class _Cursor:
     provider: str
@@ -83,6 +93,8 @@ class _Cursor:
     terminal: bool = False
     registry_id: str | None = None
     stream_epoch: str | None = None
+    completed_replay: bool = False
+    expected_last_seq: int = 0
 
     @property
     def run_id(self) -> str:
@@ -107,6 +119,7 @@ class _Subscription:
     expected_seq: int
     deadline: float
     replay_through: int | None = None
+    allow_completed: bool = False
 
 
 @dataclass
@@ -317,9 +330,10 @@ class CloudCLIClient:
             "sessions_by_provider": dict(by_provider),
         }
 
-    def _running(self) -> dict[str, _Running]:
+    def _running_snapshot(self) -> tuple[dict[str, _Running], dict[str, _RecentTerminal]]:
+        payload = self._data("/api/providers/sessions/running")
         result = {}
-        for item in _list(self._data("/api/providers/sessions/running").get("sessions")):
+        for item in _list(payload.get("sessions")):
             row = _object(item)
             app_id = _text(row.get("sessionId"))
             background = _bool(row.get("background", False))
@@ -339,7 +353,25 @@ class CloudCLIClient:
                 external=row.get("canInterrupt") is False and not background,
                 registry_id=registry_id,
             )
-        return result
+        recent = {}
+        if self._antigravity_fork and payload.get("recentTerminal") is not None:
+            for item in _list(payload.get("recentTerminal")):
+                row = _object(item)
+                app_id = _text(row.get("sessionId"))
+                provider = _text(row.get("provider"))
+                if provider != "antigravity" or app_id in result or app_id in recent:
+                    continue
+                recent[app_id] = _RecentTerminal(
+                    provider=provider,
+                    started_ms=_sequence(row.get("startedAt")),
+                    completed_ms=_sequence(row.get("completedAt")),
+                    last_seq=_sequence(row.get("lastSeq")),
+                    registry_id=_text(row.get("runId")),
+                )
+        return result, recent
+
+    def _running(self) -> dict[str, _Running]:
+        return self._running_snapshot()[0]
 
     def check(self) -> dict:
         self._authenticated_user()
@@ -614,13 +646,15 @@ class CloudCLIClient:
         return self._ws is not None
 
     @staticmethod
-    def _read_cursors(cursors: dict) -> tuple[int | None, dict[str, _Cursor]]:
+    def _read_cursors(cursors: dict) -> tuple[int | None, dict[str, _Cursor], dict[str, int]]:
         if not cursors:
-            return None, {}
+            return None, {}, {}
         if type(cursors.get("version")) is not int or cursors["version"] != 1:
             raise CloudCLIError("Unsupported CloudCLI cursor version")
         baseline = _sequence(cursors.get("baseline_ms"))
         source = _object(cursors.get("runs"))
+        raw_terminal = _object(cursors.get("terminal_runs", {}))
+        terminal_runs = {_text(run_id): _sequence(stamp) for run_id, stamp in raw_terminal.items()}
         return baseline, {
             _text(key): _Cursor(
                 provider=_text(_object(value).get("provider")),
@@ -632,9 +666,18 @@ class CloudCLIClient:
                 stream_epoch=_optional_text(value.get("stream_epoch")),
             )
             for key, value in source.items()
-        }
+        }, terminal_runs
 
-    def _event(self, poll: _Poll, app_id: str, kind: str, cursor: _Cursor, *, error_code: str | None = None) -> None:
+    def _event(
+        self,
+        poll: _Poll,
+        app_id: str,
+        kind: str,
+        cursor: _Cursor,
+        *,
+        error_code: str | None = None,
+        native_step: int | None = None,
+    ) -> None:
         if app_id not in poll.sessions:
             poll.sessions[app_id] = self._session(app_id, poll.running)
         session = poll.sessions[app_id]
@@ -649,6 +692,7 @@ class CloudCLIClient:
                 run_id=cursor.run_id,
                 coverage_complete=cursor.coverage,
                 error_code=error_code,
+                native_step=native_step,
             )
         )
 
@@ -664,14 +708,39 @@ class CloudCLIClient:
         if self._ws is None:
             return
         for app_id, cursor in poll.cursors.items():
+            if app_id in self._subscriptions or cursor.terminal:
+                continue
+            if self._antigravity_fork and cursor.completed_replay and cursor.registry_id:
+                if cursor.stream_epoch is not None and cursor.last_seq is not None and cursor.last_seq > 0:
+                    requested_replay = cursor.last_seq
+                    sub_target = {
+                        "sessionId": app_id,
+                        "lastSeq": requested_replay,
+                        "streamEpoch": cursor.stream_epoch,
+                        "expectedRunId": cursor.registry_id,
+                    }
+                else:
+                    requested_replay = 0
+                    sub_target = {
+                        "sessionId": app_id,
+                        "lastSeq": 0,
+                        "replayScope": "current_run",
+                        "expectedRunId": cursor.registry_id,
+                    }
+                self._subscriptions[app_id] = _Subscription(
+                    requested_replay,
+                    cursor.expected_last_seq,
+                    time.monotonic() + self._timeout,
+                    allow_completed=True,
+                )
+                targets.append(sub_target)
+                continue
             active = poll.running.get(app_id)
             if (
-                app_id in self._subscriptions
-                or not active
+                not active
                 or active.started_ms != cursor.started_ms
                 or active.background_only
                 or active.external
-                or cursor.terminal
             ):
                 continue
             # A first observation of an existing run attaches at the head
@@ -726,14 +795,17 @@ class CloudCLIClient:
                         self._subscriptions.pop(app_id)
                         return
                     cursor.last_seq = base
-                if (frame.get("stale") is not False or frame.get("replayCompleteForCurrentRun") is not True
-                        or frame.get("backgroundWorkPending") is not False
-                        or frame.get("backgroundTasks") != []):
+                if (
+                    frame.get("stale") is not False
+                    or (sub.requested_seq == 0 and frame.get("replayCompleteForCurrentRun") is not True)
+                    or frame.get("backgroundWorkPending") is not False
+                    or frame.get("backgroundTasks") != []
+                ):
                     self._gap(poll, app_id)
                 cursor.stream_epoch = epoch
             if (
                 sub.replay_through is not None
-                or not processing
+                or (not processing and not sub.allow_completed)
                 or seq < sub.expected_seq
                 or (cursor.last_seq is not None and seq < cursor.last_seq)
             ):
@@ -787,17 +859,31 @@ class CloudCLIClient:
                 return
             cursor.terminal = True
             outcome = "cancelled" if aborted else "completed" if success else "failed"
+            raw_code = frame.get("terminalCode")
+            raw_step = frame.get("terminalNativeStep")
+            native_step = raw_step if type(raw_step) is int and 0 <= raw_step < _MAX_SEQ else None
             terminal_code = (
-                "antigravity_model_quota_exhausted"
+                raw_code
                 if (
                     self._antigravity_fork
                     and outcome == "failed"
                     and cursor.coverage
-                    and frame.get("terminalCode") == "antigravity_model_quota_exhausted"
+                    and raw_code in {
+                        "antigravity_model_quota_exhausted",
+                        "antigravity_credits_exhausted",
+                    }
+                    and ("terminalNativeStep" not in frame or native_step is not None)
                 )
                 else None
             )
-            self._event(poll, app_id, outcome, cursor, error_code=terminal_code)
+            self._event(
+                poll,
+                app_id,
+                outcome,
+                cursor,
+                error_code=terminal_code,
+                native_step=native_step if terminal_code is not None else None,
+            )
         elif kind in {"error", "permission_request"}:
             observation = "approval" if kind == "permission_request" else "observed"
             self._event(poll, app_id, observation, cursor)
@@ -807,7 +893,12 @@ class CloudCLIClient:
         if ws is None:
             return
         until = time.monotonic() + wait
-        for _ in range(_WS_FRAME_LIMIT):
+        frame_budget = (
+            max(_WS_FRAME_LIMIT, _WS_REPLAY_FRAME_LIMIT * max(1, len(self._subscriptions)))
+            if self._subscriptions
+            else _WS_FRAME_LIMIT
+        )
+        for _ in range(frame_budget):
             try:
                 raw = ws.recv(timeout=max(0.0, until - time.monotonic()))
             except TimeoutError:
@@ -851,13 +942,13 @@ class CloudCLIClient:
         user_id = self._authenticated_user()
         if cursors and (cursors.get("origin"), cursors.get("user_id")) != (self._base_url, user_id):
             raise CloudCLIError("CloudCLI cursor belongs to another origin or user")
-        baseline, known = self._read_cursors(cursors)
+        baseline, known, terminal_runs = self._read_cursors(cursors)
         initial_poll = baseline is None
         if time.monotonic() >= self._next_discovery:
             self._discovery = self._discover()
             self._next_discovery = time.monotonic() + self._discovery_interval
         boundary = int(time.time() * 1000)
-        current = self._running()
+        current, recent_terminal = self._running_snapshot()
         baseline = boundary if baseline is None else baseline
         poll = _Poll(current, known)
 
@@ -889,6 +980,26 @@ class CloudCLIClient:
         self._drain(poll, 0)
         for app_id, cursor in list(known.items()):
             run = current.get(app_id)
+            recent = recent_terminal.get(app_id)
+            if (
+                run is None
+                and recent is not None
+                and recent.provider == cursor.provider
+                and recent.started_ms == cursor.started_ms
+                and recent.registry_id == cursor.registry_id
+                and cursor.coverage
+                and not cursor.terminal
+            ):
+                if app_id in self._subscriptions:
+                    self.close()
+                if self._connect():
+                    self._subscriptions.pop(app_id, None)
+                    cursor.completed_replay = True
+                    if cursor.stream_epoch is None or cursor.last_seq is None or cursor.last_seq <= 0:
+                        cursor.stream_epoch = None
+                        cursor.last_seq = 0
+                    cursor.expected_last_seq = recent.last_seq
+                    continue
             if (
                 run is None
                 or run.provider != cursor.provider
@@ -899,6 +1010,8 @@ class CloudCLIClient:
             ):
                 if not cursor.terminal:
                     self._gap(poll, app_id)
+                if cursor.registry_id:
+                    terminal_runs[cursor.registry_id] = boundary
                 known.pop(app_id)
                 self._subscriptions.pop(app_id, None)
 
@@ -918,17 +1031,60 @@ class CloudCLIClient:
                 if cursor.coverage:
                     self._event(poll, app_id, "started", cursor)
 
+        for app_id, recent in recent_terminal.items():
+            if recent.registry_id in terminal_runs:
+                terminal_runs[recent.registry_id] = boundary
+                continue
+            if (
+                recent.provider not in self._observed_providers
+                or initial_poll
+                or recent.started_ms <= baseline
+                or app_id in known
+                or app_id in current
+                or not self._connect()
+            ):
+                continue
+            cursor = _Cursor(
+                provider=recent.provider,
+                started_ms=recent.started_ms,
+                last_seq=0,
+                coverage=True,
+                registry_id=recent.registry_id,
+                completed_replay=True,
+                expected_last_seq=recent.last_seq,
+            )
+            known[app_id] = cursor
+            self._event(poll, app_id, "started", cursor)
+
         if known and self._connect():
             self._subscribe(poll)
             self._drain(poll, _WS_WINDOW)
+        for app_id, cursor in list(known.items()):
+            if cursor.completed_replay:
+                if not cursor.terminal:
+                    self._gap(poll, app_id)
+                if cursor.registry_id:
+                    terminal_runs[cursor.registry_id] = boundary
+                known.pop(app_id, None)
+                self._subscriptions.pop(app_id, None)
+        cutoff_ms = max(0, boundary - 600_000)
+        pruned_terminal = dict(
+            sorted(
+                ((rid, stamp) for rid, stamp in terminal_runs.items() if stamp >= cutoff_ms),
+                key=lambda item: item[1],
+            )[-256:]
+        )
+        next_cursors = {
+            "version": 1,
+            "origin": self._base_url,
+            "user_id": user_id,
+            "baseline_ms": baseline,
+            "runs": {app_id: cursor.serialize() for app_id, cursor in known.items()},
+        }
+        if pruned_terminal:
+            next_cursors["terminal_runs"] = pruned_terminal
         return ObservationBatch(
-            cursors={
-                "version": 1,
-                "origin": self._base_url,
-                "user_id": user_id,
-                "baseline_ms": baseline,
-                "runs": {app_id: cursor.serialize() for app_id, cursor in known.items()},
-            },
+            cursors=next_cursors,
             events=poll.events,
             discovery={
                 **self._discovery,

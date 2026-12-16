@@ -172,3 +172,162 @@ class RecoveryEvidenceTest(unittest.TestCase):
         escalated = recovery.session("app-bypass")
         self.assertFalse(escalated.settings_verified)
         self.assertEqual(escalated.settings_reason, "resume_permission_selection_unverified")
+
+    def test_real_rollout_over_8mib_enriches_and_confirms_and_reports_ceiling_overflow(self):
+        import json
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from cloudcli_autoresume.config import Config
+        from cloudcli_autoresume.providers.rollout import CodexRollout
+        from cloudcli_autoresume.scheduler import Scheduler
+        from cloudcli_autoresume.state import StateStore
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rollout = CodexRollout(root)
+            provider_id = "018cc251-f400-7000-a000-000000000099"
+            project_path = "/test/long-project"
+            t0 = 1704067200
+            rpath = rollout.sessions / "2024/01/01" / f"rollout-2024-01-01T00-00-00-{provider_id}.jsonl"
+            rpath.parent.mkdir(parents=True)
+            bypass_ctx = {
+                "timestamp": "2024-01-01T00:00:01.000Z",
+                "type": "turn_context",
+                "payload": {
+                    "turn_id": "turn-long-bypass",
+                    "cwd": project_path,
+                    "model": "gpt-6.2-sol",
+                    "effort": "xhigh",
+                    "approval_policy": "never",
+                    "approvals_reviewer": "user",
+                    "sandbox_policy": {"type": "danger-full-access"},
+                    "permission_profile": {"type": "disabled"},
+                    "collaboration_mode": {
+                        "mode": "default",
+                        "settings": {"model": "gpt-6.2-sol", "reasoning_effort": "xhigh"},
+                    },
+                    "realtime_active": False,
+                    "cyber_access_program": "standard",
+                    "disabled_plugin_ids": [],
+                },
+            }
+            filler = json.dumps({
+                "timestamp": "2024-01-01T00:00:02.000Z",
+                "type": "response_item",
+                "payload": {"opaque": "y" * 65536},
+            }) + "\n"
+            with rpath.open("w", encoding="utf-8") as handle:
+                handle.write(json.dumps({
+                    "timestamp": "2024-01-01T00:00:00.000Z",
+                    "type": "session_meta",
+                    "payload": {
+                        "id": provider_id,
+                        "cwd": project_path,
+                        "originator": "codex_sdk_ts",
+                        "model_provider": "openai",
+                        "source": "exec",
+                        "creator_account_id": "acct-1",
+                        "creator_user_id": "user-1",
+                    },
+                }) + "\n")
+                handle.write(json.dumps({
+                    "timestamp": "2024-01-01T00:00:01.000Z",
+                    "type": "event_msg",
+                    "payload": {"type": "task_started", "turn_id": "turn-long-bypass"},
+                }) + "\n")
+                handle.write(json.dumps(bypass_ctx) + "\n")
+                for _ in range(148):  # > 9.5 MiB
+                    handle.write(filler)
+                handle.write(json.dumps({
+                    "timestamp": "2024-01-01T00:00:03.000Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "rate_limits": {
+                            "limit_id": "codex",
+                            "plan_type": "plus",
+                            "rate_limit_reached_type": "rate_limit_reached",
+                            "primary": {"used_percent": 100.0, "resets_at": t0 + 18000},
+                            "secondary": {"used_percent": 25.0, "resets_at": t0 + 604800},
+                        },
+                    },
+                }) + "\n")
+                handle.write(json.dumps({
+                    "timestamp": "2024-01-01T00:00:04.000Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "task_complete",
+                        "turn_id": "turn-long-bypass",
+                        "error": {"codex_error_info": "usage_limit_exceeded"},
+                    },
+                }) + "\n")
+
+            scope = AccountScope("codex", "acct-1:user-1", "chatgpt")
+            session = Session(
+                "app-long", "codex", "proj", "proj", project_path, "Long Task",
+                provider_id=provider_id, model="gpt-6.2-sol", effort="xhigh",
+                permission_mode="bypassPermissions", running=False, archived=False, background_active=False,
+            )
+            client = SimpleNamespace(session_state=lambda _: session)
+            binding = SimpleNamespace(check=lambda *_a, **_k: scope)
+            recovery = CodexRecovery(client, root / "auth.json", binding, clock=lambda: t0 + 5)
+            recovery.rollout = rollout
+
+            raw = ObservationBatch(
+                {}, [RunEvent(session, "failed", t0 + 4, f"cloudcli:{t0 * 1000}")], {},
+            )
+            enriched = recovery.enrich(raw)
+            promoted = enriched.events[-1]
+            self.assertTrue(promoted.confirmed)
+            self.assertEqual(promoted.turn_id, "turn-long-bypass")
+            self.assertEqual(promoted.session.permission_mode, "bypassPermissions")
+
+            store = StateStore(root / "state")
+            sched = Scheduler(
+                store, Config(notification_delay=0), {"codex": CodexAdapter()},
+                recovery.session, clock=lambda: t0 + 5, manual_review=lambda _: True,
+            )
+            sched.record_observations(enriched)
+            tasks = list(store.read()["tasks"].values())
+            self.assertEqual(len(tasks), 1)
+            self.assertEqual(tasks[0]["status"], "waiting_quota")
+            self.assertTrue(recovery.verify_turn(promoted.session))
+
+            # If scan ceiling is exceeded, recovery records sanitized reason without confirming a blind send,
+            # and Scheduler persists `rollout_turn_exceeds_scan_limit` even when upgrading an existing `observed` task!
+            raw_overflow = ObservationBatch(
+                {"baseline_ms": (t0 - 10) * 1000},
+                [RunEvent(session, "failed", t0 + 4, f"cloudcli:{(t0 + 1) * 1000}")],
+                {},
+            )
+            sched.record_observations(ObservationBatch(
+                {"baseline_ms": (t0 - 10) * 1000},
+                [RunEvent(session, "observed", t0 + 3, f"cloudcli:{(t0 + 1) * 1000}")],
+                {},
+            ))
+            with (
+                patch("cloudcli_autoresume.providers.rollout._FAST_TAIL", 1024 * 1024),
+                patch("cloudcli_autoresume.providers.rollout._MAX_TAIL", 2 * 1024 * 1024),
+            ):
+                overflow_session = recovery.session("app-long")
+                self.assertFalse(overflow_session.settings_verified)
+                self.assertEqual(overflow_session.settings_reason, "rollout_turn_exceeds_scan_limit")
+                overflow_batch = recovery.enrich(raw_overflow)
+                self.assertEqual(len(overflow_batch.events), 1)
+                self.assertFalse(overflow_batch.events[0].confirmed)
+                self.assertEqual(
+                    overflow_batch.events[0].session.settings_reason,
+                    "rollout_turn_exceeds_scan_limit",
+                )
+                sched.record_observations(overflow_batch)
+                overflow_tasks = [
+                    t for t in store.read()["tasks"].values()
+                    if t["run_id"] == f"cloudcli:{(t0 + 1) * 1000}"
+                ]
+                self.assertEqual(len(overflow_tasks), 1)
+                self.assertEqual(overflow_tasks[0]["status"], "observed")
+                self.assertEqual(overflow_tasks[0]["reason"], "rollout_turn_exceeds_scan_limit")
+                self.assertEqual(
+                    overflow_tasks[0]["session"]["settings_reason"],
+                    "rollout_turn_exceeds_scan_limit",
+                )

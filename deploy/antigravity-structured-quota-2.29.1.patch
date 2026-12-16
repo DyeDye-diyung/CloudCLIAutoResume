@@ -1,0 +1,573 @@
+--- a/dist-server/server/index.js
++++ b/dist-server/server/index.js
+@@ -197,7 +197,11 @@
+         installMode,
+         version: RUNNING_VERSION,
+         ...(process.env.CLOUDCLI_ANTIGRAVITY_REQUIRE_SANDBOX === '1'
+-            ? { antigravityStrictResume: 1, antigravityStrictUnrestrictedResume: 1 }
++            ? {
++                antigravityStrictResume: 1,
++                antigravityStrictUnrestrictedResume: 1,
++                antigravityStructuredQuota: 1,
++            }
+             : {}),
+     });
+ });
+--- a/dist-server/server/shared/normalized-message-contract.js
++++ b/dist-server/server/shared/normalized-message-contract.js
+@@ -81,6 +81,8 @@
+     'summaryKey',
+     'taskId',
+     'taskType',
++    'terminalCode',
++    'terminalNativeStep',
+     'text',
+     'timestamp',
+     'tokenBudget',
+--- a/dist-server/server/shared/utils.js
++++ b/dist-server/server/shared/utils.js
+@@ -1016,14 +1016,23 @@
+ export function createCompleteMessage(opts) {
+     const exitCode = typeof opts.exitCode === 'number' ? opts.exitCode : 1;
+     const aborted = Boolean(opts.aborted);
++    const success = exitCode === 0 && !aborted;
++    const terminalCode = !success && !aborted && typeof opts.terminalCode === 'string' && opts.terminalCode
++        ? opts.terminalCode
++        : undefined;
++    const terminalNativeStep = terminalCode && Number.isSafeInteger(opts.terminalNativeStep) && opts.terminalNativeStep >= 0
++        ? opts.terminalNativeStep
++        : undefined;
+     return createNormalizedMessage({
+         kind: 'complete',
+         provider: opts.provider,
+         sessionId: opts.sessionId || null,
+         actualSessionId: opts.actualSessionId || opts.sessionId || undefined,
+         exitCode,
+-        success: exitCode === 0 && !aborted,
++        success,
+         aborted,
++        ...(terminalCode !== undefined ? { terminalCode } : {}),
++        ...(terminalNativeStep !== undefined ? { terminalNativeStep } : {}),
+     });
+ }
+ // ---------------------------
+--- a/dist-server/server/modules/websocket/services/chat-run-registry.service.js
++++ b/dist-server/server/modules/websocket/services/chat-run-registry.service.js
+@@ -176,6 +176,7 @@
+         outbound.actualSessionId = run.appSessionId;
+         run.status = 'completed';
+         run.completedAt = Date.now();
++        run.completedLastSeq = run.channel.lastSeq;
+         // Every run leaves through this one branch, whichever runtime produced it
+         // and whoever decided it should stop, so this is the only place that can
+         // record why it ended without each provider having to remember to.
+@@ -419,6 +420,21 @@
+             lastSeq: run.channel.lastSeq,
+         }));
+     },
++    listRecentCompletedRuns() {
++        const now = Date.now();
++        return Array.from(runs.values())
++            .filter((run) => run.status === 'completed'
++                && run.completedAt !== null
++                && now - run.completedAt <= COMPLETED_RUN_RETENTION_MS)
++            .map((run) => ({
++            sessionId: run.appSessionId,
++            runId: run.runId,
++            provider: run.provider,
++            startedAt: run.startedAt,
++            completedAt: run.completedAt,
++            lastSeq: run.completedLastSeq ?? run.channel.lastSeq,
++        }));
++    },
+     /**
+      * Adds a websocket connection to a session's audience.
+      *
+--- a/dist-server/server/modules/providers/provider.routes.js
++++ b/dist-server/server/modules/providers/provider.routes.js
+@@ -14,6 +14,7 @@
+ import { sessionsStorageCleanupService, STORAGE_CLEANUP_RETENTION_OPTIONS, } from '../../modules/providers/services/sessions-storage-cleanup.service.js';
+ import { sessionsService } from '../../modules/providers/services/sessions.service.js';
+ import { providerCliService } from '../../modules/providers/services/provider-cli.service.js';
++import { chatRunRegistry } from '../../modules/websocket/services/chat-run-registry.service.js';
+ import { readAntigravityRecentTurnProvenance, readAntigravityTurnProvenance, revokeAntigravityUnrestrictedProvenance } from './list/antigravity/antigravity-runtime.provider.js';
+ import { AppError, asyncHandler, createApiSuccessResponse, SIDE_QUESTION_ID_PATTERN } from '../../shared/utils.js';
+ const router = express.Router();
+@@ -773,7 +774,12 @@
+ }));
+ router.get('/sessions/running', asyncHandler(async (_req, res) => {
+     const sessions = await sessionsService.listRunningSessions();
+-    res.json(createApiSuccessResponse({ sessions }));
++    res.json(createApiSuccessResponse({
++        sessions,
++        ...(process.env.CLOUDCLI_ANTIGRAVITY_REQUIRE_SANDBOX === '1'
++            ? { recentTerminal: chatRunRegistry.listRecentCompletedRuns() }
++            : {}),
++    }));
+ }));
+ router.get('/sessions/recent', asyncHandler(async (req, res) => {
+     const limit = parseBoundedIntegerQuery(req.query.limit, 'limit', 40, 1, 100);
+--- a/dist-server/server/modules/websocket/services/chat-websocket.service.js
++++ b/dist-server/server/modules/websocket/services/chat-websocket.service.js
+@@ -808,29 +808,46 @@
+         // A new page loads completed turns through paginated REST history. Replaying
+         // the entire session would resurrect rows outside that page at its tail.
+         // Existing cursors still catch up across turns, including transient output.
+-        const activeRun = isProcessing ? chatRunRegistry.getRun(sessionId) : undefined;
++        const expectedRunId = typeof target.expectedRunId === 'string' && target.expectedRunId.trim()
++            ? target.expectedRunId.trim()
++            : undefined;
++        const currentSlotRun = chatRunRegistry.getRun(sessionId);
++        const matchedExpectedRun = expectedRunId
++            && currentSlotRun?.runId === expectedRunId
++            && ((target.replayScope === 'current_run' && epoch === undefined && lastSeq === 0)
++                || (epoch !== undefined && lastSeq > 0))
++            ? currentSlotRun
++            : undefined;
++        const activeRun = matchedExpectedRun ?? (isProcessing ? currentSlotRun : undefined);
++        const replayThisRun = isProcessing || Boolean(matchedExpectedRun);
+         const replayAfterSeq = target.replayScope === 'current_run'
+-            && epoch === undefined && lastSeq === 0 && isProcessing
++            && epoch === undefined && lastSeq === 0 && replayThisRun
+             ? activeRun?.replayAfterSeq
+             : undefined;
+         let replay = chatRunRegistry.replayEvents(sessionId, replayAfterSeq ?? lastSeq);
+         const changedEpoch = epoch !== undefined && epoch !== replay.streamEpoch;
+         if (changedEpoch)
+             replay = chatRunRegistry.replayEvents(sessionId, 0);
++        const effectiveLastSeq = matchedExpectedRun && !isProcessing
++            ? (matchedExpectedRun.completedLastSeq ?? replay.lastSeq)
++            : replay.lastSeq;
++        const replayFrames = matchedExpectedRun && !isProcessing
++            ? replay.events.filter((event) => typeof event.seq === 'number' && event.seq <= effectiveLastSeq)
++            : replay.events;
+         sendJson(ws, {
+             kind: 'chat_subscribed',
+             sessionId,
+             isProcessing,
+-            lastSeq: replay.lastSeq,
++            lastSeq: effectiveLastSeq,
+             streamEpoch: replay.streamEpoch,
+-            replayFromSeq: isProcessing ? Math.max(replay.replayFromSeq, (replayAfterSeq ?? 0) + 1) : replay.lastSeq + 1,
++            replayFromSeq: replayThisRun ? Math.max(replay.replayFromSeq, (replayAfterSeq ?? 0) + 1) : effectiveLastSeq + 1,
+             ...(replayAfterSeq !== undefined ? { replayAfterSeq } : {}),
+             ...(activeRun ? {
+                 activeRunId: activeRun.runId,
+                 ...(activeRun.baseRowId !== undefined ? { activeRunBaseRowId: activeRun.baseRowId } : {}),
+                 replayCompleteForCurrentRun: activeRun.channel.lastDroppedSeq <= activeRun.replayAfterSeq,
+             } : {}),
+-            stale: changedEpoch || replay.stale || (!isProcessing && lastSeq < replay.lastSeq),
++            stale: changedEpoch || replay.stale || (!replayThisRun && lastSeq < effectiveLastSeq),
+             pendingPermissions,
+             ...(approvalNoteStatuses.length > 0 ? { approvalNoteStatuses } : {}),
+             backgroundTasks,
+@@ -839,12 +856,11 @@
+             backgroundWorkQueuesInput: readBackgroundWorkQueuesInput(sessionId, dependencies),
+             timestamp: new Date().toISOString(),
+         });
+-        // Replay only for RUNNING runs, strictly after the ack. Completed runs
+-        // are fully persisted to the provider transcript and served over REST —
+-        // replaying them (e.g. after a page reload where the client's lastSeq is
+-        // 0) would duplicate messages the history fetch already returned.
+-        if (isProcessing) {
+-            for (const event of replay.events) {
++        // Replay only for RUNNING runs (or an explicitly addressed recent runId),
++        // strictly after the ack. Completed runs are served over REST on normal
++        // page loads so client lastSeq=0 refreshes never duplicate history rows.
++        if (replayThisRun) {
++            for (const event of replayFrames) {
+                 sendJson(ws, event);
+             }
+         }
+--- a/dist-server/server/modules/providers/list/antigravity/antigravity-runtime.provider.js
++++ b/dist-server/server/modules/providers/list/antigravity/antigravity-runtime.provider.js
+@@ -162,7 +162,9 @@
+     if (!['default', 'acceptEdits', 'plan'].includes(permissionMode))
+         return false;
+     if (row && row.nativeId === strict.nativeId && row.nativeStep === strict.nativeStep) {
+-        return row.permissionMode === permissionMode && row.skipPermissions === false;
++        return row.permissionMode === permissionMode
++            && row.skipPermissions === false
++            && (row.nativeModel === null || row.nativeModel === strict.nativeModel);
+     }
+     return true;
+ }
+@@ -235,6 +237,241 @@
+         }
+     }
+ }
++function resolveNativeConversationDbPath(nativeId) {
++    if (!nativeId || typeof nativeId !== 'string')
++        return null;
++    try {
++        const safeId = sanitizeLeafDirectoryName(nativeId, 'antigravity session id');
++        for (const root of [getAntigravityDataRoot(), getAntigravityAcpDataRoot()]) {
++            const candidate = path.join(root, 'conversations', `${safeId}.db`);
++            if (!fsSync.existsSync(candidate))
++                continue;
++            const stat = fsSync.lstatSync(candidate);
++            if (stat.isFile() && !stat.isSymbolicLink() && stat.size > 0 && stat.size <= NATIVE_TRANSCRIPT_MAX_BYTES) {
++                return candidate;
++            }
++        }
++    }
++    catch {
++        return null;
++    }
++    return null;
++}
++function readProtoVarint(buffer, offset) {
++    let value = 0n;
++    let shift = 0n;
++    while (offset < buffer.length) {
++        const byte = buffer[offset];
++        offset += 1;
++        value |= BigInt(byte & 0x7f) << shift;
++        if ((byte & 0x80) === 0) {
++            return { value: Number(value), offset };
++        }
++        shift += 7n;
++        if (shift > 63n) {
++            throw new Error('Invalid protobuf varint');
++        }
++    }
++    throw new Error('Truncated protobuf varint');
++}
++function iterateProtoFields(buffer) {
++    const fields = [];
++    let offset = 0;
++    while (offset < buffer.length) {
++        const tagInfo = readProtoVarint(buffer, offset);
++        offset = tagInfo.offset;
++        const fieldNo = tagInfo.value >>> 3;
++        const wireType = tagInfo.value & 0x07;
++        if (fieldNo <= 0)
++            throw new Error('Invalid protobuf field number');
++        if (wireType === 0) {
++            const valInfo = readProtoVarint(buffer, offset);
++            offset = valInfo.offset;
++            fields.push({ fieldNo, wireType, value: valInfo.value });
++        }
++        else if (wireType === 1) {
++            if (offset + 8 > buffer.length)
++                throw new Error('Truncated protobuf fixed64');
++            fields.push({ fieldNo, wireType, value: buffer.subarray(offset, offset + 8) });
++            offset += 8;
++        }
++        else if (wireType === 2) {
++            const lenInfo = readProtoVarint(buffer, offset);
++            offset = lenInfo.offset;
++            if (lenInfo.value < 0 || offset + lenInfo.value > buffer.length)
++                throw new Error('Truncated protobuf bytes');
++            fields.push({ fieldNo, wireType, value: buffer.subarray(offset, offset + lenInfo.value) });
++            offset += lenInfo.value;
++        }
++        else if (wireType === 5) {
++            if (offset + 4 > buffer.length)
++                throw new Error('Truncated protobuf fixed32');
++            fields.push({ fieldNo, wireType, value: buffer.subarray(offset, offset + 4) });
++            offset += 4;
++        }
++        else {
++            throw new Error(`Unsupported protobuf wire type: ${wireType}`);
++        }
++    }
++    return fields;
++}
++function classifyAntigravityCortexErrorDetails(detailsBytes) {
++    let userMessage = '';
++    let detailsCode = '';
++    const rpcDetails = [];
++    for (const field of iterateProtoFields(detailsBytes)) {
++        if (field.wireType !== 2 || !Buffer.isBuffer(field.value))
++            continue;
++        if (field.fieldNo === 1)
++            userMessage = field.value.toString('utf8').trim();
++        else if (field.fieldNo === 5)
++            detailsCode = field.value.toString('utf8').trim();
++        else if (field.fieldNo === 10)
++            rpcDetails.push(field.value.toString('utf8').trim());
++    }
++    for (const rawItem of rpcDetails) {
++        try {
++            const parsed = JSON.parse(rawItem);
++            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
++                continue;
++            const typeUrl = typeof parsed['@type'] === 'string' ? parsed['@type'] : '';
++            if (!typeUrl.endsWith('/google.rpc.ErrorInfo'))
++                continue;
++            const reason = typeof parsed.reason === 'string' ? parsed.reason.trim() : '';
++            if (!reason)
++                continue;
++            if (reason === 'QUOTA_EXHAUSTED')
++                return 'antigravity_model_quota_exhausted';
++            if (reason === 'INSUFFICIENT_G1_CREDITS_BALANCE' || reason === 'PREPAID_BALANCE_EXHAUSTED')
++                return 'antigravity_credits_exhausted';
++            return null;
++        }
++        catch {
++            // Ignore malformed detail fragments.
++        }
++    }
++    const upperDetails = detailsCode.toUpperCase();
++    if (upperDetails === 'QUOTA_EXHAUSTED')
++        return 'antigravity_model_quota_exhausted';
++    if (upperDetails === 'INSUFFICIENT_G1_CREDITS_BALANCE' || upperDetails === 'PREPAID_BALANCE_EXHAUSTED')
++        return 'antigravity_credits_exhausted';
++    if (upperDetails === 'RATE_LIMIT_EXCEEDED' || upperDetails === 'MODEL_CAPACITY_EXHAUSTED' || upperDetails === 'VALIDATION_REQUIRED')
++        return null;
++    if (userMessage === 'You have exhausted your quota on this model.'
++        || userMessage.startsWith('You have exhausted your quota on this model. ')) {
++        return 'antigravity_model_quota_exhausted';
++    }
++    if (userMessage === 'Your AI credits balance is too low to continue.'
++        || userMessage.startsWith('Your organization is out of prepaid AI credits.')) {
++        return 'antigravity_credits_exhausted';
++    }
++    return null;
++}
++function classifyAntigravityErrorStepPayload(payload) {
++    if (!Buffer.isBuffer(payload))
++        return { isTerminal: false, terminalCode: null };
++    let errorMessageBytes = null;
++    for (const field of iterateProtoFields(payload)) {
++        if (field.fieldNo === 24 && field.wireType === 2 && Buffer.isBuffer(field.value)) {
++            errorMessageBytes = field.value;
++        }
++    }
++    if (!errorMessageBytes)
++        return { isTerminal: false, terminalCode: null };
++    let detailsBytes = null;
++    let shouldShowModel = false;
++    let shouldShowUser = false;
++    for (const field of iterateProtoFields(errorMessageBytes)) {
++        if (field.fieldNo === 3 && field.wireType === 2 && Buffer.isBuffer(field.value))
++            detailsBytes = field.value;
++        else if (field.fieldNo === 4 && field.wireType === 0)
++            shouldShowModel = Boolean(field.value);
++        else if (field.fieldNo === 5 && field.wireType === 0)
++            shouldShowUser = Boolean(field.value);
++    }
++    if (!shouldShowUser || shouldShowModel || !detailsBytes)
++        return { isTerminal: false, terminalCode: null };
++    return {
++        isTerminal: true,
++        terminalCode: classifyAntigravityCortexErrorDetails(detailsBytes),
++    };
++}
++export function inspectAntigravityNativeTurnFailure(nativeId, minExclusiveUserStep = null) {
++    const dbPath = resolveNativeConversationDbPath(nativeId);
++    if (!dbPath) {
++        return { settled: false, terminalCode: null, nativeStep: null };
++    }
++    let db;
++    try {
++        db = new Database(dbPath, { readonly: true, fileMustExist: true, timeout: 500 });
++        const minBound = Number.isSafeInteger(minExclusiveUserStep) && minExclusiveUserStep >= 0
++            ? minExclusiveUserStep
++            : -1;
++        const userRow = db.prepare(
++            'SELECT idx FROM steps WHERE step_type = 14 AND idx > ? ORDER BY idx DESC LIMIT 1',
++        ).get(minBound);
++        const turnUserStep = userRow?.idx;
++        if (!Number.isSafeInteger(turnUserStep) || turnUserStep < 0) {
++            return { settled: false, terminalCode: null, nativeStep: null };
++        }
++        const rows = db.prepare(
++            'SELECT idx, step_type, step_format, step_payload FROM steps WHERE idx > ? ORDER BY idx ASC LIMIT 4096',
++        ).all(turnUserStep);
++        if (rows.length >= 4096) {
++            return { settled: true, terminalCode: null, nativeStep: turnUserStep };
++        }
++        let sawTerminalError = false;
++        let terminalCode = null;
++        for (const row of rows) {
++            if (row.step_type === 14) {
++                return { settled: true, terminalCode: null, nativeStep: null };
++            }
++            if (row.step_type === 15) {
++                sawTerminalError = false;
++                terminalCode = null;
++            }
++            else if (row.step_type === 17) {
++                if (row.step_format !== 0) {
++                    return { settled: true, terminalCode: null, nativeStep: turnUserStep };
++                }
++                const parsed = classifyAntigravityErrorStepPayload(row.step_payload);
++                if (parsed.isTerminal) {
++                    sawTerminalError = true;
++                    terminalCode = parsed.terminalCode;
++                }
++            }
++        }
++        return {
++            settled: sawTerminalError,
++            terminalCode: sawTerminalError ? terminalCode : null,
++            nativeStep: turnUserStep,
++        };
++    }
++    catch {
++        return { settled: false, terminalCode: null, nativeStep: null };
++    }
++    finally {
++        db?.close();
++    }
++}
++function readNativeDbUserStep(nativeId) {
++    const dbPath = resolveNativeConversationDbPath(nativeId);
++    if (!dbPath)
++        return null;
++    let db;
++    try {
++        db = new Database(dbPath, { readonly: true, fileMustExist: true, timeout: 500 });
++        const row = db.prepare('SELECT MAX(idx) AS max_idx FROM steps WHERE step_type = 14').get();
++        const step = row?.max_idx;
++        return Number.isSafeInteger(step) && step >= 0 ? step : null;
++    }
++    catch {
++        return null;
++    }
++    finally {
++        db?.close();
++    }
++}
+ function readNativeUserStep(nativeId) {
+     if (!nativeId || typeof nativeId !== 'string')
+         return null;
+@@ -242,6 +479,7 @@
+     const transcriptStep = transcriptSteps && transcriptSteps.length > 0
+         ? transcriptSteps[transcriptSteps.length - 1]
+         : null;
++    const dbStep = readNativeDbUserStep(nativeId);
+     let summaryStep = null;
+     let db;
+     try {
+@@ -260,15 +498,15 @@
+     finally {
+         db?.close();
+     }
+-    if (transcriptStep !== null && summaryStep !== null)
+-        return Math.max(transcriptStep, summaryStep);
+-    return transcriptStep ?? summaryStep;
++    const candidates = [transcriptStep, summaryStep, dbStep].filter((value) => value !== null);
++    return candidates.length > 0 ? Math.max(...candidates) : null;
+ }
+ function verifyStrictResumeHead(strict, sessionId, permissionMode) {
+     if (!verifyAntigravityStrictProvenance(sessionId, strict, permissionMode)) {
+         throw new Error('Strict Antigravity resume provenance changed');
+     }
+     const transcriptSteps = readTranscriptUserSteps(strict.nativeId);
++    const dbStep = readNativeDbUserStep(strict.nativeId);
+     const db = new Database(getAntigravitySummariesDbPath(), { readonly: true, fileMustExist: true, timeout: 500 });
+     try {
+         const rows = db.prepare(
+@@ -277,15 +515,15 @@
+         ).all(strict.nativeId);
+         const row = rows[0];
+         const summaryStep = row?.last_user_input_step_index === -1
+-            && Array.isArray(transcriptSteps)
+-            && transcriptSteps.length === 1
+-            && transcriptSteps[0] === 0
++            && ((Array.isArray(transcriptSteps) && transcriptSteps.length === 1 && transcriptSteps[0] === 0)
++                || (transcriptSteps === null && dbStep === 0))
+             ? 0
+             : row?.last_user_input_step_index;
+         const transcriptMatches = transcriptSteps === null
+             || (transcriptSteps.length > 0 && transcriptSteps[transcriptSteps.length - 1] === strict.nativeStep);
++        const dbMatches = dbStep === null || dbStep === strict.nativeStep;
+         if (rows.length !== 1 || parseAntigravityWorkspacePath(row.workspace_uris) !== strict.projectPath
+-            || summaryStep !== strict.nativeStep || !transcriptMatches
++            || summaryStep !== strict.nativeStep || !transcriptMatches || !dbMatches
+             || row.not_fully_idle !== 0 || row.killed !== 0 || row.app_data_dir !== 'antigravity-cli') {
+             throw new Error('Strict Antigravity resume native head changed');
+         }
+@@ -1657,6 +1895,7 @@
+         let stopAbortedOutput;
+         let cleanupApprovalNotes;
+         let syncTurnProvenance;
++        let resolveTurnFailureMetadata;
+         let provenanceProbeTimer;
+         let capturedSessionId = sessionId ?? null;
+         const finishAborted = async () => {
+@@ -3004,6 +3243,49 @@
+                     skipPermissions: Boolean(handle.skipPermissions),
+                 });
+             };
++            resolveTurnFailureMetadata = async () => {
++                if (watchdogExpired || cancellation.signal.aborted || !sessionId || !handle?.sessionId) {
++                    return {};
++                }
++                let latest = { settled: false, terminalCode: null, nativeStep: null };
++                for (let attempt = 0; attempt < 10; attempt += 1) {
++                    if (cancellation.signal.aborted) {
++                        return {};
++                    }
++                    syncTurnProvenance?.();
++                    latest = inspectAntigravityNativeTurnFailure(handle.sessionId, prePromptNativeStep);
++                    if (latest.nativeStep !== null
++                        && sessionId
++                        && hasConnection()
++                        && recordedProvenanceStep !== latest.nativeStep) {
++                        recordedProvenanceStep = latest.nativeStep;
++                        recordAntigravityTurnProvenance({
++                            sessionId,
++                            nativeId: handle.sessionId,
++                            projectPath: cwd,
++                            nativeStep: latest.nativeStep,
++                            nativeModel: handle.currentModelId,
++                            permissionMode,
++                            skipPermissions: Boolean(handle.skipPermissions),
++                        });
++                    }
++                    if (latest.settled) {
++                        break;
++                    }
++                    await new Promise((resolve) => {
++                        const timer = setTimeout(resolve, 45);
++                        timer.unref?.();
++                    });
++                }
++                const resolvedStep = latest.nativeStep ?? recordedProvenanceStep;
++                if (latest.terminalCode && Number.isSafeInteger(resolvedStep) && resolvedStep >= 0) {
++                    return {
++                        terminalCode: latest.terminalCode,
++                        terminalNativeStep: resolvedStep,
++                    };
++                }
++                return {};
++            };
+             turnLoopActive = true;
+             let promptPromise = sendPrompt(promptWithAttachments);
+             provenanceProbeTimer = setTimeout(() => {
+@@ -3032,7 +3314,13 @@
+                 cleanupApprovalNotes?.('ended');
+                 if (!completeSent) {
+                     completeSent = true;
+-                    writer.send(createCompleteMessage({ provider: PROVIDER, sessionId: capturedSessionId, exitCode: 1 }));
++                    const terminalMetadata = await resolveTurnFailureMetadata?.() ?? {};
++                    writer.send(createCompleteMessage({
++                        provider: PROVIDER,
++                        sessionId: capturedSessionId,
++                        exitCode: 1,
++                        ...terminalMetadata,
++                    }));
+                 }
+                 writer.send(createNormalizedMessage({
+                     id: generateMessageId(PROVIDER),
+@@ -3420,7 +3708,15 @@
+             }));
+             if (!completeSent) {
+                 completeSent = true;
+-                writer.send(createCompleteMessage({ provider: PROVIDER, sessionId: sessionId ?? null, exitCode: 1 }));
++                const terminalMetadata = !watchdogExpired
++                    ? (await resolveTurnFailureMetadata?.() ?? {})
++                    : {};
++                writer.send(createCompleteMessage({
++                    provider: PROVIDER,
++                    sessionId: sessionId ?? null,
++                    exitCode: 1,
++                    ...terminalMetadata,
++                }));
+             }
+             notifyRunFailed({
+                 userId: writer.userId != null ? String(writer.userId) : null,

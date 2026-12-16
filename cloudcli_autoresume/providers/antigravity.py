@@ -24,7 +24,14 @@ FORK_URL = "http://127.0.0.1:3102"
 FORK_VERSION = "2.29.1"
 STRICT_RESUME_CAPABILITY = "antigravityStrictResume"
 STRICT_UNRESTRICTED_CAPABILITY = "antigravityStrictUnrestrictedResume"
+STRUCTURED_QUOTA_CAPABILITY = "antigravityStructuredQuota"
 STRUCTURED_QUOTA_ERROR_CODE = "antigravity_model_quota_exhausted"
+STRUCTURED_CREDITS_ERROR_CODE = "antigravity_credits_exhausted"
+_TRANSIENT_STARTUP_STATUSES = frozenset({
+    "instance_marker_unavailable",
+    "fork_health_unavailable",
+    "fork_listener_unverified",
+})
 EVIDENCE_GAPS = (
     "antigravity_terminal_reason_unverified",
     "antigravity_meter_unverified",
@@ -47,6 +54,9 @@ _FORK_MODULES = (
     Path("modules/websocket/services/chat-websocket.service.js"),
     *(_PROVIDER_MODULE / f"antigravity-{name}.js"
       for name in ("acp-session-manager", "runtime.provider", "engine-path", "quota.provider")),
+    Path("shared/normalized-message-contract.js"),
+    Path("shared/utils.js"),
+    Path("modules/websocket/services/chat-run-registry.service.js"),
 )
 
 
@@ -74,100 +84,155 @@ class ForkRuntime:
         self._agy_generation = None
         self._agy_version = None
 
-    def inspect(self, public_client):
+    def inspect(self, public_client, *, startup_wait=0.0, sleep=time.sleep, clock=time.monotonic):
         """Compare the marker, installation and actual process independently."""
         app, state = self.root / "app", self.root / "state"
         entry = app / "dist-server/server/index.js"
         try:
-            marker = _object_file(state / "local-server.json")
-            pid = marker.get("pid")
-            if (type(pid) is not int or pid <= 1 or marker.get("host") != "127.0.0.1"
-                    or marker.get("port") != 3102 or marker.get("appRoot") != str(app)
-                    or marker.get("installMode") != "npm"):
-                return {"status": "instance_marker_unverified"}
             identity = [_directory_id(path) for path in (self.root, state, self.native_root)]
-            database = state / "auth.db"
+            _directory_id(app)
+            if not entry.is_file():
+                return {"status": "fork_layout_unavailable"}
+        except (OSError, ValueError):
+            return {"status": "fork_layout_unavailable"}
+        database = state / "auth.db"
+        try:
             if database.resolve(strict=True) != database or not database.is_file():
                 return {"status": "instance_database_unverified"}
             info = database.stat()
+            if info.st_uid != os.getuid():
+                return {"status": "instance_database_unverified"}
             identity.append([str(database), info.st_dev, info.st_ino])
+        except (OSError, ValueError):
+            return {"status": "instance_database_unverified"}
+        try:
             manifest = _object_file(app / "package.json")
             version = manifest.get("version")
             if (manifest.get("name") != "cloudcli" or not isinstance(version, str)
                     or not _VERSION.fullmatch(version)):
                 return {"status": "fork_installation_unverified"}
+            fork_generation = [_file_version(app / "package.json"),
+                               *(_file_version(entry.parent / name) for name in _FORK_MODULES)]
+        except (OSError, ValueError):
+            return {"status": "fork_installation_unverified"}
+        try:
             agy = self.agy.resolve(strict=True)
             if not agy.is_file() or agy.stat().st_uid != os.getuid():
                 return {"status": "agy_installation_unverified", "fork_version": version}
             identity.append(str(agy))
             generation = _file_version(agy)
-            if generation != self._agy_generation:
+        except (OSError, ValueError):
+            return {"status": "agy_installation_unverified", "fork_version": version}
+        if generation != self._agy_generation:
+            try:
                 result = subprocess.run([str(agy), "--version"], check=True, timeout=5,
                                         stdin=subprocess.DEVNULL, capture_output=True, text=True)
                 agy_version = result.stdout.strip()
                 if not _VERSION.fullmatch(agy_version):
                     return {"status": "agy_version_unverified", "fork_version": version}
                 self._agy_generation, self._agy_version = generation, agy_version
-            details = {"fork_version": version, "agy_version": self._agy_version}
-            health = public_client._get("/health")
+            except (OSError, ValueError, subprocess.SubprocessError):
+                return {"status": "agy_version_unverified", "fork_version": version}
+        base_details = {"fork_version": version, "agy_version": self._agy_version}
+        if version != FORK_VERSION or tuple(map(int, self._agy_version.split("."))) < (1, 5, 22):
+            return {**base_details, "status": "fork_or_agy_contract_unverified"}
+
+        def probe_once():
+            nonlocal fork_generation
+            try:
+                marker = _object_file(state / "local-server.json")
+            except (OSError, ValueError):
+                return {**base_details, "status": "instance_marker_unavailable"}
+            pid = marker.get("pid")
+            if (type(pid) is not int or pid <= 1 or marker.get("host") != "127.0.0.1"
+                    or marker.get("port") != 3102 or marker.get("appRoot") != str(app)
+                    or marker.get("installMode") != "npm"):
+                return {**base_details, "status": "instance_marker_unverified"}
+            try:
+                health = public_client._get("/health")
+            except CloudCLIError as error:
+                if error.status in (None, 502, 503, 504):
+                    return {**base_details, "status": "fork_health_unavailable"}
+                return {**base_details, "status": "fork_health_mismatch"}
             if not isinstance(health, dict) or health.get("version") != version or health.get("status") != "ok":
-                return {**details, "status": "fork_health_mismatch"}
-            details["strict_resume"] = type(health.get(STRICT_RESUME_CAPABILITY)) is int and health[STRICT_RESUME_CAPABILITY] == 1
+                return {**base_details, "status": "fork_health_mismatch"}
+            details = {
+                **base_details,
+                "strict_resume": (
+                    type(health.get(STRICT_RESUME_CAPABILITY)) is int
+                    and health[STRICT_RESUME_CAPABILITY] == 1
+                ),
+            }
             details["strict_unrestricted_resume"] = (
                 details["strict_resume"]
                 and type(health.get(STRICT_UNRESTRICTED_CAPABILITY)) is int
                 and health[STRICT_UNRESTRICTED_CAPABILITY] == 1
             )
-            fork_generation = [_file_version(app / "package.json"),
-                               *(_file_version(entry.parent / name) for name in _FORK_MODULES)]
-            if version != FORK_VERSION or tuple(map(int, self._agy_version.split("."))) < (1, 5, 22):
-                return {**details, "status": "fork_or_agy_contract_unverified"}
-        except (CloudCLIError, OSError, ValueError, subprocess.SubprocessError):
-            return {"status": "fork_layout_unavailable"}
-        proc = Path("/proc") / str(pid)
-        try:
-            process = [_boot(), pid, _process(pid)[1]]
-            if (proc.stat().st_uid != os.getuid() or (proc / "exe").resolve(strict=True).name != "node"
-                    or not (proc / "ns/net").samefile("/proc/self/ns/net")):
-                return {**details, "status": "fork_process_unverified"}
-            args = _args(pid)
-            if str(entry) not in args and args[0] != f"node {entry}":
-                return {**details, "status": "fork_launch_unverified"}
-            expected = {
-                "HOME": str(self.home), "HOST": "127.0.0.1", "PORT": "3102", "SERVER_PORT": "3102",
-                "CLOUDCLI_STATE_DIR": str(state), "DATABASE_PATH": str(database),
-                "CLOUDCLI_ANTIGRAVITY_PATH": str(self.agy), "CLOUDCLI_ANTIGRAVITY_ACP": "1",
-                "CLOUDCLI_ANTIGRAVITY_REQUIRE_SANDBOX": "1",
+            details["structured_quota"] = (
+                type(health.get(STRUCTURED_QUOTA_CAPABILITY)) is int
+                and health[STRUCTURED_QUOTA_CAPABILITY] == 1
+            )
+            try:
+                fork_generation = [_file_version(app / "package.json"),
+                                   *(_file_version(entry.parent / name) for name in _FORK_MODULES)]
+            except OSError:
+                return {**details, "status": "fork_installation_unverified"}
+            proc = Path("/proc") / str(pid)
+            try:
+                process = [_boot(), pid, _process(pid)[1]]
+                if (proc.stat().st_uid != os.getuid() or (proc / "exe").resolve(strict=True).name != "node"
+                        or not (proc / "ns/net").samefile("/proc/self/ns/net")):
+                    return {**details, "status": "fork_process_unverified"}
+                args = _args(pid)
+                if str(entry) not in args and args[0] != f"node {entry}":
+                    return {**details, "status": "fork_launch_unverified"}
+                expected = {
+                    "HOME": str(self.home), "HOST": "127.0.0.1", "PORT": "3102", "SERVER_PORT": "3102",
+                    "CLOUDCLI_STATE_DIR": str(state), "DATABASE_PATH": str(database),
+                    "CLOUDCLI_ANTIGRAVITY_PATH": str(self.agy), "CLOUDCLI_ANTIGRAVITY_ACP": "1",
+                    "CLOUDCLI_ANTIGRAVITY_REQUIRE_SANDBOX": "1",
+                }
+                overrides = {"CLOUDCLI_ANTIGRAVITY_DATA_DIR", "CLOUDCLI_AGY_PATH", "NODE_OPTIONS", "NODE_PATH"}
+                runtime = {}
+                for item in (proc / "environ").read_bytes().decode(errors="surrogateescape").split("\0"):
+                    key, _, value = item.partition("=")
+                    if key in expected or key in overrides:
+                        runtime[key] = value
+                if (any(runtime.get(key) != value for key, value in expected.items())
+                        or any(runtime.get(key) for key in overrides)):
+                    return {**details, "status": "fork_runtime_configuration_changed"}
+                sockets = set()
+                for fd in (proc / "fd").iterdir():
+                    try:
+                        target = os.readlink(fd)
+                    except FileNotFoundError:
+                        continue
+                    if target.startswith("socket:["):
+                        sockets.add(target[8:-1])
+                with (proc / "net/tcp").open() as stream:
+                    next(stream)
+                    owns_listener = any(
+                        fields[1] == "0100007F:0C1E" and fields[3] == "0A" and fields[9] in sockets
+                        for fields in map(str.split, stream)
+                    )
+                if not owns_listener:
+                    return {**details, "status": "fork_listener_unverified"}
+            except (OSError, ValueError):
+                return {**details, "status": "fork_process_unavailable"}
+            return {
+                **details, "status": "verified", "identity": identity, "process": process,
+                "fork_generation": fork_generation, "agy_generation": generation,
             }
-            overrides = {"CLOUDCLI_ANTIGRAVITY_DATA_DIR", "CLOUDCLI_AGY_PATH", "NODE_OPTIONS", "NODE_PATH"}
-            runtime = {}
-            for item in (proc / "environ").read_bytes().decode(errors="surrogateescape").split("\0"):
-                key, _, value = item.partition("=")
-                if key in expected or key in overrides:
-                    runtime[key] = value
-            if (any(runtime.get(key) != value for key, value in expected.items())
-                    or any(runtime.get(key) for key in overrides)):
-                return {**details, "status": "fork_runtime_configuration_changed"}
-            sockets = set()
-            for fd in (proc / "fd").iterdir():
-                try:
-                    target = os.readlink(fd)
-                except FileNotFoundError:
-                    continue
-                if target.startswith("socket:["):
-                    sockets.add(target[8:-1])
-            with (proc / "net/tcp").open() as stream:
-                next(stream)
-                owns_listener = any(
-                    fields[1] == "0100007F:0C1E" and fields[3] == "0A" and fields[9] in sockets
-                    for fields in map(str.split, stream)
-                )
-            if not owns_listener:
-                return {**details, "status": "fork_listener_unverified"}
-        except (OSError, ValueError):
-            return {**details, "status": "fork_process_unavailable"}
-        return {**details, "status": "verified", "identity": identity, "process": process,
-                "fork_generation": fork_generation, "agy_generation": generation}
+
+        deadline = clock() + max(0.0, float(startup_wait))
+        while True:
+            outcome = probe_once()
+            if outcome["status"] == "verified" or outcome["status"] not in _TRANSIENT_STARTUP_STATUSES:
+                return outcome
+            remaining = deadline - clock()
+            if remaining <= 0:
+                return outcome
+            sleep(min(0.25, max(0.01, remaining)))
 
 
 def _workspace_matches(value, path):
@@ -183,6 +248,207 @@ def _workspace_matches(value, path):
     if uri.scheme == "file" and not (uri.netloc or uri.query or uri.fragment):
         value = unquote(uri.path)
     return value == path
+
+
+def _read_varint(buffer, offset):
+    value = 0
+    shift = 0
+    length = len(buffer)
+    while offset < length:
+        byte = buffer[offset]
+        offset += 1
+        value |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return value, offset
+        shift += 7
+        if shift > 63:
+            raise ValueError("invalid protobuf varint")
+    raise ValueError("truncated protobuf varint")
+
+
+def _iter_proto_fields(buffer):
+    offset = 0
+    length = len(buffer)
+    while offset < length:
+        tag, offset = _read_varint(buffer, offset)
+        field_no, wire = tag >> 3, tag & 0x07
+        if field_no <= 0:
+            raise ValueError("invalid protobuf field number")
+        if wire == 0:
+            value, offset = _read_varint(buffer, offset)
+            yield field_no, wire, value
+        elif wire == 1:
+            if offset + 8 > length:
+                raise ValueError("truncated protobuf fixed64")
+            yield field_no, wire, buffer[offset:offset + 8]
+            offset += 8
+        elif wire == 2:
+            size, offset = _read_varint(buffer, offset)
+            if offset + size > length:
+                raise ValueError("truncated protobuf bytes")
+            yield field_no, wire, buffer[offset:offset + size]
+            offset += size
+        elif wire == 5:
+            if offset + 4 > length:
+                raise ValueError("truncated protobuf fixed32")
+            yield field_no, wire, buffer[offset:offset + 4]
+            offset += 4
+        else:
+            raise ValueError("unsupported protobuf wire type")
+
+
+def _classify_cortex_error_details(details_bytes):
+    user_message = ""
+    details_code = ""
+    rpc_details = []
+    for field_no, wire, value in _iter_proto_fields(details_bytes):
+        if wire != 2:
+            continue
+        if field_no == 1:
+            user_message = bytes(value).decode("utf-8", "replace").strip()
+        elif field_no == 5:
+            details_code = bytes(value).decode("utf-8", "replace").strip()
+        elif field_no == 10:
+            rpc_details.append(bytes(value).decode("utf-8", "replace").strip())
+    for raw_item in rpc_details:
+        try:
+            parsed = json.loads(raw_item)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        type_url = parsed.get("@type")
+        if not isinstance(type_url, str) or not type_url.endswith("/google.rpc.ErrorInfo"):
+            continue
+        reason = parsed.get("reason")
+        if isinstance(reason, str) and reason.strip():
+            normalized = reason.strip()
+            if normalized == "QUOTA_EXHAUSTED":
+                return STRUCTURED_QUOTA_ERROR_CODE
+            if normalized in {"INSUFFICIENT_G1_CREDITS_BALANCE", "PREPAID_BALANCE_EXHAUSTED"}:
+                return STRUCTURED_CREDITS_ERROR_CODE
+            return "non_quota_error"
+    upper_details = details_code.upper()
+    if upper_details == "QUOTA_EXHAUSTED":
+        return STRUCTURED_QUOTA_ERROR_CODE
+    if upper_details in {"INSUFFICIENT_G1_CREDITS_BALANCE", "PREPAID_BALANCE_EXHAUSTED"}:
+        return STRUCTURED_CREDITS_ERROR_CODE
+    if upper_details in {"RATE_LIMIT_EXCEEDED", "MODEL_CAPACITY_EXHAUSTED", "VALIDATION_REQUIRED"}:
+        return "non_quota_error"
+    if (
+        user_message == "You have exhausted your quota on this model."
+        or user_message.startswith("You have exhausted your quota on this model. ")
+    ):
+        return STRUCTURED_QUOTA_ERROR_CODE
+    if (
+        user_message == "Your AI credits balance is too low to continue."
+        or user_message.startswith("Your organization is out of prepaid AI credits.")
+    ):
+        return STRUCTURED_CREDITS_ERROR_CODE
+    return "non_quota_error"
+
+
+def _classify_cortex_error_step(payload):
+    if not isinstance(payload, (bytes, bytearray, memoryview)):
+        raise ValueError("expected binary step payload")
+    raw = memoryview(payload)
+    error_message_bytes = None
+    for field_no, wire, value in _iter_proto_fields(raw):
+        if field_no == 24 and wire == 2:
+            error_message_bytes = value
+    if error_message_bytes is None:
+        return False, None
+    details_bytes = None
+    should_show_model = False
+    should_show_user = False
+    for field_no, wire, value in _iter_proto_fields(error_message_bytes):
+        if field_no == 3 and wire == 2:
+            details_bytes = value
+        elif field_no == 4 and wire == 0:
+            should_show_model = bool(value)
+        elif field_no == 5 and wire == 0:
+            should_show_user = bool(value)
+    if not should_show_user or should_show_model or details_bytes is None:
+        return False, None
+    return True, _classify_cortex_error_details(details_bytes)
+
+
+def classify_native_turn_error(root, provider_id, user_step):
+    """Verify the exact native trajectory SQLite error step after user_step."""
+    try:
+        if (
+            not isinstance(provider_id, str)
+            or str(UUID(provider_id)) != provider_id
+            or type(user_step) is not int
+            or user_step < 0
+        ):
+            return "native_turn_arguments_unverified"
+        conversations_dir = (root / "conversations").resolve(strict=True)
+        if conversations_dir.parent != root.resolve(strict=True) or not conversations_dir.is_dir():
+            return "native_conversation_db_unavailable"
+        candidate = conversations_dir / f"{provider_id}.db"
+        if not candidate.exists() or candidate.is_symlink():
+            return "native_conversation_db_unavailable"
+        db = candidate.resolve(strict=True)
+        info = db.stat()
+        if db != candidate or not db.is_file() or info.st_size <= 0 or info.st_size > _NATIVE_MAX_BYTES:
+            return "native_conversation_db_unavailable"
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.5)) as connection:
+            anchor = connection.execute(
+                "SELECT step_type FROM steps WHERE idx = ? LIMIT 1",
+                (user_step,),
+            ).fetchone()
+            if anchor is None or anchor[0] != 14:
+                return "turn_user_step_missing"
+            rows = connection.execute(
+                "SELECT idx, step_type, step_format, step_payload FROM steps WHERE idx > ? ORDER BY idx ASC LIMIT 4096",
+                (user_step,),
+            ).fetchall()
+        if len(rows) >= 4096:
+            return "turn_error_step_unverified"
+        saw_terminal = False
+        terminal_code = None
+        for _, step_type, step_format, step_payload in rows:
+            if step_type == 14:
+                return "superseded_by_newer_turn"
+            if step_type == 15:
+                saw_terminal = False
+                terminal_code = None
+            elif step_type == 17:
+                if step_format != 0:
+                    return "turn_error_step_unverified"
+                is_terminal, code = _classify_cortex_error_step(step_payload)
+                if is_terminal:
+                    saw_terminal = True
+                    terminal_code = code
+        if not saw_terminal:
+            return "turn_error_step_missing"
+        return terminal_code or "non_quota_error"
+    except (AttributeError, TypeError, OSError, ValueError, sqlite3.Error):
+        return "native_conversation_db_unavailable"
+
+
+def _native_db_user_steps(root, provider_id):
+    try:
+        conversations_dir = (root / "conversations").resolve(strict=True)
+        if conversations_dir.parent != root.resolve(strict=True) or not conversations_dir.is_dir():
+            return None
+        candidate = conversations_dir / f"{provider_id}.db"
+        if not candidate.exists() or candidate.is_symlink():
+            return None
+        db = candidate.resolve(strict=True)
+        info = db.stat()
+        if db != candidate or not db.is_file() or info.st_size <= 0 or info.st_size > _NATIVE_MAX_BYTES:
+            return None
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.5)) as connection:
+            rows = connection.execute(
+                "SELECT idx FROM steps WHERE step_type = 14 ORDER BY idx ASC LIMIT 4096"
+            ).fetchall()
+        if len(rows) >= 4096:
+            return None
+        return [row[0] for row in rows if type(row[0]) is int and row[0] >= 0]
+    except (OSError, ValueError, sqlite3.Error):
+        return None
 
 
 def inspect_native(root, session):
@@ -206,12 +472,17 @@ def inspect_native(root, session):
         if app_data_dir != root.name:
             return {"mapping": "native_data_directory_unverified"}
         native_user_step = step if type(step) is int and step >= 0 else None
+        db_user_steps = _native_db_user_steps(root, session.provider_id)
         if step == -1 and active == 0 and killed == 0:
             entries = _native_entries(root, session.provider_id)
             if entries:
                 user_steps = [row.get("step_index") for row in entries if row.get("type") == "USER_INPUT"]
-                if user_steps == [0]:
+                if user_steps == [0] and (not db_user_steps or db_user_steps == [0]):
                     native_user_step = 0
+            elif db_user_steps == [0]:
+                native_user_step = 0
+        if native_user_step is not None and db_user_steps and db_user_steps[-1] > native_user_step:
+            return {"mapping": "native_step_out_of_sync"}
         return {"mapping": "matched", "native_user_step": native_user_step,
                 "native_active": {0: False, 1: True}.get(active), "native_killed": killed == 1}
     except (AttributeError, TypeError, OSError, ValueError, sqlite3.Error):
@@ -583,7 +854,9 @@ class AntigravityAdapter:
 
     def classify_terminal(self, event):
         if event.kind == "failed" and event.error_code == "operator_attested_quota" and event.confirmed:
-            return Interruption("quota", event.bucket_ids, source="operator_attested", confirmed=True)
+            return Interruption(
+                "quota", event.bucket_ids, retry_at=event.retry_at, source="operator_attested", confirmed=True,
+            )
         if (
             self.interruption_policy == "structured_auto"
             and event.kind == "failed"
@@ -593,7 +866,21 @@ class AntigravityAdapter:
             and event.turn_id
             and event.run_id
         ):
-            return Interruption("quota", event.bucket_ids, source="structured_auto", confirmed=True)
+            return Interruption(
+                "quota", event.bucket_ids, retry_at=event.retry_at, source="structured_auto", confirmed=True,
+            )
+        if (
+            self.interruption_policy == "structured_auto"
+            and event.kind == "failed"
+            and event.error_code == STRUCTURED_CREDITS_ERROR_CODE
+            and event.confirmed
+            and event.coverage_complete
+            and event.turn_id
+            and event.run_id
+        ):
+            return Interruption(
+                STRUCTURED_CREDITS_ERROR_CODE, event.bucket_ids, source="structured_auto", confirmed=True, resumable=False,
+            )
         if event.kind in {"failed", "observed"}:
             return Interruption(EVIDENCE_GAPS[0], source="cloudcli_observation", resumable=False)
         return None
@@ -624,6 +911,8 @@ class AntigravityAdapter:
         return self.meter_diagnostics()["limited_meters"]
 
     def decide_readiness(self, interruption, snapshot, session, now):
+        if interruption.kind != "quota":
+            return Decision("attention", interruption.kind)
         if (not isinstance(session.scope, MeterScope) or snapshot.scope != session.scope
                 or set(interruption.bucket_ids) != _meter_windows(session.scope.meter)
                 or snapshot.status != "available"):
@@ -681,7 +970,8 @@ def resume_target(client, runtime, app_id):
         return None
     step = evidence.get("native_user_step")
     if evidence["mapping"] != "matched" or type(step) is not int:
-        return replace(session, settings_reason=evidence["mapping"])
+        reason = evidence["mapping"] if evidence["mapping"] != "matched" else "antigravity_native_step_unverified"
+        return replace(session, settings_reason=reason)
     options = evidence.get("stored_options", {})
     model, effort, mode = (options.get(field) for field in ("model", "effort", "permissionMode"))
     meter = _meter_for_model(model) if model else None
@@ -722,9 +1012,11 @@ def resume_target(client, runtime, app_id):
             provenance is not None
             and provenance["nativeId"] == session.provider_id
             and provenance["nativeStep"] == step
-            and (provenance["permissionMode"] != mode or provenance["skipPermissions"] is not False)
         ):
-            return replace(current, settings_reason="antigravity_permission_provenance_mismatch")
+            if provenance["nativeModel"] not in {None, native_model}:
+                return replace(current, settings_reason="antigravity_native_model_mismatch")
+            if provenance["permissionMode"] != mode or provenance["skipPermissions"] is not False:
+                return replace(current, settings_reason="antigravity_permission_provenance_mismatch")
         effective_options = {"native_model": native_model, "native_step": step}
     return replace(
         current, model=model, effort=effort, permission_mode=mode, latest_status="failed",
