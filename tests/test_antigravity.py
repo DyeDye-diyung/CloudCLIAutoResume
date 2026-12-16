@@ -879,6 +879,44 @@ class AntigravityInstanceTest(unittest.TestCase):
             self.assertTrue(retried["strict_unrestricted_resume"])
             self.assertTrue(retried["structured_quota"])
 
+            # 4b. Upgraded v2.32.0+ personal branch builds require antigravity-turn-provenance.js
+            # while rejecting unverified intermediate (<2.32.0 except 2.29.1) or major 3.x builds.
+            for rejected_ver in ("2.31.0", "3.0.0"):
+                (app / "package.json").write_text(json.dumps({"name": "cloudcli", "version": rejected_ver}))
+                prov_file = server_dir / "modules/providers/list/antigravity/antigravity-turn-provenance.js"
+                prov_file.write_text("// stub\n")
+                self.assertEqual(rt.inspect(pub, startup_wait=0)["status"], "fork_or_agy_contract_unverified")
+
+            (app / "package.json").write_text(json.dumps({"name": "cloudcli", "version": "2.32.0"}))
+            (server_dir / "modules/providers/list/antigravity/antigravity-turn-provenance.js").unlink()
+            self.assertEqual(rt.inspect(pub, startup_wait=0)["status"], "fork_installation_unverified")
+
+            (server_dir / "modules/providers/list/antigravity/antigravity-turn-provenance.js").write_text("// stub\n")
+            pub._get.side_effect = None
+            pub._get.return_value = {
+                "status": "ok",
+                "version": "2.32.0",
+                "customBuild": True,
+                "antigravityStrictResume": 1,
+                "antigravityStrictUnrestrictedResume": 1,
+                "antigravityStructuredQuota": 2,
+            }
+            upgraded = rt.inspect(pub, startup_wait=0)
+            self.assertEqual(upgraded["status"], "fork_process_unavailable")
+            self.assertEqual(upgraded["fork_version"], "2.32.0")
+            self.assertTrue(upgraded["strict_resume"])
+            self.assertTrue(upgraded["strict_unrestricted_resume"])
+            self.assertEqual(upgraded["structured_quota_version"], 2)
+
+            (app / "package.json").write_text(json.dumps({"name": "cloudcli", "version": "2.33.0"}))
+            pub._get.return_value = {**pub._get.return_value, "version": "2.33.0"}
+            future_minor = rt.inspect(pub, startup_wait=0)
+            self.assertEqual(future_minor["status"], "fork_process_unavailable")
+            self.assertEqual(future_minor["fork_version"], "2.33.0")
+
+            # Restore 2.29.1 fixture for remainder of test.
+            (app / "package.json").write_text(json.dumps({"name": "cloudcli", "version": "2.29.1"}))
+
             # 5. check_fork clearly distinguishes read-only check mode vs active resident daemon mode (`auto`)
             # and cached_state vs live_query quota source.
             now = antigravity.time.time()

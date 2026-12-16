@@ -538,6 +538,24 @@ class CloudCLITest(unittest.TestCase):
         self.assertEqual(error.exception.status, 302)
         self.assertNotIn("/another-origin", [path for path, _, _ in service.requests])
 
+    def test_fork_external_engine_turn_without_run_id_does_not_fail_running_parse(self):
+        from unittest.mock import patch
+
+        fork = self.service(fork=True)
+        with patch.object(fork.client, "_data", return_value={
+            "sessions": [{
+                "sessionId": _APP_ID,
+                "provider": "antigravity",
+                "startedAt": 1000,
+                "lastSeq": 0,
+                "canInterrupt": False,
+            }],
+        }):
+            running, recent = fork.client._running_snapshot()
+        self.assertTrue(running[_APP_ID].external)
+        self.assertIsNone(running[_APP_ID].registry_id)
+        self.assertEqual(recent, {})
+
 
 if __name__ == "__main__":
     unittest.main()

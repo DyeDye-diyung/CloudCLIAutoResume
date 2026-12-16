@@ -350,8 +350,9 @@ class CloudCLIClient:
             background = _bool(row.get("background", False))
             tasks = _list(row.get("tasks", []))
             provider = _text(row.get("provider"))
+            external = row.get("canInterrupt") is False and not background
             registry_id = None
-            if self._antigravity_fork and provider == "antigravity" and not background:
+            if self._antigravity_fork and provider == "antigravity" and not background and not external:
                 registry_id = _text(row.get("runId"))
             if app_id in result:
                 raise CloudCLIError("CloudCLI returned a duplicate running app session")
@@ -361,7 +362,7 @@ class CloudCLIClient:
                 last_seq=_sequence(row.get("lastSeq")),
                 background_only=background,
                 background_active=background or bool(tasks),
-                external=row.get("canInterrupt") is False and not background,
+                external=external,
                 registry_id=registry_id,
             )
         recent = {}

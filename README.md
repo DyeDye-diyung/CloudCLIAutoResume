@@ -106,9 +106,11 @@ cd /home/research/workspace/projects/CloudCLIAutoResume
 
 `check --instance antigravity --quota` 使用 fork 宿主的官方只读额度命令，并按模型组（`gemini`、`3p`）独立核验五小时与周窗口及有效 `resetTime`；单个模型组缺失重置时间不会拖垮另一独立完整模型组。有任一模型组的两个窗口清楚可读时，`verified_meters` 显示该组；当额度不可核验时 `auto_ready` 保持 `false`。`check --instance antigravity --session-id <网页会话ID>` 在满足标记条件时直接给出可复制执行的 `mark_command`。默认中断策略 `antigravity_interruption_policy` 为 `operator_attested`（人工标记）；应用下方结构化额度补丁后可设为 `structured_auto`，由 fork 与侧车统一按无序集合校核 `agy` 原生 SQLite 轨迹库 `CortexStepErrorMessage` 中的结构化机器码（仅当同轮机器码一致为 `QUOTA_EXHAUSTED` 且对应模型组存在已耗尽窗口时自动入队；`INSUFFICIENT_G1_CREDITS_BALANCE` / `PREPAID_BALANCE_EXHAUSTED` 付费积分耗尽直接转人工处理；瞬时限流 429、仅有系统错误文案、多个冲突错误码或 WS 与原生证据不一致均不自动入队，并保留明确诊断与人工标记兜底），经 WebSocket 实时流及支持跨轮询有界补收的短轮次 `expectedRunId` 重放传回侧车。`check` 与 `status` 同时显示配置策略 `interruption_policy`、实际生效策略 `effective_interruption_policy`、`structured_quota_ready` 及 `structured_quota_version`。 [Google Antigravity 额度文档](https://antigravity.google/docs/cli/commands/usage/)
 
-### fork 严格续聊、无限制权限溯源与结构化额度中断补丁
+### fork 严格续聊、无限制权限溯源与结构化额度中断支持
 
-fork 2.29.1 的普通发送可能在模型设置失败时沿用旧模型，`agy` 原生日志未记录轮次是否携带 `--dangerously-skip-permissions`，且原版 `createCompleteMessage` 未向侧车透传结构化额度终止码。仓库提供按序演进的补丁：
+自 fork `v2.32.0` 个人维护分支（`DyeDye-diyung/cloudcli` `custom/antigravity`）起，严格续聊、无限制权限溯源（`antigravity-turn-provenance`）与 `antigravityStructuredQuota: 2` 结构化机器码识别已内置于 TypeScript 源码层，侧车对 `v2.32.0` 及后续 `2.x` 同主版本定制构建自动校验编译模块与 `/health` 能力位，同时保留对历史 `v2.29.1` 补丁版的向后回退兼容。
+
+历史 fork 2.29.1 的普通发送可能在模型设置失败时沿用旧模型，`agy` 原生日志未记录轮次是否携带 `--dangerously-skip-permissions`，且原版 `createCompleteMessage` 未向侧车透传结构化额度终止码。仓库保留针对 2.29.1 的按序演进补丁归档：
 - 基础严格续聊补丁：`deploy/antigravity-strict-resume-2.29.1.patch`（`/health` 暴露 `antigravityStrictResume: 1`）。
 - 严格无限制续聊与轮次溯源增量补丁：`deploy/antigravity-strict-unrestricted-resume-2.29.1.patch`（`/health` 暴露 `antigravityStrictUnrestrictedResume: 1`，在服务端 SQLite 记录单轮最小非敏感权限溯源与撤销标记，不放宽 HTTP Agent API 或定时任务）。
 - 结构化额度中断识别增量补丁：`deploy/antigravity-structured-quota-2.29.1.patch`（基于已应用上一增量补丁的 fork 2.29.1，`/health` 暴露 `antigravityStructuredQuota: 1`，打通 `CortexStepErrorMessage` → `createCompleteMessage` 与消息契约 → WebSocket 实时流及短轮次 `expectedRunId` 重放）。

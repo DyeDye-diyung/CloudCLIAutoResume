@@ -22,6 +22,8 @@ from ..cloudcli import CloudCLIError, ResumeReceipt, _segment
 
 FORK_URL = "http://127.0.0.1:3102"
 FORK_VERSION = "2.29.1"
+MIN_UPGRADED_FORK_VERSION = (2, 32, 0)
+MAX_MAJOR_FORK_VERSION = 3
 STRICT_RESUME_CAPABILITY = "antigravityStrictResume"
 STRICT_UNRESTRICTED_CAPABILITY = "antigravityStrictUnrestrictedResume"
 STRUCTURED_QUOTA_CAPABILITY = "antigravityStructuredQuota"
@@ -59,6 +61,28 @@ _FORK_MODULES = (
     Path("shared/utils.js"),
     Path("modules/websocket/services/chat-run-registry.service.js"),
 )
+
+
+_UPGRADED_FORK_MODULES = (
+    _PROVIDER_MODULE / "antigravity-turn-provenance.js",
+)
+
+
+def _parse_version_tuple(version):
+    return tuple(map(int, version.split(".")))
+
+
+def _supported_fork_version(version):
+    if version == FORK_VERSION:
+        return True
+    parsed = _parse_version_tuple(version)
+    return MIN_UPGRADED_FORK_VERSION <= parsed < (MAX_MAJOR_FORK_VERSION, 0, 0)
+
+
+def _tracked_fork_modules(version):
+    if _parse_version_tuple(version) >= MIN_UPGRADED_FORK_VERSION:
+        return (*_FORK_MODULES, *_UPGRADED_FORK_MODULES)
+    return _FORK_MODULES
 
 
 def _object_file(path):
@@ -112,8 +136,9 @@ class ForkRuntime:
             if (manifest.get("name") != "cloudcli" or not isinstance(version, str)
                     or not _VERSION.fullmatch(version)):
                 return {"status": "fork_installation_unverified"}
+            tracked_modules = _tracked_fork_modules(version)
             fork_generation = [_file_version(app / "package.json"),
-                               *(_file_version(entry.parent / name) for name in _FORK_MODULES)]
+                               *(_file_version(entry.parent / name) for name in tracked_modules)]
         except (OSError, ValueError):
             return {"status": "fork_installation_unverified"}
         try:
@@ -135,7 +160,7 @@ class ForkRuntime:
             except (OSError, ValueError, subprocess.SubprocessError):
                 return {"status": "agy_version_unverified", "fork_version": version}
         base_details = {"fork_version": version, "agy_version": self._agy_version}
-        if version != FORK_VERSION or tuple(map(int, self._agy_version.split("."))) < (1, 5, 22):
+        if not _supported_fork_version(version) or _parse_version_tuple(self._agy_version) < (1, 5, 22):
             return {**base_details, "status": "fork_or_agy_contract_unverified"}
 
         def probe_once():
@@ -177,7 +202,7 @@ class ForkRuntime:
             details["structured_quota_version"] = structured_quota_version
             try:
                 fork_generation = [_file_version(app / "package.json"),
-                                   *(_file_version(entry.parent / name) for name in _FORK_MODULES)]
+                                   *(_file_version(entry.parent / name) for name in tracked_modules)]
             except OSError:
                 return {**details, "status": "fork_installation_unverified"}
             proc = Path("/proc") / str(pid)
