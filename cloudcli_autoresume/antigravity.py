@@ -130,15 +130,18 @@ PEER_STATE_UNVERIFIED = "unverified"
 
 
 def is_verified_peer_baseline(baseline: object) -> bool:
-    return (
-        isinstance(baseline, dict)
-        and not baseline.get("unverified")
-        and not baseline.get("blocked_reason")
-        and (
-            baseline.get("state") in {PEER_STATE_ABSENT, PEER_STATE_PRESENT}
-            or isinstance(baseline.get("synced"), bool)
-        )
-    )
+    if (
+        not isinstance(baseline, dict)
+        or bool(baseline.get("unverified"))
+        or bool(baseline.get("blocked_reason"))
+    ):
+        return False
+    state = baseline.get("state")
+    synced = baseline.get("synced")
+    if state == PEER_STATE_PRESENT or synced is True:
+        app_id = baseline.get("app_id")
+        return isinstance(app_id, str) and bool(app_id.strip())
+    return state == PEER_STATE_ABSENT or synced is False
 
 
 def _has_valid_private_token_file(path: Path) -> bool:
@@ -239,6 +242,7 @@ def reconcile_peer_codex_session_with_baseline(
     *,
     peer_has_history: bool = False,
     created_on_peer: bool = False,
+    origin_verified_self: bool = False,
 ) -> tuple[str, dict | None]:
     if original.provider != "codex":
         return "match", baseline
@@ -250,25 +254,34 @@ def reconcile_peer_codex_session_with_baseline(
         peer_client = None
     if peer_client is None:
         return "peer_session_state_unverified", None
-    verified_baseline = is_verified_peer_baseline(baseline)
-    was_synced = bool(
-        verified_baseline
+    was_present_claim = (
+        isinstance(baseline, dict)
+        and not baseline.get("unverified")
+        and not baseline.get("blocked_reason")
         and (baseline.get("state") == PEER_STATE_PRESENT or baseline.get("synced") is True)
     )
-    known_id = baseline.get("app_id") if verified_baseline else None
+    raw_known_id = baseline.get("app_id") if was_present_claim else None
+    expected_peer_app_id = (
+        raw_known_id.strip()
+        if isinstance(raw_known_id, str) and raw_known_id.strip()
+        else None
+    )
+    verified_baseline = is_verified_peer_baseline(baseline)
     try:
         peer = peer_client.find_session_by_provider_id(
-            "codex", original.provider_id, original.project_path, known_app_id=known_id,
+            "codex", original.provider_id, original.project_path, known_app_id=expected_peer_app_id,
         )
     except (CloudCLIError, ConfigError, OSError):
         return "peer_session_state_unverified", None
     if peer is None:
+        if was_present_claim:
+            return "superseded", None
         if verified_baseline:
-            if was_synced:
-                return "superseded", None
             return "match", baseline
         if peer_has_history or created_on_peer:
             return "superseded", None
+        if not origin_verified_self:
+            return "peer_baseline_unrecoverable", None
         return "match", {
             "state": PEER_STATE_ABSENT,
             "synced": False,
@@ -282,26 +295,43 @@ def reconcile_peer_codex_session_with_baseline(
         return "superseded", None
     if peer.archived is not False or peer.running is not False or peer.background_active is not False:
         return "peer_session_state_unverified", None
+    if was_present_claim:
+        if expected_peer_app_id is None:
+            return "peer_session_identity_unverified", None
+        if peer.app_id != expected_peer_app_id:
+            return "peer_session_replaced", None
+        for name in ("permission_mode", "model", "effort"):
+            if getattr(peer, name) != baseline.get(name):
+                return f"original_{name}_changed", None
+        return "match", baseline
     if verified_baseline:
         for name in ("permission_mode", "model", "effort"):
             if getattr(peer, name) != baseline.get(name):
                 return f"original_{name}_changed", None
-        if not was_synced:
-            return "match", {
-                "state": PEER_STATE_PRESENT,
-                "synced": True,
-                "app_id": peer.app_id,
-                "model": None,
-                "effort": None,
-                "permission_mode": None,
-                "archived": False,
-            }
-        return "match", baseline
+        if peer.app_id != original.provider_id:
+            return "peer_session_replaced", None
+        if created_on_peer or not origin_verified_self or peer_has_history:
+            return "peer_baseline_unrecoverable", None
+        return "match", {
+            "state": PEER_STATE_PRESENT,
+            "synced": True,
+            "app_id": peer.app_id,
+            "model": None,
+            "effort": None,
+            "permission_mode": None,
+            "archived": False,
+        }
     for name in ("permission_mode", "model", "effort"):
         curr_val = getattr(peer, name)
         if curr_val is not None and curr_val != getattr(original, name):
             return f"original_{name}_changed", None
-    if any(getattr(peer, name) is not None for name in ("permission_mode", "model", "effort")):
+    if (
+        created_on_peer
+        or not origin_verified_self
+        or peer_has_history
+        or peer.app_id != original.provider_id
+        or any(getattr(peer, name) is not None for name in ("permission_mode", "model", "effort"))
+    ):
         return "peer_baseline_unrecoverable", None
     return "match", {
         "state": PEER_STATE_PRESENT,
@@ -321,6 +351,7 @@ def reconcile_peer_codex_session(
     *,
     peer_has_history: bool = False,
     created_on_peer: bool = False,
+    origin_verified_self: bool = False,
 ) -> str:
     action, _ = reconcile_peer_codex_session_with_baseline(
         get_peer_client,
@@ -328,6 +359,7 @@ def reconcile_peer_codex_session(
         baseline,
         peer_has_history=peer_has_history,
         created_on_peer=created_on_peer,
+        origin_verified_self=origin_verified_self,
     )
     return action
 
@@ -1109,6 +1141,10 @@ def observe_fork(config, store, once, mode, stop=None):
                             created_on_peer=bool(
                                 fork_codex_recovery is not None
                                 and fork_codex_recovery.created_on_peer(original)
+                            ),
+                            origin_verified_self=bool(
+                                fork_codex_recovery is not None
+                                and fork_codex_recovery.created_on_self(original)
                             ),
                         )
                     )

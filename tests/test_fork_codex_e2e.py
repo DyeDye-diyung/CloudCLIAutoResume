@@ -659,6 +659,7 @@ class ForkCodexMultiEntryE2ETest(unittest.TestCase):
                         base,
                         peer_has_history=peer_has_history,
                         created_on_peer=rec_3001.created_on_peer(orig),
+                        origin_verified_self=rec_3001.created_on_self(orig),
                     )
                 )
                 if enable_peer_coordination
@@ -686,6 +687,7 @@ class ForkCodexMultiEntryE2ETest(unittest.TestCase):
                         base,
                         peer_has_history=peer_has_history,
                         created_on_peer=rec_3102.created_on_peer(orig),
+                        origin_verified_self=rec_3102.created_on_self(orig),
                     )
                 )
                 if enable_peer_coordination
@@ -1116,6 +1118,68 @@ class ForkCodexMultiEntryE2ETest(unittest.TestCase):
         sched_3102.tick(quota_changed="codex")
         task_a = next(t for t in self.fork_store.read()["tasks"].values() if t["session"]["app_id"] == fork_a)
         self.assertEqual(task_a["status"], "superseded")
+
+        # A2. Counterexample 1 (during wait + across restart): Peer web session replaced by different app_id -> 0 sends!
+        base_ms = int((self.now + 10) * 1000)
+        self.windows = (
+            QuotaWindow("codex", "primary", "five_hour", 300, 100.0, resets_at=self.now + 600),
+            QuotaWindow("codex", "secondary", "weekly", 10080, 20.0, resets_at=self.now + 300000),
+        )
+        tid_a2, fork_a2, prod_a2 = queue_fork_failure(11)
+        self.official_gw.sessions.pop(prod_a2)
+        self.official_gw.add_session("changed-peer-app-id", provider_id=tid_a2, source="provider")
+        self.official_client._next_discovery = 0
+        (rec_3001, sched_3001), (rec_3102, sched_3102) = self._make_pair()
+        self.windows = (
+            QuotaWindow("codex", "primary", "five_hour", 300, 0.0, resets_at=self.now + 18000),
+            QuotaWindow("codex", "secondary", "weekly", 10080, 20.0, resets_at=self.now + 300000),
+        )
+        self.now += 610
+        sched_3102.tick(quota_changed="codex")
+        self.assertIsNone(
+            sched_3102.dispatch_next(
+                lambda _: True,
+                lambda s, c: self.fork_client.send_resume(s, c, verify_turn=rec_3102.verify_turn),
+            )
+        )
+        task_a2 = next(t for t in self.fork_store.read()["tasks"].values() if t["session"]["app_id"] == fork_a2)
+        self.assertEqual(self.fork_gw.received_sends, [])
+        self.assertIsNone(task_a2["dispatch"])
+        self.assertEqual(task_a2["status"], "superseded")
+        self.assertEqual(task_a2["reason"], "peer_session_replaced")
+
+        # A3. Counterexample 1 (after tick -> ready, before dispatch_next / simulate): 0 sends, no dispatch!
+        base_ms = int((self.now + 10) * 1000)
+        self.windows = (
+            QuotaWindow("codex", "primary", "five_hour", 300, 100.0, resets_at=self.now + 600),
+            QuotaWindow("codex", "secondary", "weekly", 10080, 20.0, resets_at=self.now + 300000),
+        )
+        tid_a3, fork_a3, prod_a3 = queue_fork_failure(12)
+        self.windows = (
+            QuotaWindow("codex", "primary", "five_hour", 300, 0.0, resets_at=self.now + 18000),
+            QuotaWindow("codex", "secondary", "weekly", 10080, 20.0, resets_at=self.now + 300000),
+        )
+        self.now += 610
+        sched_3102.tick(quota_changed="codex")
+        self.assertEqual(
+            next(t for t in self.fork_store.read()["tasks"].values() if t["session"]["app_id"] == fork_a3)["status"],
+            "ready",
+        )
+        self.official_gw.sessions.pop(prod_a3)
+        self.official_gw.add_session("changed-after-ready-app-id", provider_id=tid_a3, source="provider")
+        # Intentionally do NOT reset _next_discovery to prove find_session_by_provider_id bypasses stale 45s cache!
+        self.assertIsNone(
+            sched_3102.dispatch_next(
+                lambda _: True,
+                lambda s, c: self.fork_client.send_resume(s, c, verify_turn=rec_3102.verify_turn),
+            )
+        )
+        task_a3 = next(t for t in self.fork_store.read()["tasks"].values() if t["session"]["app_id"] == fork_a3)
+        self.assertEqual(self.fork_gw.received_sends, [])
+        self.assertIsNone(task_a3["dispatch"])
+        self.assertEqual(task_a3["status"], "superseded")
+        self.assertEqual(task_a3["reason"], "peer_session_replaced")
+        base_ms = int((self.now + 10) * 1000)
 
         # B. Permission mode change on peer 3001 stops fork 3102 task as needs_attention.
         self.windows = (
@@ -2774,6 +2838,332 @@ class ForkCodexMultiEntryE2ETest(unittest.TestCase):
         self.assertEqual(len(captured_clients), 1)
         self.assertIs(captured_clients[0][0], captured_clients[0][1])
         self.assertEqual(seen_peer_auth[:2], ["Bearer initial.bbb.ccc", f"Bearer {renewed_jwt}"])
+
+    def test_peer_identity_replacement_simulate_passive_merge_and_peer_created_unverified_baseline(self):
+        import pathlib
+
+        # 1. Production CloudCLI sessions.db.js contract check: passive disk sync createSession always sets
+        # session_id == providerSessionId (so peer.app_id == provider_id for genuine passive mirrors).
+        for prod_db_js in (
+            pathlib.Path("/home/research/services/cloudcli-antigravity/app/dist-server/server/modules/database/repositories/sessions.db.js"),
+            pathlib.Path("/home/research/.nvm/versions/node/v22.23.4/lib/node_modules/@cloudcli-ai/cloudcli/dist-server/server/modules/database/repositories/sessions.db.js"),
+        ):
+            if prod_db_js.exists():
+                src = prod_db_js.read_text(encoding="utf-8")
+                self.assertIn("createSession(providerSessionId", src)
+                self.assertIn(".run(providerSessionId, provider, providerSessionId", src)
+
+        fork_peer_online = {"enabled": True}
+        official_peer_online = {"enabled": True}
+        (rec_3001, sched_3001), (rec_3102, sched_3102) = self._make_pair(
+            peer_fork_client_factory=lambda: self.fork_client if fork_peer_online["enabled"] else None,
+            peer_official_client_factory=lambda: self.official_client if official_peer_online["enabled"] else None,
+        )
+        b_3001 = self.official_client.poll({})
+        b_3102 = self.fork_client.poll({})
+        sched_3001.record_observations(b_3001)
+        sched_3102.record_observations(b_3102)
+        base_ms = max(b_3001.cursors["baseline_ms"], b_3102.cursors["baseline_ms"])
+
+        # 2. Passive mirror row on peer (baseline app_id == provider_id) replaced/merged into a new web app_id,
+        # tested via BOTH simulate() and dispatch_next(), plus malformed legacy present baseline missing app_id!
+        s1_ms = base_ms + 2000
+        self.now = s1_ms / 1000.0 + 2.0
+        tid_pm = _uuid7_for_unix_ms(s1_ms, 301)
+        fork_pm = "fork-pm-1"
+        self.fork_gw.add_session(
+            fork_pm, provider_id=tid_pm, model="gpt-6.3-astra", effort="high", permission_mode="bypassPermissions", source="session",
+        )
+        # Passive mirror on 3001 has app_id == tid_pm!
+        self.official_gw.add_session(tid_pm, provider_id=tid_pm, source="provider")
+        self.fork_client._next_discovery = 0
+        self.official_client._next_discovery = 0
+        self.windows = (
+            QuotaWindow("codex", "primary", "five_hour", 300, 100.0, resets_at=self.now + 600),
+            QuotaWindow("codex", "secondary", "weekly", 10080, 20.0, resets_at=self.now + 300000),
+        )
+        _write_rollout(
+            self.codex_home,
+            tid_pm,
+            str(self.project_dir),
+            originator="cloudcli",
+            source="vscode",
+            turns=[{"turn_id": "t-pm-1", "started_at": s1_ms / 1000.0 + 0.1, "finished_at": s1_ms / 1000.0 + 0.9, "permission_mode": "bypassPermissions", "resets_at": int(self.now + 600), "status": "failed"}],
+        )
+        self.fork_gw.recent_terminal = [{"sessionId": fork_pm, "provider": "codex", "startedAt": s1_ms, "completedAt": s1_ms + 900, "lastSeq": 1, "runId": "r-pm-1"}]
+        self.fork_gw.replay_after_by_session[fork_pm] = 0
+        self.fork_gw.ws_frames_by_session[fork_pm] = [{"sessionId": fork_pm, "seq": 1, "kind": "complete", "provider": "codex", "aborted": False, "success": False, "exitCode": 1, "actualSessionId": fork_pm, "streamEpoch": self.fork_gw.stream_epoch}]
+        sched_3102.record_observations(rec_3102.enrich(self.fork_client.poll(self.fork_store.read()["cursors"])))
+        self.fork_gw.recent_terminal.clear()
+
+        self.now += 610
+        self.windows = (
+            QuotaWindow("codex", "primary", "five_hour", 300, 0.0, resets_at=self.now + 18000),
+            QuotaWindow("codex", "secondary", "weekly", 10080, 20.0, resets_at=self.now + 300000),
+        )
+        sched_3102.tick(quota_changed="codex")
+        pm_ready = next(t for t in self.fork_store.read()["tasks"].values() if t["session"]["app_id"] == fork_pm)
+        self.assertEqual(pm_ready["status"], "ready")
+        self.assertEqual(pm_ready["peer_baseline"]["app_id"], tid_pm)
+
+        # Replace passive mirror row tid_pm with "merged-web-app-id" after ready, then call simulate():
+        # Must NOT raise CloudCLIError on redirect, must NOT send, must close as superseded / peer_session_replaced!
+        self.official_gw.sessions.pop(tid_pm)
+        self.official_gw.add_session("merged-web-app-id", provider_id=tid_pm, source="provider")
+        sim_called = []
+        self.assertIsNone(sched_3102.simulate(pm_ready["task_id"], lambda *a: sim_called.append(a) or True))
+        self.assertEqual(sim_called, [])
+        pm_closed = next(t for t in self.fork_store.read()["tasks"].values() if t["session"]["app_id"] == fork_pm)
+        self.assertIsNone(pm_closed["dispatch"])
+        self.assertEqual(pm_closed["status"], "superseded")
+        self.assertEqual(pm_closed["reason"], "peer_session_replaced")
+
+        # Malformed legacy present baseline missing app_id -> dispatchable=0 and needs_attention / peer_session_identity_unverified!
+        s_mal_ms = int((self.now + 10) * 1000)
+        self.now = s_mal_ms / 1000.0 + 2.0
+        tid_mal = _uuid7_for_unix_ms(s_mal_ms, 302)
+        fork_mal = "fork-mal-present"
+        self.fork_gw.add_session(fork_mal, provider_id=tid_mal, model="gpt-6.3-astra", effort="high", permission_mode="acceptEdits", source="session")
+        self.official_gw.add_session("prod-mal-1", provider_id=tid_mal, source="provider")
+        self.fork_client._next_discovery = 0
+        self.official_client._next_discovery = 0
+        self.windows = (
+            QuotaWindow("codex", "primary", "five_hour", 300, 100.0, resets_at=self.now + 600),
+            QuotaWindow("codex", "secondary", "weekly", 10080, 20.0, resets_at=self.now + 300000),
+        )
+        _write_rollout(
+            self.codex_home,
+            tid_mal,
+            str(self.project_dir),
+            originator="cloudcli",
+            source="vscode",
+            turns=[{"turn_id": "t-mal-1", "started_at": s_mal_ms / 1000.0 + 0.1, "finished_at": s_mal_ms / 1000.0 + 0.9, "permission_mode": "acceptEdits", "resets_at": int(self.now + 600), "status": "failed"}],
+        )
+        self.fork_gw.recent_terminal = [{"sessionId": fork_mal, "provider": "codex", "startedAt": s_mal_ms, "completedAt": s_mal_ms + 900, "lastSeq": 1, "runId": "r-mal-1"}]
+        self.fork_gw.replay_after_by_session[fork_mal] = 0
+        self.fork_gw.ws_frames_by_session[fork_mal] = [{"sessionId": fork_mal, "seq": 1, "kind": "complete", "provider": "codex", "aborted": False, "success": False, "exitCode": 1, "actualSessionId": fork_mal, "streamEpoch": self.fork_gw.stream_epoch}]
+        sched_3102.record_observations(rec_3102.enrich(self.fork_client.poll(self.fork_store.read()["cursors"])))
+        self.fork_gw.recent_terminal.clear()
+        with self.fork_store.edit() as fs:
+            t_mal = next(t for t in fs["tasks"].values() if t["session"]["app_id"] == fork_mal)
+            t_mal["peer_baseline"] = {"synced": True, "app_id": None}
+            t_mal["status"] = "ready"
+            t_mal["next_check_at"] = self.now + 600
+        self.assertFalse(antigravity.is_verified_peer_baseline({"synced": True, "app_id": None}))
+        self.assertIsNone(
+            sched_3102.dispatch_next(
+                lambda _: True,
+                lambda s, c: self.fork_client.send_resume(s, c, verify_turn=rec_3102.verify_turn),
+            )
+        )
+        t_mal_done = next(t for t in self.fork_store.read()["tasks"].values() if t["session"]["app_id"] == fork_mal)
+        self.assertEqual(self.fork_gw.received_sends, [])
+        self.assertIsNone(t_mal_done["dispatch"])
+        self.assertEqual(t_mal_done["status"], "needs_attention")
+        self.assertEqual(t_mal_done["reason"], "peer_session_identity_unverified")
+
+        # 3. Exact Counterexample 2 (3001 resuming a thread created on 3102 ("cloudcli", "vscode"), default permission,
+        # 3102 offline before queue -> unverified baseline, reconnects with 3102 row present & None/None/None):
+        # MUST NOT auto-resume -> 0 sends, no dispatch, needs_attention / peer_baseline_unrecoverable!
+        fork_peer_online["enabled"] = False
+        s2_ms = int((self.now + 10) * 1000)
+        self.now = s2_ms / 1000.0 + 2.0
+        tid_ce2 = _uuid7_for_unix_ms(s2_ms, 303)
+        app_3001_ce2 = "official-ce2-peer-origin"
+        self.official_gw.add_session(
+            app_3001_ce2, provider_id=tid_ce2, model="gpt-6.3-astra", effort="high", permission_mode="default", source="session",
+        )
+        self.official_client._next_discovery = 0
+        self.windows = (
+            QuotaWindow("codex", "primary", "five_hour", 300, 100.0, resets_at=self.now + 600),
+            QuotaWindow("codex", "secondary", "weekly", 10080, 20.0, resets_at=self.now + 300000),
+        )
+        failed_ce2 = {"turn_id": "t-ce2-1", "started_at": s2_ms / 1000.0 + 0.1, "finished_at": s2_ms / 1000.0 + 1.0, "permission_mode": "default", "resets_at": int(self.now + 600), "status": "failed"}
+        _write_rollout(
+            self.codex_home, tid_ce2, str(self.project_dir), originator="cloudcli", source="vscode", turns=[failed_ce2],
+        )
+        rollout_ce2 = next(self.codex_home.rglob(f"*{tid_ce2}.jsonl"))
+        rollout_ce2.write_text(rollout_ce2.read_text(encoding="utf-8").replace('"approval_policy": "never"', '"approval_policy": "on-request"'), encoding="utf-8")
+        self.official_gw.running[app_3001_ce2] = {"sessionId": app_3001_ce2, "provider": "codex", "startedAt": s2_ms, "lastSeq": 1}
+        self.official_gw.ws_frames_by_session[app_3001_ce2] = [{"sessionId": app_3001_ce2, "seq": 1, "kind": "complete", "provider": "codex", "aborted": False, "success": False, "exitCode": 1, "actualSessionId": app_3001_ce2}]
+        p_ce2 = self.official_client.poll(self.main_store.read()["cursors"])
+        self.official_gw.running.clear()
+        sched_3001.record_observations(rec_3001.enrich(p_ce2))
+
+        self.assertTrue(rec_3001.created_on_peer(rec_3001.session(app_3001_ce2)))
+        self.fork_gw.add_session(tid_ce2, provider_id=tid_ce2, model=None, effort=None, permission_mode=None, source="provider")
+        self.fork_client._next_discovery = 0
+
+        # Restart sidecar, reconnect 3102, recover quota -> MUST transition to needs_attention / peer_baseline_unrecoverable!
+        fork_peer_online["enabled"] = True
+        (rec_3001, sched_3001), (rec_3102, sched_3102) = self._make_pair(
+            peer_fork_client_factory=lambda: self.fork_client if fork_peer_online["enabled"] else None,
+            peer_official_client_factory=lambda: self.official_client if official_peer_online["enabled"] else None,
+        )
+        self.now += 610
+        self.windows = (
+            QuotaWindow("codex", "primary", "five_hour", 300, 0.0, resets_at=self.now + 18000),
+            QuotaWindow("codex", "secondary", "weekly", 10080, 20.0, resets_at=self.now + 300000),
+        )
+        sched_3001.tick(quota_changed="codex")
+        self.assertIsNone(
+            sched_3001.dispatch_next(
+                lambda _: True,
+                lambda s, c: self.official_client.send_resume(s, c, verify_turn=rec_3001.verify_turn),
+            )
+        )
+        t_ce2_done = next(t for t in self.main_store.read()["tasks"].values() if t["session"]["app_id"] == app_3001_ce2)
+        self.assertEqual(self.official_gw.received_sends, [])
+        self.assertIsNone(t_ce2_done["dispatch"])
+        self.assertEqual(t_ce2_done["status"], "needs_attention")
+        self.assertEqual(t_ce2_done["reason"], "peer_baseline_unrecoverable")
+
+        # 4. Reverse Counterexample 2 (3102 resuming a thread created on 3001 ("codex_sdk_ts", "exec") while 3001 was
+        # offline before queue, reconnecting to 3001 row with None/None/None) -> 0 sends, needs_attention!
+        official_peer_online["enabled"] = False
+        s3_ms = int((self.now + 10) * 1000)
+        self.now = s3_ms / 1000.0 + 2.0
+        tid_ce2_rev = _uuid7_for_unix_ms(s3_ms, 304)
+        app_fork_ce2 = "fork-ce2-peer-origin"
+        self.fork_gw.add_session(app_fork_ce2, provider_id=tid_ce2_rev, model="gpt-6.3-astra", effort="high", permission_mode="bypassPermissions", source="session")
+        self.fork_client._next_discovery = 0
+        self.windows = (
+            QuotaWindow("codex", "primary", "five_hour", 300, 100.0, resets_at=self.now + 600),
+            QuotaWindow("codex", "secondary", "weekly", 10080, 20.0, resets_at=self.now + 300000),
+        )
+        _write_rollout(
+            self.codex_home, tid_ce2_rev, str(self.project_dir), originator="codex_sdk_ts", source="exec",
+            turns=[{"turn_id": "t-ce2-rev-1", "started_at": s3_ms / 1000.0 + 0.1, "finished_at": s3_ms / 1000.0 + 0.9, "permission_mode": "bypassPermissions", "resets_at": int(self.now + 600), "status": "failed"}],
+        )
+        self.fork_gw.recent_terminal = [{"sessionId": app_fork_ce2, "provider": "codex", "startedAt": s3_ms, "completedAt": s3_ms + 900, "lastSeq": 1, "runId": "r-ce2-rev"}]
+        self.fork_gw.replay_after_by_session[app_fork_ce2] = 0
+        self.fork_gw.ws_frames_by_session[app_fork_ce2] = [{"sessionId": app_fork_ce2, "seq": 1, "kind": "complete", "provider": "codex", "aborted": False, "success": False, "exitCode": 1, "actualSessionId": app_fork_ce2, "streamEpoch": self.fork_gw.stream_epoch}]
+        sched_3102.record_observations(rec_3102.enrich(self.fork_client.poll(self.fork_store.read()["cursors"])))
+        self.fork_gw.recent_terminal.clear()
+        self.official_gw.add_session(tid_ce2_rev, provider_id=tid_ce2_rev, source="provider")
+        official_peer_online["enabled"] = True
+        self.now += 610
+        self.windows = (
+            QuotaWindow("codex", "primary", "five_hour", 300, 0.0, resets_at=self.now + 18000),
+            QuotaWindow("codex", "secondary", "weekly", 10080, 20.0, resets_at=self.now + 300000),
+        )
+        sched_3102.tick(quota_changed="codex")
+        t_rev = next(t for t in self.fork_store.read()["tasks"].values() if t["session"]["app_id"] == app_fork_ce2)
+        self.assertEqual(self.fork_gw.received_sends, [])
+        self.assertIsNone(t_rev["dispatch"])
+        self.assertEqual(t_rev["status"], "needs_attention")
+        self.assertEqual(t_rev["reason"], "peer_baseline_unrecoverable")
+
+        # 5. Self-created thread with missing pre-wait baseline where peer row has app_id != provider_id (app-allocated
+        # row with omitted None/None/None settings, NOT passive sessionsDb.createSession) -> needs_attention!
+        official_peer_online["enabled"] = False
+        s4_ms = int((self.now + 10) * 1000)
+        self.now = s4_ms / 1000.0 + 2.0
+        tid_nonpassive = _uuid7_for_unix_ms(s4_ms, 305)
+        app_fork_np = "fork-self-nonpassive-peer"
+        self.fork_gw.add_session(app_fork_np, provider_id=tid_nonpassive, model="gpt-6.3-astra", effort="high", permission_mode="acceptEdits", source="session")
+        self.fork_client._next_discovery = 0
+        self.windows = (
+            QuotaWindow("codex", "primary", "five_hour", 300, 100.0, resets_at=self.now + 600),
+            QuotaWindow("codex", "secondary", "weekly", 10080, 20.0, resets_at=self.now + 300000),
+        )
+        _write_rollout(
+            self.codex_home, tid_nonpassive, str(self.project_dir), originator="cloudcli", source="vscode",
+            turns=[{"turn_id": "t-np-1", "started_at": s4_ms / 1000.0 + 0.1, "finished_at": s4_ms / 1000.0 + 0.9, "permission_mode": "acceptEdits", "resets_at": int(self.now + 600), "status": "failed"}],
+        )
+        self.fork_gw.recent_terminal = [{"sessionId": app_fork_np, "provider": "codex", "startedAt": s4_ms, "completedAt": s4_ms + 900, "lastSeq": 1, "runId": "r-np"}]
+        self.fork_gw.replay_after_by_session[app_fork_np] = 0
+        self.fork_gw.ws_frames_by_session[app_fork_np] = [{"sessionId": app_fork_np, "seq": 1, "kind": "complete", "provider": "codex", "aborted": False, "success": False, "exitCode": 1, "actualSessionId": app_fork_np, "streamEpoch": self.fork_gw.stream_epoch}]
+        sched_3102.record_observations(rec_3102.enrich(self.fork_client.poll(self.fork_store.read()["cursors"])))
+        self.fork_gw.recent_terminal.clear()
+        self.official_gw.add_session("custom-3001-web-uuid", provider_id=tid_nonpassive, source="provider")
+        official_peer_online["enabled"] = True
+        self.now += 610
+        self.windows = (
+            QuotaWindow("codex", "primary", "five_hour", 300, 0.0, resets_at=self.now + 18000),
+            QuotaWindow("codex", "secondary", "weekly", 10080, 20.0, resets_at=self.now + 300000),
+        )
+        sched_3102.tick(quota_changed="codex")
+        t_np = next(t for t in self.fork_store.read()["tasks"].values() if t["session"]["app_id"] == app_fork_np)
+        self.assertEqual(self.fork_gw.received_sends, [])
+        self.assertIsNone(t_np["dispatch"])
+        self.assertEqual(t_np["status"], "needs_attention")
+        self.assertEqual(t_np["reason"], "peer_baseline_unrecoverable")
+
+        # 6. Verified cross-entry shared thread (created on 3102, continued on 3001 while 3102 IS online at queue time
+        # so present baseline IS verified!) MUST still legitimately resume once on 3001 (no over-blocking)!
+        s5_ms = int((self.now + 10) * 1000)
+        self.now = s5_ms / 1000.0 + 2.0
+        tid_shared_ok = _uuid7_for_unix_ms(s5_ms, 306)
+        app_3001_shared = "official-shared-verified"
+        app_3102_orig = "fork-orig-creator-uuid"
+        self.official_gw.add_session(app_3001_shared, provider_id=tid_shared_ok, model="gpt-6.3-astra", effort="high", permission_mode="acceptEdits", source="session")
+        self.fork_gw.add_session(app_3102_orig, provider_id=tid_shared_ok, model="gpt-6.3-astra", effort="medium", permission_mode="acceptEdits", source="session")
+        self.official_client._next_discovery = 0
+        self.fork_client._next_discovery = 0
+        self.windows = (
+            QuotaWindow("codex", "primary", "five_hour", 300, 100.0, resets_at=self.now + 600),
+            QuotaWindow("codex", "secondary", "weekly", 10080, 20.0, resets_at=self.now + 300000),
+        )
+        failed_sh = {"turn_id": "t-sh-1", "started_at": s5_ms / 1000.0 + 0.1, "finished_at": s5_ms / 1000.0 + 1.0, "permission_mode": "acceptEdits", "resets_at": int(self.now + 600), "status": "failed"}
+        _write_rollout(
+            self.codex_home, tid_shared_ok, str(self.project_dir), originator="cloudcli", source="vscode", turns=[failed_sh],
+        )
+        self.official_gw.running[app_3001_shared] = {"sessionId": app_3001_shared, "provider": "codex", "startedAt": s5_ms, "lastSeq": 1}
+        self.official_gw.ws_frames_by_session[app_3001_shared] = [{"sessionId": app_3001_shared, "seq": 1, "kind": "complete", "provider": "codex", "aborted": False, "success": False, "exitCode": 1, "actualSessionId": app_3001_shared}]
+        p_sh = self.official_client.poll(self.main_store.read()["cursors"])
+        self.official_gw.running.clear()
+        sched_3001.record_observations(rec_3001.enrich(p_sh))
+
+        self.now += 610
+        self.windows = (
+            QuotaWindow("codex", "primary", "five_hour", 300, 0.0, resets_at=self.now + 18000),
+            QuotaWindow("codex", "secondary", "weekly", 10080, 20.0, resets_at=self.now + 300000),
+        )
+        sched_3001.tick(quota_changed="codex")
+
+        def on_shared_send(msg, _seq):
+            _write_rollout(
+                self.codex_home, tid_shared_ok, str(self.project_dir), originator="cloudcli", source="vscode",
+                turns=[failed_sh, {"turn_id": "t-sh-2", "started_at": self.now + 0.1, "finished_at": self.now + 0.5, "permission_mode": msg["options"]["permissionMode"], "model": msg["options"]["model"], "effort": msg["options"]["effort"], "user_message": msg["content"], "work_started": True, "five_hour_pct": 1.0, "weekly_pct": 20.0, "status": "completed"}],
+            )
+
+        self.official_gw.on_chat_send = on_shared_send
+        self.assertIsNotNone(
+            sched_3001.dispatch_next(
+                lambda _: True,
+                lambda s, c: self.official_client.send_resume(s, c, verify_turn=rec_3001.verify_turn),
+            )
+        )
+        self.assertEqual(len(self.official_gw.received_sends), 1)
+        self.now += 1.0
+        sched_3001.confirm_dispatches(rec_3001.confirm)
+        t_sh_done = next(t for t in self.main_store.read()["tasks"].values() if t["session"]["app_id"] == app_3001_shared)
+        self.assertEqual(t_sh_done["status"], "resumed")
+
+        # 7. Worktree / symlink project_path divergence across entries + fail-closed origin_verified_self default:
+        # Even when 3001 reports project_path="/worktree/branch-a" while 3102 groups the same provider_id under
+        # main repo self.project_dir, find_session_by_provider_id MUST locate the peer row (never fail-open as absent!).
+        wt_tid = _uuid7_for_unix_ms(int((self.now + 10) * 1000), 307)
+        self.fork_gw.add_session("fork-wt-grouped", provider_id=wt_tid, archived=True)
+        found_wt = self.fork_client.find_session_by_provider_id(
+            "codex", wt_tid, str(self.project_dir / "worktrees" / "branch-a"),
+        )
+        self.assertIsNotNone(found_wt)
+        self.assertEqual(found_wt.app_id, "fork-wt-grouped")
+        self.assertTrue(found_wt.archived)
+
+        # Calling reconcile_peer_codex_session without origin_verified_self=True fails closed on unverified baseline.
+        unverified_base = {"state": antigravity.PEER_STATE_UNVERIFIED, "unverified": True}
+        sample_sess = rec_3001.session(app_3001_shared)
+        self.assertEqual(
+            antigravity.reconcile_peer_codex_session(
+                lambda: self.fork_client,
+                replace(sample_sess, provider_id=_uuid7_for_unix_ms(int((self.now + 20) * 1000), 308)),
+                unverified_base,
+            ),
+            "peer_baseline_unrecoverable",
+        )
 
 
 if __name__ == "__main__":

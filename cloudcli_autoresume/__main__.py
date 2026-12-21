@@ -26,7 +26,6 @@ from .antigravity import (
     fork_worker,
     mark_interruption,
     observe_fork,
-    reconcile_peer_codex_session,
     reconcile_peer_codex_session_with_baseline,
 )
 from .auth import ANTIGRAVITY_TOKEN_FILE, interactive_login, save_token, user_credential
@@ -340,6 +339,7 @@ def _observe(config, store, once, mode, *, service_log=False):
                     baseline,
                     peer_has_history=peer_has_history,
                     created_on_peer=recovery.created_on_peer(original),
+                    origin_verified_self=recovery.created_on_self(original),
                 )
             )
             if peer_fork_store is not None

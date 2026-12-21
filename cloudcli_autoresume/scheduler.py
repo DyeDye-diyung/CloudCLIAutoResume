@@ -483,6 +483,64 @@ class Scheduler:
                     and (eligible is None or eligible(session_from_record(task["session"])))),
                    default=None)
 
+    def _reconcile_with_peer(
+        self,
+        task: dict,
+        original: Session,
+        peer_state: dict | None,
+        *,
+        local_mismatch_closes: bool = False,
+    ) -> tuple[bool, dict | None]:
+        action = self._reconcile(original, self.session_state(original.app_id))
+        if action == "superseded":
+            self._update(task, close="superseded")
+            return False, None
+        if action == "unknown":
+            self._update(task, retry="session_state_unverified")
+            return False, None
+        if action != "match":
+            if local_mismatch_closes:
+                self._update(task, close="superseded")
+            else:
+                self._update(task, attention=action)
+            return False, None
+
+        updated_peer_baseline = None
+        if original.provider == "codex" and self._peer_coordination_enabled:
+            if self._peer_supersedes_codex_task(peer_state, task, original):
+                self._update(task, close="superseded")
+                return False, None
+            peer_has_history = bool(
+                peer_state
+                and any(
+                    self._same_native_codex_thread(pt, original)
+                    for pt in peer_state["tasks"].values()
+                )
+            )
+            peer_action, updated_peer_baseline = self._run_peer_reconcile(
+                original, task.get("peer_baseline"), peer_has_history=peer_has_history,
+            )
+            if peer_action == "superseded":
+                self._update(task, close="superseded")
+                return False, None
+            if peer_action == "peer_session_replaced":
+                self._update(task, close="superseded", close_reason="peer_session_replaced")
+                return False, None
+            if peer_action in {"unknown", "peer_session_state_unverified"}:
+                self._update(
+                    task,
+                    retry=(
+                        "peer_session_state_unverified"
+                        if peer_action == "peer_session_state_unverified"
+                        else "session_state_unverified"
+                    ),
+                )
+                return False, None
+            if peer_action != "match":
+                self._update(task, attention=peer_action)
+                return False, None
+        return True, updated_peer_baseline
+
     def tick(self, should_stop=None, *, quota_changed: str | None = None, eligible=None) -> None:
         now = self.clock()
         due = [
@@ -502,36 +560,10 @@ class Scheduler:
             if self.clock() >= task["retry_deadline_at"]:
                 self._update(task, attention="retry_deadline_reached")
                 continue
-            current = self.session_state(original.app_id)
-            session_action = self._reconcile(original, current)
-            updated_peer_baseline = None
-            if session_action == "match" and original.provider == "codex" and self._peer_coordination_enabled:
-                if self._peer_supersedes_codex_task(peer_state_snap, task, original):
-                    session_action = "superseded"
-                else:
-                    peer_has_history = bool(
-                        peer_state_snap
-                        and any(
-                            self._same_native_codex_thread(pt, original)
-                            for pt in peer_state_snap["tasks"].values()
-                        )
-                    )
-                    session_action, updated_peer_baseline = self._run_peer_reconcile(
-                        original, task.get("peer_baseline"), peer_has_history=peer_has_history,
-                    )
-            if session_action == "superseded":
-                self._update(task, close="superseded")
-                continue
-            if session_action in {"unknown", "peer_session_state_unverified"}:
-                retry_reason = (
-                    "peer_session_state_unverified"
-                    if session_action == "peer_session_state_unverified"
-                    else "session_state_unverified"
-                )
-                self._update(task, retry=retry_reason)
-                continue
-            if session_action != "match":
-                self._update(task, attention=session_action)
+            matched, updated_peer_baseline = self._reconcile_with_peer(
+                task, original, peer_state_snap,
+            )
+            if not matched:
                 continue
             key = scope_key(original.provider, original.scope)
             adapter = self.adapters[original.provider]
@@ -586,7 +618,7 @@ class Scheduler:
             return "unknown"
         return "match"
 
-    def _update(self, task, *, ready=False, reset=None, retry=None, close=None, attention=None,
+    def _update(self, task, *, ready=False, reset=None, retry=None, close=None, close_reason=None, attention=None,
                 snapshot=None, blocking_windows=(), peer_baseline=None):
         now = self.clock()
         with self.store.edit() as state:
@@ -606,7 +638,7 @@ class Scheduler:
                     for window in blocking_windows
                 ]
             if close:
-                saved.update(status=close, closed_at=now, reason="session_state_changed")
+                saved.update(status=close, closed_at=now, reason=close_reason or "session_state_changed")
             elif attention:
                 self._attention(state, saved, attention, now)
             elif retry:
@@ -706,43 +738,16 @@ class Scheduler:
                 continue
             if not eligible(original):
                 continue
-            action = self._reconcile(original, self.session_state(original.app_id))
-            updated_peer_baseline = None
-            peer_verified = not (original.provider == "codex" and self._peer_coordination_enabled)
-            if action == "match" and original.provider == "codex" and self._peer_coordination_enabled:
-                if self._peer_supersedes_codex_task(peer_state, task, original):
-                    action = "superseded"
-                else:
-                    peer_has_history = bool(
-                        peer_state
-                        and any(
-                            self._same_native_codex_thread(pt, original)
-                            for pt in peer_tasks
-                        )
-                    )
-                    action, updated_peer_baseline = self._run_peer_reconcile(
-                        original, task.get("peer_baseline"), peer_has_history=peer_has_history,
-                    )
-                    peer_verified = action == "match"
-            if action == "superseded":
-                self._update(task, close="superseded")
-                continue
-            if action in {"unknown", "peer_session_state_unverified"}:
-                retry_reason = (
-                    "peer_session_state_unverified"
-                    if action == "peer_session_state_unverified"
-                    else "session_state_unverified"
-                )
-                self._update(task, retry=retry_reason)
-                continue
-            if action != "match":
-                self._update(task, attention=action)
+            matched, updated_peer_baseline = self._reconcile_with_peer(
+                task, original, peer_state,
+            )
+            if not matched:
                 continue
             request_id = self._claim(
                 task,
                 original,
                 simulation=False,
-                peer_verified=peer_verified,
+                peer_verified=True,
                 peer_baseline=updated_peer_baseline,
             )
             if request_id is None:
@@ -812,52 +817,21 @@ class Scheduler:
         if not task or task["status"] != "ready":
             return None
         original = session_from_record(task["session"])
-        action = self._reconcile(original, self.session_state(original.app_id))
-        updated_peer_baseline = None
-        peer_verified = not (original.provider == "codex" and self._peer_coordination_enabled)
-        if action == "match" and original.provider == "codex" and self._peer_coordination_enabled:
-            peer_state = self.peer_store.read() if self.peer_store is not None else None
-            if self._peer_supersedes_codex_task(peer_state, task, original):
-                self._update(task, close="superseded")
-                return None
-            peer_has_history = bool(
-                peer_state
-                and any(
-                    self._same_native_codex_thread(pt, original)
-                    for pt in peer_state["tasks"].values()
-                )
-            )
-            action, updated_peer_baseline = self._run_peer_reconcile(
-                original, task.get("peer_baseline"), peer_has_history=peer_has_history,
-            )
-            if action == "superseded":
-                self._update(task, close="superseded")
-                return None
-            if action in {"unknown", "peer_session_state_unverified"}:
-                self._update(
-                    task,
-                    retry=(
-                        "peer_session_state_unverified"
-                        if action == "peer_session_state_unverified"
-                        else "session_state_unverified"
-                    ),
-                )
-                return None
-            if action != "match":
-                self._update(task, attention=action)
-                return None
-            peer_verified = True
-        if action not in {"match", "unknown"}:
-            self._update(task, close="superseded")
-            return None
-        if action != "match":
-            self._update(task, retry="session_state_unverified")
+        peer_state = (
+            self.peer_store.read()
+            if (self.peer_store is not None and original.provider == "codex" and self._peer_coordination_enabled)
+            else None
+        )
+        matched, updated_peer_baseline = self._reconcile_with_peer(
+            task, original, peer_state, local_mismatch_closes=True,
+        )
+        if not matched:
             return None
         request_id = self._claim(
             task,
             original,
             simulation=True,
-            peer_verified=peer_verified,
+            peer_verified=True,
             peer_baseline=updated_peer_baseline,
         )
         if request_id is None:

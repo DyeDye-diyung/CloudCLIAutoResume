@@ -104,6 +104,12 @@ class CodexRecovery:
         origin = self.rollout.thread_origin(session)
         return origin is not None and origin not in self.allowed_origins
 
+    def created_on_self(self, session) -> bool:
+        if not hasattr(self.rollout, "thread_origin"):
+            return False
+        origin = self.rollout.thread_origin(session)
+        return origin is not None and origin in self.allowed_origins
+
     def _scope(self, session, turn):
         return self.binding.check(
             turn.model, project_path=session.project_path, turn_started_at=turn.started_at,

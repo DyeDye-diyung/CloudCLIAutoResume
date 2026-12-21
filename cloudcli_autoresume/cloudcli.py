@@ -464,7 +464,6 @@ class CloudCLIClient:
                 session is not None
                 and session.provider == provider
                 and session.provider_id == provider_id
-                and (project_path is None or session.project_path == project_path)
             ):
                 self._provider_id_index[(provider, provider_id)] = session.app_id
                 return session
@@ -485,12 +484,21 @@ class CloudCLIClient:
             return _probe_exact(canonical_app_id)
 
         tried: set[str] = set()
+        known_missed = False
         for first_id in (known_app_id, self._provider_id_index.get((provider, provider_id))):
             if isinstance(first_id, str) and first_id and first_id not in tried:
                 tried.add(first_id)
-                matched = _probe_exact(first_id)
+                matched = (
+                    _probe_by_native_id()
+                    if first_id == provider_id
+                    else _probe_exact(first_id)
+                )
                 if matched is not None:
                     return matched
+                if self._provider_id_index.get((provider, provider_id)) == first_id:
+                    self._provider_id_index.pop((provider, provider_id), None)
+                if first_id == known_app_id:
+                    known_missed = True
 
         if provider_id not in tried:
             tried.add(provider_id)
@@ -498,7 +506,7 @@ class CloudCLIClient:
             if matched is not None:
                 return matched
 
-        if not self._session_locations or time.monotonic() >= self._next_discovery:
+        if known_missed or not self._session_locations or time.monotonic() >= self._next_discovery:
             self._discovery = self._discover()
             self._next_discovery = time.monotonic() + self._discovery_interval
 
@@ -509,15 +517,17 @@ class CloudCLIClient:
             if matched is not None:
                 return matched
 
-        for app_id, (project_id, row_provider) in list(self._session_locations.items()):
-            if row_provider != provider or app_id in tried:
-                continue
-            if project_path is not None and self._project_paths.get(project_id) != project_path:
-                continue
-            tried.add(app_id)
-            matched = _probe_exact(app_id)
-            if matched is not None:
-                return matched
+        for prefer_same_path in (True, False) if project_path is not None else (False,):
+            for app_id, (project_id, row_provider) in list(self._session_locations.items()):
+                if row_provider != provider or app_id in tried:
+                    continue
+                same_path = self._project_paths.get(project_id) == project_path
+                if project_path is not None and same_path != prefer_same_path:
+                    continue
+                tried.add(app_id)
+                matched = _probe_exact(app_id)
+                if matched is not None:
+                    return matched
 
         try:
             archived_payload = self._data("/api/providers/sessions/archived")
@@ -527,19 +537,21 @@ class CloudCLIClient:
                 archived_rows = []
             else:
                 raise
-        for item in archived_rows:
-            row = _object(item)
-            if row.get("provider") != provider:
-                continue
-            if project_path is not None and row.get("projectPath") not in (None, project_path):
-                continue
-            app_id = _optional_text(row.get("sessionId") or row.get("id"))
-            if not app_id or app_id in tried:
-                continue
-            tried.add(app_id)
-            matched = _probe_exact(app_id)
-            if matched is not None:
-                return matched
+        for prefer_same_path in (True, False) if project_path is not None else (False,):
+            for item in archived_rows:
+                row = _object(item)
+                if row.get("provider") != provider:
+                    continue
+                same_path = row.get("projectPath") in (None, project_path)
+                if project_path is not None and same_path != prefer_same_path:
+                    continue
+                app_id = _optional_text(row.get("sessionId") or row.get("id"))
+                if not app_id or app_id in tried:
+                    continue
+                tried.add(app_id)
+                matched = _probe_exact(app_id)
+                if matched is not None:
+                    return matched
         return None
 
     def send_resume(self, session: Session, content: str, *, verify_turn=None) -> ResumeReceipt:
