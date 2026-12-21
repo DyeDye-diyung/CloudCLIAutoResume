@@ -23,7 +23,7 @@ def user_credential() -> tuple[str | None, Path | None]:
     if os.environ.get("CLOUDCLI_USER_TOKEN") or os.environ.get("CLOUDCLI_USER_TOKEN_FILE"):
         filename = os.environ.get("CLOUDCLI_USER_TOKEN_FILE")
         return credential("CLOUDCLI_USER_TOKEN"), Path(filename).expanduser() if filename else None
-    if DEFAULT_TOKEN_FILE.exists():
+    if DEFAULT_TOKEN_FILE.exists() or DEFAULT_TOKEN_FILE.is_symlink():
         return credential("CLOUDCLI_USER_TOKEN", default_file=DEFAULT_TOKEN_FILE), DEFAULT_TOKEN_FILE
     return None, None
 

@@ -2,9 +2,9 @@
 
 面向 CloudCLI 的单实例 Python 侧车。全局发现现有和新增项目及会话，默认只读观察；启用 `auto` 并通过各入口宿主核验后，统一覆盖以下三个生产场景的额度耗尽无人值守自动续跑（均支持普通模式与 `bypassPermissions` 无限制模式）：
 
-1. 官方 CloudCLI（`http://127.0.0.1:3001`）中的 Codex。
-2. 新 fork（`http://127.0.0.1:3102`，`v2.32.0+` 个人维护分支）中的 Codex（`codex app-server`）。
-3. 新 fork（`http://127.0.0.1:3102`）中的 Antigravity（`structured_auto` 结构化机器码自动识别 + 人工标记兜底）。
+1. 官方 CloudCLI（`http://127.0.0.1:3001`）中的 Codex（支持 `default`、`acceptEdits` 与 `bypassPermissions`）。
+2. 新 fork（`http://127.0.0.1:3102`，`v2.32.0+` 个人维护分支）中的 Codex（`codex app-server`，支持 `default`、`acceptEdits` 与 `bypassPermissions`）。
+3. 新 fork（`http://127.0.0.1:3102`）中的 Antigravity（`structured_auto` 结构化机器码自动识别 + 人工标记兜底，支持 `default`、`acceptEdits`、`plan` 与 `bypassPermissions`）。
 
 ## 安装与运行
 
@@ -62,9 +62,9 @@ python -m cloudcli_autoresume check --auto-ready
 
 在 `auto` 模式下，原路径上的 Codex 可执行文件更新或已识别的本地设置变动后，侧车会自动复核实例绑定。项目受信任状态、默认模型和沙箱为此类本地设置。侧车使用 Codex 的只读额度接口检查原 ChatGPT 账号及计量范围，并核对 CloudCLI 选择的实际可执行文件。绑定保存成功后通过现有微信 webhook 通知一次。复核期间或证据不足时，侧车继续观察，原因可用 `status` 查看。配置变动后，只有重新核验完成后开始的轮次具备自动续跑资格。
 
-首次绑定或变动超出自动复核范围时，选择 `AutoResume-Test-01` 按[第三阶段宿主采集步骤](PHASE3REPORT.md)重新核对，并在命令增加 `--instance`。宿主上可用 `python -m cloudcli_autoresume.providers.binding --promote-instance` 将仍有效的第三阶段绑定升级为实例绑定。新 fork（`3102`）中的 Codex 使用独立核验的 `~/.config/cloudcli-autoresume/fork-codex-binding.json`（核对 fork 进程干净环境、`codex-cli-path.js` 实际解析到的二进制、`cloudcli / vscode` 客户端身份及零 Token 消耗的只读额度 RPC，绝不直接复用未核验的官方绑定，也不回放绑定建立前的历史失败任务）。两个 CloudCLI 入口共享同一原生 Codex 线程但网页 `app_id` 不同时，严格遵守“从哪个入口发起就从哪个入口恢复”，并通过跨状态锁保证同一次失败最多自动续跑一次；任一入口发生人工继续、取消、归档、权限/模型/推理等级变更或更新轮次时自动停止原等待任务。Claude Code、OpenCode、Cursor 仅观测。
+首次绑定或变动超出自动复核范围时，选择 `AutoResume-Test-01` 按[第三阶段宿主采集步骤](PHASE3REPORT.md)重新核对，并在命令增加 `--instance`。宿主上可用 `python -m cloudcli_autoresume.providers.binding --promote-instance` 将仍有效的第三阶段绑定升级为实例绑定。新 fork（`3102`）中的 Codex 使用独立核验的 `~/.config/cloudcli-autoresume/fork-codex-binding.json`（核对 fork 进程干净环境、`codex-cli-path.js` 实际解析到的二进制、`cloudcli / vscode` 客户端身份及零 Token 消耗的只读额度 RPC，绝不直接复用未核验的官方绑定，也不回放绑定建立前的历史失败任务）。两个 CloudCLI 入口共享同一原生 Codex 线程但网页 `app_id` 不同时，严格遵守“从哪个入口发起就从哪个入口恢复”，明确区分未启用跨入口协调、已确认对端无镜像、已取得对端会话状态、应核验对端但暂无法取得可靠状态四类情形，并通过跨状态锁保证同一次失败最多自动续跑一次；启用跨入口协调时若对端自入队前或等待期无法核验，任务保持有界退避（`peer_session_state_unverified`）且绝不派发，恢复连接后重新核对双端与原生轮次（无法安全重建基线时转人工处理 `peer_baseline_unrecoverable`）；任一入口发生人工继续、取消、归档、删除、权限/模型/推理等级变更或更新轮次时自动停止原等待任务。Claude Code、OpenCode、Cursor 仅观测。
 
-每个任务独立保存实际失败轮次的模型、推理等级、原权限（含普通 `default`、编辑 `acceptEdits`、无限制 `bypassPermissions`）及其它有效选项。仅当原始失败轮次有可信同轮原生或服务端执行证据证明其权限、等待期间未被切换或撤销权限且身份与设置完全匹配时，自动沿用原权限继续；禁止错误提权或悄悄降级重发。恢复前复核双 ID、路径、活动状态、原参数、计量和所有阻塞窗口，发送时明确指定原模型、推理等级和权限。项目或 Provider 映射由 CloudCLI 根据精确 app ID 解析。候选与实际恢复使用相同资格条件。模型不可用或参数缺失、变化、恢复后无法确认时，保留状态并提示人工。第三阶段隔离模式 `resume` 仍可通过 `resume_session_ids` 指定测试会话。`auto` 无需填写此项。
+每个任务独立保存实际失败轮次的模型、推理等级、原权限（Codex 为 `default`、`acceptEdits`、`bypassPermissions`；Antigravity 为 `default`、`acceptEdits`、`plan`、`bypassPermissions`）及其它有效选项。仅当原始失败轮次有可信同轮原生或服务端执行证据证明其权限、等待期间未被切换或撤销权限且身份与设置完全匹配时，自动沿用原权限继续；禁止错误提权或悄悄降级重发。恢复前复核双 ID、路径、活动状态、原参数、计量和所有阻塞窗口，发送时明确指定原模型、推理等级和权限。项目或 Provider 映射由 CloudCLI 根据精确 app ID 解析。候选与实际恢复使用相同资格条件。模型不可用或参数缺失、变化、恢复后无法确认时，保留状态并提示人工。第三阶段隔离模式 `resume` 仍可通过 `resume_session_ids` 指定测试会话。`auto` 无需填写此项。
 
 `resume_prompt` 可全局调整，程序附上单次请求号用于对账。`launch_interval` 默认 30 秒，同一账户按间隔启动恢复，并在下一次发送前重查额度。`confirmation_timeout` 默认 120 秒。原生接纳后仍需匹配原线程的新运行轮次及原运行设置。发送结果不明确时只对账，超时提示人工。原生接口的最终预检与发送之间仍有竞争窗口。
 

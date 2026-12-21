@@ -376,6 +376,18 @@ class CodexRollout:
         except (OSError, ValueError, OverflowError, RecursionError):
             return False
 
+    def thread_origin(self, session: Session) -> tuple[str, str] | None:
+        try:
+            with self._open(session) as stream:
+                meta = self._header(stream, session)
+                originator = _text(meta.get("originator"))
+                source = _text(meta.get("source"))
+                if meta.get("model_provider") == "openai" and originator and source:
+                    return (originator, source)
+        except (OSError, ValueError, OverflowError, RecursionError):
+            return None
+        return None
+
     def match_resume(
         self, session: Session, previous_turn_id: str, sent_after: float, message: str,
     ) -> TurnEvidence | None:

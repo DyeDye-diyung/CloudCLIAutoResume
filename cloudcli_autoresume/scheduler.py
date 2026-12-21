@@ -74,6 +74,9 @@ class Scheduler:
         self.peer_store = peer_store
         self.peer_reconcile = peer_reconcile
         self.peer_baseline_capture = peer_baseline_capture
+        self._peer_coordination_enabled = bool(
+            peer_store is not None or peer_reconcile is not None or peer_baseline_capture is not None
+        )
         self.auto_since = None
 
     @contextmanager
@@ -134,6 +137,46 @@ class Scheduler:
                 return True
         return False
 
+    @staticmethod
+    def _peer_supersedes_codex_task(peer_state: dict | None, task: dict, original: Session) -> bool:
+        if not peer_state or original.provider != "codex" or not original.provider_id:
+            return False
+        for peer_task in peer_state["tasks"].values():
+            if not Scheduler._same_native_codex_thread(peer_task, original):
+                continue
+            same_turn = peer_task.get("turn_id") == original.latest_turn_id
+            newer_turn = (
+                peer_task.get("turn_id") not in (None, original.latest_turn_id)
+                and peer_task.get("interrupted_at", 0) >= task["interrupted_at"]
+            )
+            if newer_turn or (
+                same_turn
+                and (
+                    peer_task.get("dispatch") is not None
+                    or peer_task.get("resumed_at") is not None
+                    or peer_task.get("status") in {"dispatching", "accepted", "resumed"}
+                )
+            ):
+                return True
+        return False
+
+    def _run_peer_reconcile(
+        self,
+        original: Session,
+        baseline: dict | None,
+        *,
+        peer_has_history: bool = False,
+    ) -> tuple[str, dict | None]:
+        if self.peer_reconcile is None:
+            return "peer_session_state_unverified", None
+        try:
+            result = self.peer_reconcile(original, baseline, peer_has_history=peer_has_history)
+        except TypeError:
+            result = self.peer_reconcile(original, baseline)
+        if isinstance(result, tuple) and len(result) == 2:
+            return str(result[0]), result[1]
+        return str(result), None
+
     def start_auto(self):
         with self.store.edit() as state:
             self.auto_since = state.setdefault("auto_since", self.clock())
@@ -152,21 +195,36 @@ class Scheduler:
         # Capture peer baselines BEFORE acquiring any file locks so cross-entry HTTP I/O
         # never blocks state.lock or codex_dispatch.lock.
         peer_baselines: dict[tuple[str, str], dict | None] = {}
-        if self.peer_baseline_capture is not None:
+        if self._peer_coordination_enabled:
             for event in batch.events:
                 sess = event.session
                 if (
                     sess.provider == "codex"
                     and event.kind in {"failed", "observed"}
-                    and event.confirmed
                     and sess.provider_id
                     and event.turn_id
                 ):
                     bkey = (sess.provider_id, event.turn_id)
                     if bkey not in peer_baselines:
-                        peer_baselines[bkey] = self.peer_baseline_capture(
-                            replace(sess, latest_turn_id=event.turn_id, latest_status=event.kind)
-                        )
+                        if self.peer_baseline_capture is not None:
+                            captured = self.peer_baseline_capture(
+                                replace(sess, latest_turn_id=event.turn_id, latest_status=event.kind)
+                            )
+                            peer_baselines[bkey] = (
+                                captured
+                                if isinstance(captured, dict)
+                                else {
+                                    "state": "unverified",
+                                    "unverified": True,
+                                    "reason": "peer_client_unavailable",
+                                }
+                            )
+                        else:
+                            peer_baselines[bkey] = {
+                                "state": "unverified",
+                                "unverified": True,
+                                "reason": "peer_baseline_capture_missing",
+                            }
         has_codex_events = (
             self.peer_store is not None
             and any(event.session.provider == "codex" for event in batch.events)
@@ -281,13 +339,17 @@ class Scheduler:
             )
             if self._peer_handles_codex_turn(effective_peer_state, candidate_session, event.turn_id):
                 can_wait, reason = False, "peer_entry_already_handling_turn"
-            elif self.peer_baseline_capture is not None:
+            elif self._peer_coordination_enabled:
                 bkey = (candidate_session.provider_id or "", event.turn_id or "")
                 if peer_baselines is not None and bkey in peer_baselines:
                     peer_baseline = peer_baselines[bkey]
-                else:
-                    peer_baseline = self.peer_baseline_capture(candidate_session)
-                if isinstance(peer_baseline, dict) and peer_baseline.get("blocked_reason"):
+                if not isinstance(peer_baseline, dict):
+                    peer_baseline = {
+                        "state": "unverified",
+                        "unverified": True,
+                        "reason": "peer_client_unavailable",
+                    }
+                if peer_baseline.get("blocked_reason"):
                     can_wait, reason = False, str(peer_baseline["blocked_reason"])
                     peer_baseline = None
         old_group_id = None
@@ -428,6 +490,7 @@ class Scheduler:
             if task["status"] in {"waiting_quota", "ready"}
             and (task["next_check_at"] <= now or task["session"]["provider"] == quota_changed)
         ]
+        peer_state_snap = self.peer_store.read() if self.peer_store is not None else None
         # Read each account/meter at most once per due batch, even across buckets.
         readings = {}
         for task in sorted(due, key=lambda item: (item["next_check_at"], item["interrupted_at"])):
@@ -441,13 +504,31 @@ class Scheduler:
                 continue
             current = self.session_state(original.app_id)
             session_action = self._reconcile(original, current)
-            if session_action == "match" and original.provider == "codex" and self.peer_reconcile is not None:
-                session_action = self.peer_reconcile(original, task.get("peer_baseline"))
+            updated_peer_baseline = None
+            if session_action == "match" and original.provider == "codex" and self._peer_coordination_enabled:
+                if self._peer_supersedes_codex_task(peer_state_snap, task, original):
+                    session_action = "superseded"
+                else:
+                    peer_has_history = bool(
+                        peer_state_snap
+                        and any(
+                            self._same_native_codex_thread(pt, original)
+                            for pt in peer_state_snap["tasks"].values()
+                        )
+                    )
+                    session_action, updated_peer_baseline = self._run_peer_reconcile(
+                        original, task.get("peer_baseline"), peer_has_history=peer_has_history,
+                    )
             if session_action == "superseded":
                 self._update(task, close="superseded")
                 continue
-            if session_action == "unknown":
-                self._update(task, retry="session_state_unverified")
+            if session_action in {"unknown", "peer_session_state_unverified"}:
+                retry_reason = (
+                    "peer_session_state_unverified"
+                    if session_action == "peer_session_state_unverified"
+                    else "session_state_unverified"
+                )
+                self._update(task, retry=retry_reason)
                 continue
             if session_action != "match":
                 self._update(task, attention=session_action)
@@ -464,19 +545,21 @@ class Scheduler:
                 self._update(task, attention="quota_authentication_required", snapshot=snapshot)
             elif (snapshot.provider != original.provider or not original.scope
                     or snapshot.scope != original.scope):
-                self._update(task, retry="quota_scope_unverified")
+                self._update(task, retry="quota_scope_unverified", peer_baseline=updated_peer_baseline)
             elif not -1 <= self.clock() - snapshot.observed_at < self.config.quota_freshness:
-                self._update(task, retry="quota_snapshot_stale", snapshot=snapshot)
+                self._update(
+                    task, retry="quota_snapshot_stale", snapshot=snapshot, peer_baseline=updated_peer_baseline,
+                )
             elif decision.status == "ready":
-                self._update(task, ready=True, snapshot=snapshot)
+                self._update(task, ready=True, snapshot=snapshot, peer_baseline=updated_peer_baseline)
             elif decision.status == "wait" and decision.next_check_at and decision.next_check_at > self.clock():
                 self._update(task, reset=decision.next_check_at, snapshot=snapshot,
-                             blocking_windows=decision.blocking_windows)
+                             blocking_windows=decision.blocking_windows, peer_baseline=updated_peer_baseline)
             elif decision.status == "attention":
                 self._update(task, attention=decision.reason, snapshot=snapshot)
             else:
                 self._update(task, retry=decision.reason, snapshot=snapshot,
-                             blocking_windows=decision.blocking_windows)
+                             blocking_windows=decision.blocking_windows, peer_baseline=updated_peer_baseline)
 
     @staticmethod
     def _reconcile(original: Session, current: Session | None) -> str:
@@ -504,13 +587,15 @@ class Scheduler:
         return "match"
 
     def _update(self, task, *, ready=False, reset=None, retry=None, close=None, attention=None,
-                snapshot=None, blocking_windows=()):
+                snapshot=None, blocking_windows=(), peer_baseline=None):
         now = self.clock()
         with self.store.edit() as state:
             saved = state["tasks"].get(task["task_id"])
             # A cancel from another process may have arrived during the network call.
             if saved is None or saved != task or saved["status"] not in {"waiting_quota", "ready"}:
                 return
+            if isinstance(peer_baseline, dict):
+                saved["peer_baseline"] = peer_baseline
             if snapshot:
                 state["snapshots"][scope_key(snapshot.provider, snapshot.scope)] = asdict(snapshot)
                 saved["check_count"] += 1
@@ -601,7 +686,8 @@ class Scheduler:
         """Persist one send attempt per launch interval before touching the transport."""
         now = self.clock()
         tasks = list(self.store.read()["tasks"].values())
-        peer_tasks = list(self.peer_store.read()["tasks"].values()) if self.peer_store is not None else []
+        peer_state = self.peer_store.read() if self.peer_store is not None else None
+        peer_tasks = list(peer_state["tasks"].values()) if peer_state is not None else []
         cooling = {
             scope_key(session.provider, session.scope)
             for task in (*tasks, *peer_tasks)
@@ -621,18 +707,44 @@ class Scheduler:
             if not eligible(original):
                 continue
             action = self._reconcile(original, self.session_state(original.app_id))
-            if action == "match" and original.provider == "codex" and self.peer_reconcile is not None:
-                action = self.peer_reconcile(original, task.get("peer_baseline"))
+            updated_peer_baseline = None
+            peer_verified = not (original.provider == "codex" and self._peer_coordination_enabled)
+            if action == "match" and original.provider == "codex" and self._peer_coordination_enabled:
+                if self._peer_supersedes_codex_task(peer_state, task, original):
+                    action = "superseded"
+                else:
+                    peer_has_history = bool(
+                        peer_state
+                        and any(
+                            self._same_native_codex_thread(pt, original)
+                            for pt in peer_tasks
+                        )
+                    )
+                    action, updated_peer_baseline = self._run_peer_reconcile(
+                        original, task.get("peer_baseline"), peer_has_history=peer_has_history,
+                    )
+                    peer_verified = action == "match"
             if action == "superseded":
                 self._update(task, close="superseded")
                 continue
-            if action == "unknown":
-                self._update(task, retry="session_state_unverified")
+            if action in {"unknown", "peer_session_state_unverified"}:
+                retry_reason = (
+                    "peer_session_state_unverified"
+                    if action == "peer_session_state_unverified"
+                    else "session_state_unverified"
+                )
+                self._update(task, retry=retry_reason)
                 continue
             if action != "match":
                 self._update(task, attention=action)
                 continue
-            request_id = self._claim(task, original, simulation=False)
+            request_id = self._claim(
+                task,
+                original,
+                simulation=False,
+                peer_verified=peer_verified,
+                peer_baseline=updated_peer_baseline,
+            )
             if request_id is None:
                 continue
             try:
@@ -701,13 +813,53 @@ class Scheduler:
             return None
         original = session_from_record(task["session"])
         action = self._reconcile(original, self.session_state(original.app_id))
+        updated_peer_baseline = None
+        peer_verified = not (original.provider == "codex" and self._peer_coordination_enabled)
+        if action == "match" and original.provider == "codex" and self._peer_coordination_enabled:
+            peer_state = self.peer_store.read() if self.peer_store is not None else None
+            if self._peer_supersedes_codex_task(peer_state, task, original):
+                self._update(task, close="superseded")
+                return None
+            peer_has_history = bool(
+                peer_state
+                and any(
+                    self._same_native_codex_thread(pt, original)
+                    for pt in peer_state["tasks"].values()
+                )
+            )
+            action, updated_peer_baseline = self._run_peer_reconcile(
+                original, task.get("peer_baseline"), peer_has_history=peer_has_history,
+            )
+            if action == "superseded":
+                self._update(task, close="superseded")
+                return None
+            if action in {"unknown", "peer_session_state_unverified"}:
+                self._update(
+                    task,
+                    retry=(
+                        "peer_session_state_unverified"
+                        if action == "peer_session_state_unverified"
+                        else "session_state_unverified"
+                    ),
+                )
+                return None
+            if action != "match":
+                self._update(task, attention=action)
+                return None
+            peer_verified = True
         if action not in {"match", "unknown"}:
             self._update(task, close="superseded")
             return None
         if action != "match":
             self._update(task, retry="session_state_unverified")
             return None
-        request_id = self._claim(task, original, simulation=True)
+        request_id = self._claim(
+            task,
+            original,
+            simulation=True,
+            peer_verified=peer_verified,
+            peer_baseline=updated_peer_baseline,
+        )
         if request_id is None:
             return None
         try:
@@ -718,7 +870,9 @@ class Scheduler:
         self.record_simulation(task_id, request_id, "accepted" if accepted is True else "failed")
         return request_id
 
-    def _claim(self, task, original, *, simulation):
+    def _claim(self, task, original, *, simulation, peer_verified: bool = False, peer_baseline=None):
+        if self._peer_coordination_enabled and original.provider == "codex" and not peer_verified:
+            return None
         now = self.clock()
         needs_cross_lock = self.peer_store is not None and original.provider == "codex"
         lock_ctx = self._cross_store_lock() if needs_cross_lock else nullcontext()
@@ -771,6 +925,8 @@ class Scheduler:
                 if snapshot.scope != original.scope or decision.status != "ready":
                     return None
                 request_id = uuid4().hex
+                if isinstance(peer_baseline, dict):
+                    saved["peer_baseline"] = peer_baseline
                 saved.update(status="dispatching", simulation=simulation,
                              dispatch={"request_id": request_id, "claimed_at": now,
                                        "deadline_at": now + self.config.confirmation_timeout})

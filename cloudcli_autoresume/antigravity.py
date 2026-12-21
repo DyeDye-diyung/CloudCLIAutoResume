@@ -3,6 +3,7 @@
 from collections import Counter
 from dataclasses import asdict, replace
 import logging
+import os
 from pathlib import Path
 from queue import Empty, Queue
 import stat
@@ -122,18 +123,89 @@ def _latest_codex_snapshot_dict(*states: dict) -> dict | None:
     return max(candidates, key=lambda row: row.get("observed_at") or 0, default=None)
 
 
-def capture_peer_codex_baseline(get_peer_client, session) -> dict | None:
-    if session.provider != "codex" or not session.provider_id:
-        return None
-    peer_client = get_peer_client()
-    if peer_client is None:
+PEER_COORDINATION_DISABLED = "disabled"
+PEER_STATE_ABSENT = "absent"
+PEER_STATE_PRESENT = "present"
+PEER_STATE_UNVERIFIED = "unverified"
+
+
+def is_verified_peer_baseline(baseline: object) -> bool:
+    return (
+        isinstance(baseline, dict)
+        and not baseline.get("unverified")
+        and not baseline.get("blocked_reason")
+        and (
+            baseline.get("state") in {PEER_STATE_ABSENT, PEER_STATE_PRESENT}
+            or isinstance(baseline.get("synced"), bool)
+        )
+    )
+
+
+def _has_valid_private_token_file(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return bool(
+        stat.S_ISREG(info.st_mode)
+        and info.st_nlink == 1
+        and info.st_uid == os.getuid()
+        and not (info.st_mode & 0o077)
+        and info.st_size > 0
+    )
+
+
+def _token_file_gen(path: Path | None) -> tuple[int, int, int, int, int] | None:
+    if path is None:
         return None
     try:
+        info = path.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        return None
+    return (info.st_ino, info.st_mtime_ns, info.st_mode, info.st_uid, info.st_size)
+
+
+def _fork_peer_coordination_enabled(config, store: StateStore) -> bool:
+    main_st = _main_store_for_fork(store)
+    if main_st is None:
+        return False
+    if config is not None and config.antigravity_enabled:
+        return True
+    return (main_st.directory / "state.json").exists()
+
+
+def capture_peer_codex_baseline(get_peer_client, session) -> dict | None:
+    if session.provider != "codex":
+        return None
+    if not session.provider_id:
+        return {
+            "state": PEER_STATE_UNVERIFIED,
+            "unverified": True,
+            "reason": "peer_provider_id_missing",
+        }
+    try:
+        peer_client = get_peer_client()
+    except (CloudCLIError, ConfigError, OSError):
+        peer_client = None
+    if peer_client is None:
+        return {
+            "state": PEER_STATE_UNVERIFIED,
+            "unverified": True,
+            "reason": "peer_client_unavailable",
+        }
+    try:
         peer = peer_client.find_session_by_provider_id("codex", session.provider_id, session.project_path)
-    except CloudCLIError:
-        return {"unverified": True}
+    except (CloudCLIError, ConfigError, OSError):
+        return {
+            "state": PEER_STATE_UNVERIFIED,
+            "unverified": True,
+            "reason": "peer_query_failed",
+        }
     if peer is None:
         return {
+            "state": PEER_STATE_ABSENT,
             "synced": False,
             "app_id": None,
             "model": None,
@@ -142,8 +214,15 @@ def capture_peer_codex_baseline(get_peer_client, session) -> dict | None:
             "archived": False,
         }
     if peer.archived is True or peer.running is True or peer.background_active is True:
-        return {"blocked_reason": "peer_session_active_or_archived"}
+        return {"state": "blocked", "blocked_reason": "peer_session_active_or_archived"}
+    if peer.archived is not False or peer.running is not False or peer.background_active is not False:
+        return {
+            "state": PEER_STATE_UNVERIFIED,
+            "unverified": True,
+            "reason": "peer_session_state_transitional",
+        }
     return {
+        "state": PEER_STATE_PRESENT,
         "synced": True,
         "app_id": peer.app_id,
         "model": peer.model,
@@ -153,35 +232,104 @@ def capture_peer_codex_baseline(get_peer_client, session) -> dict | None:
     }
 
 
-def reconcile_peer_codex_session(get_peer_client, original, baseline: dict | None) -> str:
-    if original.provider != "codex" or not original.provider_id:
-        return "match"
-    peer_client = get_peer_client()
+def reconcile_peer_codex_session_with_baseline(
+    get_peer_client,
+    original,
+    baseline: dict | None,
+    *,
+    peer_has_history: bool = False,
+    created_on_peer: bool = False,
+) -> tuple[str, dict | None]:
+    if original.provider != "codex":
+        return "match", baseline
+    if not original.provider_id:
+        return "peer_session_state_unverified", None
+    try:
+        peer_client = get_peer_client()
+    except (CloudCLIError, ConfigError, OSError):
+        peer_client = None
     if peer_client is None:
-        return "unknown" if isinstance(baseline, dict) else "match"
-    known_id = baseline.get("app_id") if isinstance(baseline, dict) else None
+        return "peer_session_state_unverified", None
+    verified_baseline = is_verified_peer_baseline(baseline)
+    was_synced = bool(
+        verified_baseline
+        and (baseline.get("state") == PEER_STATE_PRESENT or baseline.get("synced") is True)
+    )
+    known_id = baseline.get("app_id") if verified_baseline else None
     try:
         peer = peer_client.find_session_by_provider_id(
             "codex", original.provider_id, original.project_path, known_app_id=known_id,
         )
-    except CloudCLIError:
-        return "unknown"
+    except (CloudCLIError, ConfigError, OSError):
+        return "peer_session_state_unverified", None
     if peer is None:
-        if isinstance(baseline, dict) and baseline.get("synced") is True:
-            return "superseded"
-        return "match"
+        if verified_baseline:
+            if was_synced:
+                return "superseded", None
+            return "match", baseline
+        if peer_has_history or created_on_peer:
+            return "superseded", None
+        return "match", {
+            "state": PEER_STATE_ABSENT,
+            "synced": False,
+            "app_id": None,
+            "model": None,
+            "effort": None,
+            "permission_mode": None,
+            "archived": False,
+        }
     if peer.archived is True or peer.running is True or peer.background_active is True:
-        return "superseded"
-    if isinstance(baseline, dict) and not baseline.get("unverified"):
+        return "superseded", None
+    if peer.archived is not False or peer.running is not False or peer.background_active is not False:
+        return "peer_session_state_unverified", None
+    if verified_baseline:
         for name in ("permission_mode", "model", "effort"):
             if getattr(peer, name) != baseline.get(name):
-                return f"original_{name}_changed"
-    else:
-        for name in ("permission_mode", "model", "effort"):
-            curr_val = getattr(peer, name)
-            if curr_val is not None and curr_val != getattr(original, name):
-                return f"original_{name}_changed"
-    return "match"
+                return f"original_{name}_changed", None
+        if not was_synced:
+            return "match", {
+                "state": PEER_STATE_PRESENT,
+                "synced": True,
+                "app_id": peer.app_id,
+                "model": None,
+                "effort": None,
+                "permission_mode": None,
+                "archived": False,
+            }
+        return "match", baseline
+    for name in ("permission_mode", "model", "effort"):
+        curr_val = getattr(peer, name)
+        if curr_val is not None and curr_val != getattr(original, name):
+            return f"original_{name}_changed", None
+    if any(getattr(peer, name) is not None for name in ("permission_mode", "model", "effort")):
+        return "peer_baseline_unrecoverable", None
+    return "match", {
+        "state": PEER_STATE_PRESENT,
+        "synced": True,
+        "app_id": peer.app_id,
+        "model": None,
+        "effort": None,
+        "permission_mode": None,
+        "archived": False,
+    }
+
+
+def reconcile_peer_codex_session(
+    get_peer_client,
+    original,
+    baseline: dict | None,
+    *,
+    peer_has_history: bool = False,
+    created_on_peer: bool = False,
+) -> str:
+    action, _ = reconcile_peer_codex_session_with_baseline(
+        get_peer_client,
+        original,
+        baseline,
+        peer_has_history=peer_has_history,
+        created_on_peer=created_on_peer,
+    )
+    return action
 
 
 def fork_client(config, *, authenticated=False, exclude_session=None):
@@ -650,6 +798,8 @@ def _fork_codex_diagnostic(
     binding_status: str | None = None,
     codex_snapshot: dict | QuotaSnapshot | None = None,
     peer_state: dict | None = None,
+    peer_coord_on: bool = False,
+    peer_conn_ok: bool | None = None,
     now: float | None = None,
     strict_freshness: bool = False,
     authenticated: bool = True,
@@ -698,7 +848,41 @@ def _fork_codex_diagnostic(
         blocking.append(effective_bstatus)
     if supported and not quota_ok:
         blocking.append(quota_reason or "codex_quota_unverified")
+    effective_peer_ok = (
+        (
+            not peer_coord_on
+            or (
+                isinstance(peer_state, dict)
+                and (peer_state.get("discovery") or {}).get("connection") == "connected"
+            )
+        )
+        if peer_conn_ok is None
+        else bool(peer_conn_ok)
+    )
     ready = bool(supported and authenticated and effective_bstatus == "verified" and quota_ok)
+    dispatchable_count = sum(
+        1
+        for t in tasks
+        if t.get("status") == "ready"
+        and ready
+        and (not peer_coord_on or (effective_peer_ok and is_verified_peer_baseline(t.get("peer_baseline"))))
+    )
+    extra_task_blocking: set[str] = set()
+    if peer_coord_on:
+        if any(
+            t.get("status") in {"waiting_quota", "ready"}
+            and not is_verified_peer_baseline(t.get("peer_baseline"))
+            for t in tasks
+        ):
+            extra_task_blocking.add("peer_baseline_unverified")
+        if not effective_peer_ok and any(t.get("status") == "ready" for t in tasks):
+            extra_task_blocking.add("peer_session_state_unverified")
+    task_blocking = sorted({
+        str(t.get("reason"))
+        for t in tasks
+        if t.get("status") in {"waiting_quota", "ready"}
+        and t.get("reason") not in {None, "", "quota_interruption_confirmed", "quota_still_limited", "quota_and_session_confirmed"}
+    } | extra_task_blocking)
     return {
         "supported": bool(_fork_codex_version_supported(fork_ver)),
         "auto_ready": ready,
@@ -708,6 +892,8 @@ def _fork_codex_diagnostic(
         "quota_status": quota_status or "unavailable",
         "quota_reason": quota_reason,
         "waiting_tasks": waiting_count,
+        "dispatchable_tasks": dispatchable_count,
+        "task_blocking_reasons": task_blocking,
         "blocking_reasons": blocking,
     }
 
@@ -756,7 +942,7 @@ def observe_fork(config, store, once, mode, stop=None):
         raise ConfigError("resume_requires_explicit_session_ids")
     stop = stop or Event()
     runtime, public = ForkRuntime(), fork_client(config)
-    peer_store = _main_store_for_fork(store)
+    peer_store = _main_store_for_fork(store) if _fork_peer_coordination_enabled(config, store) else None
     official_binding = build_official_codex_binding(config, instance_only=True)
     fork_codex_binding = build_fork_codex_binding(
         config, fork_root=runtime.root, official_binding=official_binding,
@@ -768,7 +954,7 @@ def observe_fork(config, store, once, mode, stop=None):
     codex_quota_changed = False
     client = None
     peer_client = None
-    peer_token_value = None
+    peer_source_key = None
     token_generation = None
     next_runtime = 0.0
     quota = _QuotaObserver(config)
@@ -776,25 +962,53 @@ def observe_fork(config, store, once, mode, stop=None):
     diagnostic = {}
     current_facts = {"status": "unchecked"}
 
+    def _reset_peer_client():
+        nonlocal peer_client, peer_source_key
+        if peer_client is not None:
+            peer_client.close()
+            peer_client = None
+        peer_source_key = None
+
     def get_peer_client():
-        nonlocal peer_client, peer_token_value
+        nonlocal peer_client, peer_source_key
         if peer_store is None:
+            _reset_peer_client()
             return None
         try:
-            token, _ = user_credential()
-        except ConfigError:
+            token, token_file = user_credential()
+        except (ConfigError, OSError):
+            _reset_peer_client()
             return None
         if not token:
+            _reset_peer_client()
             return None
-        if peer_client is None or peer_token_value != token:
-            if peer_client is not None:
-                peer_client.close()
-            peer_token_value = token
+        file_gen = _token_file_gen(token_file)
+        if token_file is not None and file_gen is None:
+            _reset_peer_client()
+            return None
+        current_key = (token, file_gen)
+        if peer_client is None or peer_source_key != current_key:
+            _reset_peer_client()
+            peer_source_key = current_key
+
+            def _renew_peer(previous, refreshed):
+                nonlocal peer_source_key
+                if token_file is not None:
+                    try:
+                        save_token(token_file, refreshed, previous=previous)
+                        new_gen = _token_file_gen(token_file)
+                        disk_tok, _ = user_credential()
+                        if disk_tok == refreshed and new_gen is not None:
+                            peer_source_key = (refreshed, new_gen)
+                    except (ConfigError, OSError):
+                        LOG.warning("官方 CloudCLI JWT 已在内存续期，私有文件更新失败")
+
             peer_client = CloudCLIClient(
                 config.cloudcli_url,
                 token=token,
                 timeout=config.cloudcli_timeout,
                 discovery_interval=config.discovery_interval,
+                on_renewal=_renew_peer,
             )
         return peer_client
 
@@ -885,10 +1099,27 @@ def observe_fork(config, store, once, mode, stop=None):
                 clock=lambda: time.time(),
                 manual_review=review_eligible if mode in {"auto", "resume"} else None,
                 peer_store=peer_store,
-                peer_reconcile=lambda original, baseline: reconcile_peer_codex_session(
-                    get_peer_client, original, baseline,
+                peer_reconcile=(
+                    (
+                        lambda original, baseline, *, peer_has_history=False: reconcile_peer_codex_session_with_baseline(
+                            get_peer_client,
+                            original,
+                            baseline,
+                            peer_has_history=peer_has_history,
+                            created_on_peer=bool(
+                                fork_codex_recovery is not None
+                                and fork_codex_recovery.created_on_peer(original)
+                            ),
+                        )
+                    )
+                    if peer_store is not None
+                    else None
                 ),
-                peer_baseline_capture=lambda cand: capture_peer_codex_baseline(get_peer_client, cand),
+                peer_baseline_capture=(
+                    (lambda cand: capture_peer_codex_baseline(get_peer_client, cand))
+                    if peer_store is not None
+                    else None
+                ),
             )
             if mode == "auto":
                 scheduler.start_auto()
@@ -928,6 +1159,7 @@ def observe_fork(config, store, once, mode, stop=None):
                             config=config,
                             binding_status=fork_codex_binding_status if fork_codex_binding_status != "unchecked" else None,
                             peer_state=peer_state_snap,
+                            peer_coord_on=peer_store is not None,
                             now=time.time(),
                         )
                         diagnostic = _merge_fork_diagnostics(agy_diag, codex_diag)
@@ -990,10 +1222,11 @@ def observe_fork(config, store, once, mode, stop=None):
                     if (diagnostic["fork_runtime"] not in {"verified", "fork_process_unavailable"}
                             or diagnostic["instance_quarantined"]):
                         raise CloudCLIError("antigravity_instance_unverified")
-                    if not ANTIGRAVITY_TOKEN_FILE.exists():
+                    if not ANTIGRAVITY_TOKEN_FILE.exists() and not ANTIGRAVITY_TOKEN_FILE.is_symlink():
                         raise CloudCLIError("antigravity_cloudcli_login_required")
-                    token_info = ANTIGRAVITY_TOKEN_FILE.stat()
-                    generation = token_info.st_ino, token_info.st_mtime_ns
+                    generation = _token_file_gen(ANTIGRAVITY_TOKEN_FILE)
+                    if generation is None:
+                        raise ConfigError("antigravity_credential_file_permissions")
                     if client is not None and token_generation != generation:
                         try:
                             disk_token = credential(
@@ -1132,6 +1365,7 @@ def observe_fork(config, store, once, mode, stop=None):
                             config=config,
                             binding_status=fork_codex_binding_status if fork_codex_binding_status != "unchecked" else None,
                             peer_state=peer_store.read() if peer_store is not None else None,
+                            peer_coord_on=peer_store is not None,
                             now=now_ts,
                         )
                         diagnostic = _merge_fork_diagnostics(agy_diag, codex_diag)
@@ -1184,6 +1418,7 @@ def observe_fork(config, store, once, mode, stop=None):
                             config=config,
                             binding_status=fork_codex_binding_status if fork_codex_binding_status != "unchecked" else None,
                             peer_state=peer_store.read() if peer_store is not None else None,
+                            peer_coord_on=peer_store is not None,
                             now=now_ts,
                         )
                         diagnostic = _merge_fork_diagnostics(agy_diag, codex_diag)
@@ -1494,6 +1729,9 @@ def build_three_scenarios_summary(
         prod_blocking.append((p_snap_dict or {}).get("reason") or "codex_quota_unverified")
     prod_ready = bool(p_conn_ok and p_bstatus == "verified" and p_quota_ok)
 
+    peer_coord_prod = bool(config is not None and config.antigravity_enabled)
+    peer_coord_fork = _fork_peer_coordination_enabled(config, f_store)
+
     # 2 & 3. Fork (3102) Codex and Antigravity
     if fork_diag is not None:
         f_providers = fork_diag.get("providers") or {}
@@ -1510,6 +1748,7 @@ def build_three_scenarios_summary(
         fork_runtime_status = fork_diag.get("fork_runtime", "unchecked")
         fork_agy_policy = fork_diag.get("effective_interruption_policy", "operator_attested")
         fork_agy_meters = list(fork_diag.get("verified_meters", ()))
+        fork_agy_limited_meters = list(fork_diag.get("limited_meters", ()))
     else:
         f_runtime = fork_disc.get("fork_runtime", "unchecked")
         f_ver = fork_disc.get("fork_version")
@@ -1523,7 +1762,7 @@ def build_three_scenarios_summary(
             "structured_quota_version": fork_disc.get("structured_quota_version", 0),
         }
         fork_conn = fork_disc.get("connection")
-        fork_auth_ok = ANTIGRAVITY_TOKEN_FILE.exists() and fork_conn == "connected"
+        fork_auth_ok = _has_valid_private_token_file(ANTIGRAVITY_TOKEN_FILE) and fork_conn == "connected"
         agy_d = _runtime_diagnostic(fork_state, f_facts, config=config, now=ts, strict_freshness=False)
         f_bstatus = None
         if config is not None and _fork_codex_version_supported(f_ver):
@@ -1533,7 +1772,9 @@ def build_three_scenarios_summary(
             f_facts,
             config=config,
             binding_status=f_bstatus,
-            peer_state=main_state,
+            peer_state=main_state if peer_coord_fork else None,
+            peer_coord_on=peer_coord_fork,
+            peer_conn_ok=p_conn_ok,
             now=ts,
             strict_freshness=False,
             authenticated=fork_auth_ok,
@@ -1557,6 +1798,7 @@ def build_three_scenarios_summary(
         fork_runtime_status = merged["fork_runtime"]
         fork_agy_policy = merged["effective_interruption_policy"]
         fork_agy_meters = list(merged["verified_meters"])
+        fork_agy_limited_meters = list(merged["limited_meters"])
 
     fork_codex_tasks = [
         t for t in fork_state.get("tasks", {}).values()
@@ -1567,21 +1809,73 @@ def build_three_scenarios_summary(
         if (t.get("session") or {}).get("provider", "antigravity") == "antigravity"
     ]
 
-    def _counts(rows):
+    fork_conn_healthy = _has_valid_private_token_file(ANTIGRAVITY_TOKEN_FILE) and (
+        (fork_diag is not None and (fork_diag.get("cloudcli") or {}).get("authenticated") is True)
+        or (fork_diag is None and fork_disc.get("connection") == "connected")
+    )
+
+    def _counts(
+        rows,
+        *,
+        scenario_ready: bool,
+        peer_coord: bool = False,
+        peer_healthy: bool = True,
+        is_agy: bool = False,
+    ):
         rf = sum(
             t["status"] == "needs_attention"
             and (t.get("failure_stage") == "resume_failed" or t.get("dispatch") is not None)
             for t in rows
         )
         na = sum(t["status"] == "needs_attention" for t in rows) - rf
+        ready_count = sum(t["status"] == "ready" for t in rows)
+        if is_agy:
+            dispatchable = sum(
+                1
+                for t in rows
+                if t["status"] == "ready"
+                and scenario_ready
+                and (
+                    (t.get("session") or {}).get("permission_mode") != "bypassPermissions"
+                    or fork_agy_unrestricted
+                )
+                and ((t.get("session") or {}).get("scope") or {}).get("meter") in fork_agy_meters
+                and ((t.get("session") or {}).get("scope") or {}).get("meter") not in fork_agy_limited_meters
+            )
+        else:
+            dispatchable = sum(
+                1
+                for t in rows
+                if t["status"] == "ready"
+                and scenario_ready
+                and (not peer_coord or (peer_healthy and is_verified_peer_baseline(t.get("peer_baseline"))))
+            )
+        extra_blocking: set[str] = set()
+        if peer_coord:
+            if any(
+                t["status"] in {"waiting_quota", "ready"}
+                and not is_verified_peer_baseline(t.get("peer_baseline"))
+                for t in rows
+            ):
+                extra_blocking.add("peer_baseline_unverified")
+            if not peer_healthy and any(t["status"] == "ready" for t in rows):
+                extra_blocking.add("peer_session_state_unverified")
+        task_blocking = sorted({
+            str(t.get("reason"))
+            for t in rows
+            if t["status"] in {"waiting_quota", "ready"}
+            and t.get("reason") not in {None, "", "quota_interruption_confirmed", "quota_still_limited", "quota_and_session_confirmed"}
+        } | extra_blocking)
         return {
             "waiting": sum(t["status"] == "waiting_quota" for t in rows),
-            "ready": sum(t["status"] == "ready" for t in rows),
+            "ready": ready_count,
+            "dispatchable": dispatchable,
             "dispatching": sum(t["status"] in {"dispatching", "accepted"} for t in rows),
             "resumed": sum(t["status"] == "resumed" for t in rows),
             "resume_failed": rf,
             "needs_attention": na,
             "observed": sum(t["status"] == "observed" for t in rows),
+            "task_blocking_reasons": task_blocking,
         }
 
     return {
@@ -1594,8 +1888,14 @@ def build_three_scenarios_summary(
             "instance_binding": p_bstatus,
             "instance_binding_category": describe_binding_status(p_bstatus),
             "quota_status": (p_snap_dict or {}).get("status", "unavailable"),
+            "peer_coordination": "enabled" if peer_coord_prod else PEER_COORDINATION_DISABLED,
             "blocking_reasons": prod_blocking,
-            "tasks": _counts(prod_tasks),
+            "tasks": _counts(
+                prod_tasks,
+                scenario_ready=prod_ready,
+                peer_coord=peer_coord_prod,
+                peer_healthy=fork_conn_healthy,
+            ),
         },
         "fork_codex": {
             "origin": FORK_URL,
@@ -1607,8 +1907,14 @@ def build_three_scenarios_summary(
             "instance_binding": fork_codex_binding,
             "instance_binding_category": describe_binding_status(fork_codex_binding),
             "quota_status": fork_codex_quota,
+            "peer_coordination": "enabled" if peer_coord_fork else PEER_COORDINATION_DISABLED,
             "blocking_reasons": fork_codex_blocking,
-            "tasks": _counts(fork_codex_tasks),
+            "tasks": _counts(
+                fork_codex_tasks,
+                scenario_ready=fork_codex_ready,
+                peer_coord=peer_coord_fork,
+                peer_healthy=p_conn_ok,
+            ),
         },
         "fork_antigravity": {
             "origin": FORK_URL,
@@ -1620,14 +1926,16 @@ def build_three_scenarios_summary(
             "effective_interruption_policy": fork_agy_policy,
             "verified_meters": fork_agy_meters,
             "blocking_reasons": fork_agy_blocking,
-            "tasks": _counts(fork_agy_tasks),
+            "tasks": _counts(fork_agy_tasks, scenario_ready=fork_agy_ready, is_agy=True),
         },
     }
 
 
 def check_fork(config, store, query_quota, session_id=None, *, startup_wait=None):
     runtime, public = ForkRuntime(), fork_client(config)
-    peer_store = _main_store_for_fork(store)
+    main_store = _main_store_for_fork(store)
+    peer_coord_on = _fork_peer_coordination_enabled(config, store)
+    peer_store = main_store if peer_coord_on else None
     official_binding = build_official_codex_binding(config, instance_only=True)
     fork_codex_binding = build_fork_codex_binding(
         config, fork_root=runtime.root, official_binding=official_binding,
@@ -1662,6 +1970,7 @@ def check_fork(config, store, query_quota, session_id=None, *, startup_wait=None
                 "structured_quota_version": 0,
             }
         now_ts = time.time()
+        token_ok = _has_valid_private_token_file(ANTIGRAVITY_TOKEN_FILE)
         agy_diag = _runtime_diagnostic(state, facts, config=config, now=now_ts)
         fork_codex_supported = _fork_codex_version_supported(facts.get("fork_version"))
         fork_bstatus = None
@@ -1675,11 +1984,12 @@ def check_fork(config, store, query_quota, session_id=None, *, startup_wait=None
             facts,
             config=config,
             binding_status=fork_bstatus,
-            peer_state=peer_state,
+            peer_state=peer_state if peer_coord_on else None,
+            peer_coord_on=peer_coord_on,
             now=now_ts,
-            authenticated=ANTIGRAVITY_TOKEN_FILE.exists(),
+            authenticated=token_ok,
         )
-        diag = _merge_fork_diagnostics(agy_diag, codex_diag, authenticated=ANTIGRAVITY_TOKEN_FILE.exists())
+        diag = _merge_fork_diagnostics(agy_diag, codex_diag, authenticated=token_ok)
         any_live_ready = bool(diag["antigravity_auto_ready"] or diag["codex_auto_ready"])
         mode_info = _daemon_mode_info(config, store, state, live_ready=any_live_ready)
         result = {
@@ -1693,20 +2003,20 @@ def check_fork(config, store, query_quota, session_id=None, *, startup_wait=None
         if facts["status"] not in {"verified", "fork_process_unavailable"} or result["instance_quarantined"]:
             if facts["status"] in _TRANSIENT_STARTUP_STATUSES:
                 result["cloudcli"] = {"connection": facts["status"]}
-            if peer_store is not None:
+            if main_store is not None:
                 result["scenarios"] = build_three_scenarios_summary(
-                    config, peer_store, store, fork_diag=diag, now=now_ts,
+                    config, main_store, store, fork_diag=diag, now=now_ts,
                 )
             return result
-        if not ANTIGRAVITY_TOKEN_FILE.exists():
+        if not ANTIGRAVITY_TOKEN_FILE.exists() and not ANTIGRAVITY_TOKEN_FILE.is_symlink():
             result["cloudcli"] = {"connection": "antigravity_cloudcli_login_required"}
             result["auto_ready"] = False
             result["antigravity_auto_ready"] = False
             result["codex_auto_ready"] = False
             result.update(_daemon_mode_info(config, store, state, live_ready=False))
-            if peer_store is not None:
+            if main_store is not None:
                 result["scenarios"] = build_three_scenarios_summary(
-                    config, peer_store, store, fork_diag=result, now=now_ts,
+                    config, main_store, store, fork_diag=result, now=now_ts,
                 )
             return result
         client = fork_client(config, authenticated=True)
@@ -1746,7 +2056,8 @@ def check_fork(config, store, query_quota, session_id=None, *, startup_wait=None
                 config=config,
                 binding_status=fork_bstatus,
                 codex_snapshot=live_codex_snap,
-                peer_state=peer_state,
+                peer_state=peer_state if peer_coord_on else None,
+                peer_coord_on=peer_coord_on,
                 now=now_ts,
                 strict_freshness=True,
                 authenticated=True,
@@ -1760,19 +2071,19 @@ def check_fork(config, store, query_quota, session_id=None, *, startup_wait=None
             result["quota_source"] = "live_query"
             result["quota_observed_at"] = adapter.snapshot.observed_at
             result["quota"] = asdict(adapter.snapshot)
-            if peer_store is not None:
+            if main_store is not None:
                 result["scenarios"] = build_three_scenarios_summary(
                     config,
-                    peer_store,
+                    main_store,
                     store,
                     prod_quota=shared_prod_quota,
                     fork_diag=result,
                     now=now_ts,
                     strict_freshness=True,
                 )
-        elif peer_store is not None:
+        elif main_store is not None:
             result["scenarios"] = build_three_scenarios_summary(
-                config, peer_store, store, fork_diag=result, now=time.time(), strict_freshness=False,
+                config, main_store, store, fork_diag=result, now=time.time(), strict_freshness=False,
             )
         if session_id is not None:
             session_info = inspect_session(client, runtime, session_id)
@@ -1814,9 +2125,9 @@ def check_fork(config, store, query_quota, session_id=None, *, startup_wait=None
                 else:
                     updated_providers[p_name] = p_entry
             failed["providers"] = updated_providers
-        if peer_store is not None:
+        if main_store is not None:
             failed["scenarios"] = build_three_scenarios_summary(
-                config, peer_store, store, fork_diag=failed, now=time.time(),
+                config, main_store, store, fork_diag=failed, now=time.time(),
             )
         return failed
     finally:

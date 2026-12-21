@@ -33,7 +33,7 @@ cloudcli_autoresume/
 
 ## 原会话恢复
 
-- CloudCLI 1.37.11 / 1.37.13 使用有 JWT 的原生 WebSocket `chat.send`，由服务器按 app ID 解析原项目和 Provider 线程。侧车从失败轮次读取模型、推理等级、同轮结构化协作模式证据及实际权限（含 `default`、`acceptEdits` 与原生 `danger-full-access` 对应的 `bypassPermissions`），并显式提交原模型、推理等级及权限模式。`auto` 在首次启用时记录时间边界，仅处理其后出现的确切失败。`resume_session_ids` 仅用于第三阶段隔离模式。
+- CloudCLI 1.37.11 / 1.37.13 与新 fork `v2.32.0+` 使用有 JWT 的原生 WebSocket `chat.send`，由服务器按 app ID 解析原项目和 Provider 线程。侧车从失败轮次读取模型、推理等级、同轮结构化协作模式证据及实际权限（Codex 两入口 `CodexPermissionMode` 与侧车 `_RESUME_PERMISSIONS` 均严格限定为普通模式 `default`、`acceptEdits` 与原生 `danger-full-access` 对应的无限制模式 `bypassPermissions`；`plan` 仅属于 Antigravity 权限模式，不映射到 Codex），并显式提交原模型、推理等级及权限模式。`auto` 在首次启用时记录时间边界，仅处理其后出现的确切失败。`resume_session_ids` 仅用于第三阶段隔离模式。
 - 发送前读取最新轮次与活动状态，复核取消、人工接管、后台工作、归档、认证计量和设置。用现有进程锁把本侧车的同一失败回合去重并落盘发送意图。收到 `RUN_IN_PROGRESS` 时保留现有运行。结束后若人工已经接续，撤销本地任务。
 - WebSocket 接纳与实际开始分开。只有对原线程、与本次发送对应的新回合提供明确运行证据才确认成功。发出后断线或重启时只核对事件和对应会话，仍不明确则暂停并通知。避免盲发第二次。
 - **已知竞争窗口。** 安全预检与原生发送是两次操作。一次人工回合可能在两者之间开始并完成，原生运行冲突只保护仍在运行的情况。本地防重约束侧车自己的发送，服务端没有对上一轮、权限与投递的原子保证。用紧邻发送的复核、保守状态和少量隔离会话验收评估是否适合个人使用。若原生证据无法满足授权要求，保留观察或人工模式；达到此条件再评估最小补充。
@@ -42,7 +42,7 @@ cloudcli_autoresume/
 
 ## 新 fork（Antigravity 与 Codex 双 Provider）
 
-单实例侧车同时观察官方 CloudCLI（`127.0.0.1:3001`）与新 fork（`127.0.0.1:3102`），统一覆盖三个无人值守自动续跑场景：官方 `3001` Codex、新 fork `3102` Codex 与新 fork `3102` Antigravity。fork 自己持有 JWT、HTTP/WS、游标和子状态目录，只订阅本入口自有前台 `chatRunRegistry` 运行（排除外部镜像运行 `canInterrupt: false`、后台引擎汇报 `reporting: true`、子代理与 `execution_tasks` 编排子任务）。针对两个 CloudCLI 入口同步 `~/.codex/sessions` 产生的“同一原生 Codex 线程 ID、不同网页 `app_id`”情况，侧车坚持“谁发起谁恢复”并通过跨状态目录 `codex_dispatch.lock` 保证同一次失败最多续跑一次、共享同一 ChatGPT 账号的派发冷却；任一入口出现人工继续、取消、归档、模型/推理等级/权限模式变更或更新轮次时，立即停止原等待任务。`check` 与 `status` 独立报告三个场景的就绪状态与阻塞原因，在升级版 fork 上只有 Antigravity 与 Fork Codex 均就绪时整实例 `auto_ready` 才为 `true`。
+单实例侧车同时观察官方 CloudCLI（`127.0.0.1:3001`）与新 fork（`127.0.0.1:3102`），统一覆盖三个无人值守自动续跑场景：官方 `3001` Codex（`default`、`acceptEdits`、`bypassPermissions`）、新 fork `3102` Codex（`default`、`acceptEdits`、`bypassPermissions`）与新 fork `3102` Antigravity（`default`、`acceptEdits`、`plan`、`bypassPermissions`）。fork 自己持有 JWT、HTTP/WS、游标和子状态目录，只订阅本入口自有前台 `chatRunRegistry` 运行（排除外部镜像运行 `canInterrupt: false`、后台引擎汇报 `reporting: true`、子代理与 `execution_tasks` 编排子任务）。针对两个 CloudCLI 入口同步 `~/.codex/sessions` 产生的“同一原生 Codex 线程 ID、不同网页 `app_id`”情况，侧车坚持“谁发起谁恢复”，明确区分“未启用跨入口协调、已确认对端无镜像（`absent`）、已取得对端会话基线（`present`）、应核验对端但当前无法取得可靠状态（`unverified`）”四类状态，并通过跨状态目录 `codex_dispatch.lock` 保证同一次失败最多续跑一次、共享同一 ChatGPT 账号的派发冷却；当双入口协调启用但对端自入队前或等待中无法核验时，禁止落盘派发意图或发送续跑，走有界退避（`peer_session_state_unverified`）并在恢复连接后复核原生轮次与双端状态（无法安全重建基线时转人工处理 `peer_baseline_unrecoverable`）；任一入口出现人工继续、取消、归档、删除、模型/推理等级/权限模式变更或更新轮次时，立即停止原等待任务。`check` 与 `status` 独立报告三个场景的就绪状态、可派发任务数与任务级暂缓原因，在升级版 fork 上只有 Antigravity 与 Fork Codex 均就绪时整实例 `auto_ready` 才为 `true`。
 
 fork 的运行列表提供运行 ID 及近期完成运行摘要供侧车按 `expectedRunId` 精确重放基线之后的快速失败轮次（支持有界跨轮询补收、断线按连续水位重连及重启去重），订阅同时核对该 ID、流代际与连续水位。fork Codex 续跑适配会话级单调递增 `seq` 回执，并在原生 rollout 中独立确认新轮次工作开始及原权限模式保持。侧车仅针对精确映射的 Antigravity 会话只读读取 agy 原生摘要索引、结构化 `conversations/<nativeId>.db` `steps` 错误元数据及用于模型和后继核对的紧凑 `transcript.jsonl`。
 

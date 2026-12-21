@@ -607,7 +607,13 @@ class ForkCodexMultiEntryE2ETest(unittest.TestCase):
     def _quota_probe(self, req_scope):
         return QuotaSnapshot("codex", req_scope or self.scope, self.now, "available", self.windows, "probe")
 
-    def _make_pair(self):
+    def _make_pair(
+        self,
+        *,
+        peer_fork_client_factory=None,
+        peer_official_client_factory=None,
+        enable_peer_coordination: bool = True,
+    ):
         codex_3001 = CodexAdapter(probe=self._quota_probe, clock=lambda: self.now)
         codex_3102 = CodexAdapter(probe=self._quota_probe, clock=lambda: self.now)
         rec_3001 = CodexRecovery(
@@ -616,6 +622,7 @@ class ForkCodexMultiEntryE2ETest(unittest.TestCase):
             self.official_binding,
             clock=lambda: self.now,
             allowed_origins=(OFFICIAL_CODEX_ORIGIN,),
+            peer_origins_provider=lambda: (FORK_CODEX_ORIGIN,),
         )
         rec_3102 = CodexRecovery(
             self.fork_client,
@@ -623,11 +630,18 @@ class ForkCodexMultiEntryE2ETest(unittest.TestCase):
             self.fork_binding,
             clock=lambda: self.now,
             allowed_origins=(FORK_CODEX_ORIGIN,),
+            peer_origins_provider=lambda: (OFFICIAL_CODEX_ORIGIN,),
             session_guard=lambda s: (
                 "fork_orchestrated_worker_excluded"
                 if self.fork_client.is_orchestrated_worker(s.app_id)
                 else None
             ),
+        )
+        fork_factory = (lambda: self.fork_client) if peer_fork_client_factory is None else peer_fork_client_factory
+        official_factory = (
+            (lambda: self.official_client)
+            if peer_official_client_factory is None
+            else peer_official_client_factory
         )
         sched_3001 = Scheduler(
             self.main_store,
@@ -636,12 +650,24 @@ class ForkCodexMultiEntryE2ETest(unittest.TestCase):
             rec_3001.session,
             clock=lambda: self.now,
             manual_review=lambda s: s.provider == "codex",
-            peer_store=self.fork_store,
-            peer_reconcile=lambda orig, base: antigravity.reconcile_peer_codex_session(
-                lambda: self.fork_client, orig, base,
+            peer_store=self.fork_store if enable_peer_coordination else None,
+            peer_reconcile=(
+                (
+                    lambda orig, base, *, peer_has_history=False: antigravity.reconcile_peer_codex_session_with_baseline(
+                        fork_factory,
+                        orig,
+                        base,
+                        peer_has_history=peer_has_history,
+                        created_on_peer=rec_3001.created_on_peer(orig),
+                    )
+                )
+                if enable_peer_coordination
+                else None
             ),
-            peer_baseline_capture=lambda cand: antigravity.capture_peer_codex_baseline(
-                lambda: self.fork_client, cand,
+            peer_baseline_capture=(
+                (lambda cand: antigravity.capture_peer_codex_baseline(fork_factory, cand))
+                if enable_peer_coordination
+                else None
             ),
         )
         sched_3102 = Scheduler(
@@ -651,12 +677,24 @@ class ForkCodexMultiEntryE2ETest(unittest.TestCase):
             rec_3102.session,
             clock=lambda: self.now,
             manual_review=lambda s: s.provider == "codex",
-            peer_store=self.main_store,
-            peer_reconcile=lambda orig, base: antigravity.reconcile_peer_codex_session(
-                lambda: self.official_client, orig, base,
+            peer_store=self.main_store if enable_peer_coordination else None,
+            peer_reconcile=(
+                (
+                    lambda orig, base, *, peer_has_history=False: antigravity.reconcile_peer_codex_session_with_baseline(
+                        official_factory,
+                        orig,
+                        base,
+                        peer_has_history=peer_has_history,
+                        created_on_peer=rec_3102.created_on_peer(orig),
+                    )
+                )
+                if enable_peer_coordination
+                else None
             ),
-            peer_baseline_capture=lambda cand: antigravity.capture_peer_codex_baseline(
-                lambda: self.official_client, cand,
+            peer_baseline_capture=(
+                (lambda cand: antigravity.capture_peer_codex_baseline(official_factory, cand))
+                if enable_peer_coordination
+                else None
             ),
         )
         sched_3001.start_auto()
@@ -1695,13 +1733,13 @@ class ForkCodexMultiEntryE2ETest(unittest.TestCase):
         self.assertEqual(queued[0]["peer_baseline"]["app_id"], prod_app)
         self.assertEqual(queued[0]["peer_baseline"]["permission_mode"], "acceptEdits")
 
-        # 2. If peer client credential becomes unavailable mid-wait, reconcile fails closed ("unknown" -> defer retry)
+        # 2. If peer client credential becomes unavailable mid-wait, reconcile fails closed ("peer_session_state_unverified" -> defer retry)
         lost_peer_action = antigravity.reconcile_peer_codex_session(
             lambda: None,
             rec_3102.session(fork_app),
             queued[0]["peer_baseline"],
         )
-        self.assertEqual(lost_peer_action, "unknown")
+        self.assertEqual(lost_peer_action, "peer_session_state_unverified")
 
         # 3. build_three_scenarios_summary marks scenarios NOT auto_ready when connection is expired/disconnected
         with self.main_store.edit() as ms:
@@ -1755,6 +1793,987 @@ class ForkCodexMultiEntryE2ETest(unittest.TestCase):
         self.assertFalse(t1.is_alive())
         self.assertFalse(t2.is_alive())
         self.assertEqual(errors, [])
+
+    def test_counterexample_peer_client_missing_before_queue_restart_archived_and_short_turn_normal(self):
+        # Exact reproduction of both counterexamples in CloudCLIAutoResume-peer-check-20261221.md:
+        # 1) Fork 3102 bypassPermissions with peer client returning None BEFORE queue + restart + 3001 mirror archived
+        peer_online = {"enabled": False}
+        peer_factory = lambda: self.official_client if peer_online["enabled"] else None
+        (rec_3001, sched_3001), (rec_3102, sched_3102) = self._make_pair(
+            peer_official_client_factory=peer_factory,
+        )
+        b_3001 = self.official_client.poll({})
+        b_3102 = self.fork_client.poll({})
+        sched_3001.record_observations(b_3001)
+        sched_3102.record_observations(b_3102)
+        base_ms = max(b_3001.cursors["baseline_ms"], b_3102.cursors["baseline_ms"])
+
+        s1_ms = base_ms + 2000
+        self.now = s1_ms / 1000.0 + 2.0
+        tid_bypass = _uuid7_for_unix_ms(s1_ms, 101)
+        app_fork_bp = "fork-ce1-bypass"
+        app_3001_bp = tid_bypass
+        self.fork_gw.add_session(
+            app_fork_bp,
+            provider_id=tid_bypass,
+            model="gpt-6.3-astra",
+            effort="high",
+            permission_mode="bypassPermissions",
+            source="session",
+        )
+        self.official_gw.add_session(
+            app_3001_bp,
+            provider_id=tid_bypass,
+            model=None,
+            effort=None,
+            permission_mode=None,
+            source="provider",
+        )
+        self.fork_client._next_discovery = 0
+        self.official_client._next_discovery = 0
+        _write_rollout(
+            self.codex_home,
+            tid_bypass,
+            str(self.project_dir),
+            originator="cloudcli",
+            source="vscode",
+            turns=[
+                {
+                    "turn_id": "turn-ce1-failed",
+                    "started_at": s1_ms / 1000.0 + 0.2,
+                    "finished_at": s1_ms / 1000.0 + 1.5,
+                    "permission_mode": "bypassPermissions",
+                    "five_hour_pct": 100.0,
+                    "weekly_pct": 51.0,
+                    "resets_at": int(self.now + 18000),
+                    "weekly_resets_at": int(self.now + 360000),
+                    "status": "failed",
+                }
+            ],
+        )
+        self.fork_gw.running[app_fork_bp] = {
+            "sessionId": app_fork_bp,
+            "provider": "codex",
+            "startedAt": s1_ms,
+            "lastSeq": 1,
+            "runId": "run-ce1",
+        }
+        self.fork_gw.replay_after_by_session[app_fork_bp] = 0
+        self.fork_gw.ws_frames_by_session[app_fork_bp] = [
+            {
+                "sessionId": app_fork_bp,
+                "seq": 1,
+                "kind": "complete",
+                "provider": "codex",
+                "aborted": False,
+                "success": False,
+                "exitCode": 1,
+                "actualSessionId": app_fork_bp,
+                "streamEpoch": self.fork_gw.stream_epoch,
+            }
+        ]
+        p_ce1 = self.fork_client.poll(self.fork_store.read()["cursors"])
+        self.fork_gw.running.clear()
+        sched_3102.record_observations(rec_3102.enrich(p_ce1))
+
+        ce1_task = next(t for t in self.fork_store.read()["tasks"].values() if t["session"]["app_id"] == app_fork_bp)
+        self.assertEqual(ce1_task["status"], "waiting_quota")
+        # State 4 explicitly persisted: unverified baseline (never None / match!).
+        self.assertEqual(ce1_task["peer_baseline"]["state"], antigravity.PEER_STATE_UNVERIFIED)
+        self.assertTrue(ce1_task["peer_baseline"]["unverified"])
+
+        # Simulate sidecar restart with same fault factory, archive mirror on 3001, and recover both windows!
+        self.official_gw.sessions[app_3001_bp]["archived"] = True
+        self.now += 25220
+        self.windows = (
+            QuotaWindow("codex", "primary", "five_hour", 300, 0.0, resets_at=self.now + 18000),
+            QuotaWindow("codex", "secondary", "weekly", 10080, 12.0, resets_at=self.now + 604800),
+        )
+        (_rec_3001, _sched_3001), (rec_3102, sched_3102) = self._make_pair(
+            peer_official_client_factory=peer_factory,
+        )
+        sched_3102.tick(quota_changed="codex")
+        self.assertIsNone(
+            sched_3102.dispatch_next(
+                lambda _: True,
+                lambda s, c: self.fork_client.send_resume(s, c, verify_turn=rec_3102.verify_turn),
+            )
+        )
+        self.assertEqual(self.fork_gw.received_sends, [])
+        self.assertEqual(self.official_gw.received_sends, [])
+        ce1_after = next(t for t in self.fork_store.read()["tasks"].values() if t["session"]["app_id"] == app_fork_bp)
+        self.assertEqual(ce1_after["status"], "waiting_quota")
+        self.assertEqual(ce1_after["reason"], "peer_session_state_unverified")
+        self.assertIsNone(ce1_after["dispatch"])
+
+        # Check 3-scenario summary does NOT report task as dispatchable while deferred on peer verification!
+        with self.main_store.edit() as ms:
+            ms["discovery"].update(connection="connected", codex_instance_binding="verified")
+        with self.fork_store.edit() as fs:
+            fs["discovery"].update(
+                connection="connected",
+                fork_runtime="verified",
+                fork_version="2.36.0",
+                fork_codex_instance_binding="verified",
+                strict_resume_ready=True,
+                strict_unrestricted_ready=True,
+                structured_quota_ready=True,
+            )
+        scen = antigravity.build_three_scenarios_summary(
+            replace(self.config, antigravity_enabled=True),
+            self.main_store,
+            self.fork_store,
+            now=self.now,
+        )
+        self.assertEqual(scen["fork_codex"]["tasks"]["waiting"], 1)
+        self.assertEqual(scen["fork_codex"]["tasks"]["dispatchable"], 0)
+        self.assertIn("peer_session_state_unverified", scen["fork_codex"]["tasks"]["task_blocking_reasons"])
+
+        # Once 3001 reconnects, archived mirror is discovered and task is immediately revoked (0 sends)!
+        peer_online["enabled"] = True
+        self.now += 120
+        sched_3102.tick(quota_changed="codex")
+        self.assertIsNone(
+            sched_3102.dispatch_next(
+                lambda _: True,
+                lambda s, c: self.fork_client.send_resume(s, c, verify_turn=rec_3102.verify_turn),
+            )
+        )
+        self.assertEqual(self.fork_gw.received_sends, [])
+        ce1_revoked = next(t for t in self.fork_store.read()["tasks"].values() if t["session"]["app_id"] == app_fork_bp)
+        self.assertEqual(ce1_revoked["status"], "superseded")
+        self.assertEqual(ce1_revoked["reason"], "session_state_changed")
+
+        # 2) Counterexample 2: Normal mode (acceptEdits) short-turn recentTerminal replay when peer client missing
+        # from BEFORE queue time -> 0 sends, bounded backoff -> needs_attention after max_checks!
+        peer_online["enabled"] = False
+        self.windows = (
+            QuotaWindow("codex", "primary", "five_hour", 300, 100.0, resets_at=self.now + 600),
+            QuotaWindow("codex", "secondary", "weekly", 10080, 15.0, resets_at=self.now + 604800),
+        )
+        s2_ms = int((self.now + 10) * 1000)
+        self.now = s2_ms / 1000.0 + 1.5
+        tid_norm = _uuid7_for_unix_ms(s2_ms, 102)
+        app_fork_norm = "fork-ce2-normal"
+        self.fork_gw.add_session(
+            app_fork_norm,
+            provider_id=tid_norm,
+            model="gpt-6.3-astra",
+            effort="medium",
+            permission_mode="acceptEdits",
+            source="session",
+        )
+        self.fork_client._next_discovery = 0
+        _write_rollout(
+            self.codex_home,
+            tid_norm,
+            str(self.project_dir),
+            originator="cloudcli",
+            source="vscode",
+            turns=[
+                {
+                    "turn_id": "turn-ce2-failed",
+                    "started_at": s2_ms / 1000.0 + 0.1,
+                    "finished_at": s2_ms / 1000.0 + 0.8,
+                    "permission_mode": "acceptEdits",
+                    "effort": "medium",
+                    "five_hour_pct": 100.0,
+                    "weekly_pct": 15.0,
+                    "resets_at": int(self.now + 600),
+                    "status": "failed",
+                }
+            ],
+        )
+        self.fork_gw.recent_terminal = [
+            {
+                "sessionId": app_fork_norm,
+                "provider": "codex",
+                "startedAt": s2_ms,
+                "completedAt": s2_ms + 800,
+                "lastSeq": 1,
+                "runId": "run-ce2-short",
+            }
+        ]
+        self.fork_gw.replay_after_by_session[app_fork_norm] = 0
+        self.fork_gw.ws_frames_by_session[app_fork_norm] = [
+            {
+                "sessionId": app_fork_norm,
+                "seq": 1,
+                "kind": "complete",
+                "provider": "codex",
+                "aborted": False,
+                "success": False,
+                "exitCode": 1,
+                "actualSessionId": app_fork_norm,
+                "streamEpoch": self.fork_gw.stream_epoch,
+            }
+        ]
+        sched_3102.record_observations(rec_3102.enrich(self.fork_client.poll(self.fork_store.read()["cursors"])))
+        self.fork_gw.recent_terminal.clear()
+
+        self.now += 610
+        self.windows = (
+            QuotaWindow("codex", "primary", "five_hour", 300, 0.0, resets_at=self.now + 18000),
+            QuotaWindow("codex", "secondary", "weekly", 10080, 15.0, resets_at=self.now + 604800),
+        )
+        for check_idx in range(self.config.max_checks):
+            sched_3102.tick(quota_changed="codex")
+            self.assertIsNone(
+                sched_3102.dispatch_next(
+                    lambda _: True,
+                    lambda s, c: self.fork_client.send_resume(s, c, verify_turn=rec_3102.verify_turn),
+                )
+            )
+            t_cur = next(t for t in self.fork_store.read()["tasks"].values() if t["session"]["app_id"] == app_fork_norm)
+            if check_idx < self.config.max_checks - 1:
+                self.assertEqual(t_cur["status"], "waiting_quota")
+                self.assertEqual(t_cur["reason"], "peer_session_state_unverified")
+                self.now = t_cur["next_check_at"] + 1
+            else:
+                self.assertEqual(t_cur["status"], "needs_attention")
+                self.assertEqual(t_cur["failure_stage"], "resume_failed")
+                self.assertEqual(t_cur["reason"], "peer_session_state_unverified")
+        self.assertEqual(self.fork_gw.received_sends, [])
+
+    def test_bidirectional_3001_and_3102_peer_reconnection_legacy_queue_single_entry_and_permissions(self):
+        from cloudcli_autoresume.cloudcli import _RESUME_PERMISSIONS
+
+        # Verify Codex permission modes strictly cover default, acceptEdits, bypassPermissions (never plan!).
+        self.assertEqual(set(_RESUME_PERMISSIONS.keys()), {"default", "acceptEdits", "bypassPermissions"})
+        self.assertNotIn("plan", _RESUME_PERMISSIONS)
+
+        fork_peer_online = {"enabled": False}
+        fork_factory = lambda: self.fork_client if fork_peer_online["enabled"] else None
+        (rec_3001, sched_3001), (rec_3102, sched_3102) = self._make_pair(
+            peer_fork_client_factory=fork_factory,
+        )
+        b_3001 = self.official_client.poll({})
+        b_3102 = self.fork_client.poll({})
+        sched_3001.record_observations(b_3001)
+        sched_3102.record_observations(b_3102)
+        base_ms = max(b_3001.cursors["baseline_ms"], b_3102.cursors["baseline_ms"])
+
+        def queue_3001_task(idx: int, *, perm: str = "bypassPermissions", origin=("codex_sdk_ts", "exec")):
+            self.windows = (
+                QuotaWindow("codex", "primary", "five_hour", 300, 100.0, resets_at=self.now + 600),
+                QuotaWindow("codex", "secondary", "weekly", 10080, 20.0, resets_at=self.now + 300000),
+            )
+            s_ms = int((max(self.now, base_ms / 1000.0) + 10) * 1000)
+            self.now = s_ms / 1000.0 + 2.0
+            tid = _uuid7_for_unix_ms(s_ms, 200 + idx)
+            app_id = f"official-bidir-{idx}"
+            self.official_gw.add_session(
+                app_id,
+                provider_id=tid,
+                model="gpt-6.3-astra",
+                effort="high",
+                permission_mode=perm,
+                source="session",
+            )
+            self.official_client._next_discovery = 0
+            failed = {
+                "turn_id": f"turn-3001-bidir-{idx}",
+                "started_at": s_ms / 1000.0 + 0.1,
+                "finished_at": s_ms / 1000.0 + 1.0,
+                "permission_mode": perm,
+                "resets_at": int(self.now + 600),
+                "status": "failed",
+            }
+            _write_rollout(
+                self.codex_home,
+                tid,
+                str(self.project_dir),
+                originator=origin[0],
+                source=origin[1],
+                turns=[failed],
+            )
+            self.official_gw.running[app_id] = {
+                "sessionId": app_id,
+                "provider": "codex",
+                "startedAt": s_ms,
+                "lastSeq": 1,
+            }
+            self.official_gw.ws_frames_by_session[app_id] = [
+                {
+                    "sessionId": app_id,
+                    "seq": 1,
+                    "kind": "complete",
+                    "provider": "codex",
+                    "aborted": False,
+                    "success": False,
+                    "exitCode": 1,
+                    "actualSessionId": app_id,
+                }
+            ]
+            p_off = self.official_client.poll(self.main_store.read()["cursors"])
+            self.official_gw.running.clear()
+            sched_3001.record_observations(rec_3001.enrich(p_off))
+            return tid, app_id, failed
+
+        # Case A (3001 -> 3102): Peer offline before queue; while offline, 3102 mirror gets explicit permission_mode
+        # EQUAL to original ("bypassPermissions"). Because baseline was unverified before outage, reconnecting MUST
+        # NOT mask potential peer edits -> transitions to needs_attention ("peer_baseline_unrecoverable"), 0 sends!
+        tid_a, app_a, _ = queue_3001_task(1, perm="bypassPermissions")
+        self.fork_gw.add_session(
+            "fork-mirror-a",
+            provider_id=tid_a,
+            model="gpt-6.3-astra",
+            effort="high",
+            permission_mode="bypassPermissions",
+            source="session",
+        )
+        self.fork_client._next_discovery = 0
+        self.now += 610
+        self.windows = (
+            QuotaWindow("codex", "primary", "five_hour", 300, 0.0, resets_at=self.now + 18000),
+            QuotaWindow("codex", "secondary", "weekly", 10080, 20.0, resets_at=self.now + 300000),
+        )
+        # Still offline after restart -> 0 sends, waiting_quota / peer_session_state_unverified
+        (rec_3001, sched_3001), (rec_3102, sched_3102) = self._make_pair(
+            peer_fork_client_factory=fork_factory,
+        )
+        sched_3001.tick(quota_changed="codex")
+        self.assertIsNone(
+            sched_3001.dispatch_next(
+                lambda _: True,
+                lambda s, c: self.official_client.send_resume(s, c, verify_turn=rec_3001.verify_turn),
+            )
+        )
+        t_a = next(t for t in self.main_store.read()["tasks"].values() if t["session"]["app_id"] == app_a)
+        self.assertEqual(t_a["status"], "waiting_quota")
+        self.assertEqual(t_a["reason"], "peer_session_state_unverified")
+        self.assertEqual(self.official_gw.received_sends, [])
+
+        # Reconnect 3102 -> unrecoverable non-null peer settings -> needs_attention, 0 sends!
+        fork_peer_online["enabled"] = True
+        self.now += 120
+        sched_3001.tick(quota_changed="codex")
+        t_a_after = next(t for t in self.main_store.read()["tasks"].values() if t["session"]["app_id"] == app_a)
+        self.assertEqual(t_a_after["status"], "needs_attention")
+        self.assertEqual(t_a_after["reason"], "peer_baseline_unrecoverable")
+        self.assertEqual(self.official_gw.received_sends, [])
+
+        # Case B (3001 -> 3102): Thread originally created on 3102 ("cloudcli", "vscode"), continued on 3001 while
+        # 3102 was offline, and 3102 deleted its session row (peer is None, created_on_peer=True) -> superseded!
+        fork_peer_online["enabled"] = False
+        tid_b, app_b, _ = queue_3001_task(2, perm="acceptEdits", origin=("cloudcli", "vscode"))
+        self.now += 610
+        self.windows = (
+            QuotaWindow("codex", "primary", "five_hour", 300, 0.0, resets_at=self.now + 18000),
+            QuotaWindow("codex", "secondary", "weekly", 10080, 20.0, resets_at=self.now + 300000),
+        )
+        fork_peer_online["enabled"] = True
+        sched_3001.tick(quota_changed="codex")
+        t_b = next(t for t in self.main_store.read()["tasks"].values() if t["session"]["app_id"] == app_b)
+        self.assertEqual(t_b["status"], "superseded")
+        self.assertEqual(self.official_gw.received_sends, [])
+
+        # Case C (3001 -> 3102): Thread created on 3001 ("default" permission mode!), 3102 offline before queue,
+        # then 3102 reconnects with untouched passive mirror (None/None/None) -> safely reconstructs baseline,
+        # dispatches 1 send with permissionMode="default", and confirms resumed!
+        fork_peer_online["enabled"] = False
+        tid_c, app_c, failed_c = queue_3001_task(3, perm="default", origin=("codex_sdk_ts", "exec"))
+        # Rewrite rollout for "default" permission mode (approval_policy="on-request", workspace-write)
+        _write_rollout(
+            self.codex_home,
+            tid_c,
+            str(self.project_dir),
+            originator="codex_sdk_ts",
+            source="exec",
+            turns=[failed_c],
+        )
+        rollout_c = next(self.codex_home.rglob(f"*{tid_c}.jsonl"))
+        rollout_c.write_text(
+            rollout_c.read_text(encoding="utf-8").replace('"approval_policy": "never"', '"approval_policy": "on-request"'),
+            encoding="utf-8",
+        )
+        # Re-record with exact "default" permission mode
+        with self.main_store.edit() as st:
+            st["tasks"].clear()
+        self.official_gw.running[app_c] = {"sessionId": app_c, "provider": "codex", "startedAt": int(failed_c["started_at"] * 1000), "lastSeq": 1}
+        p_c = self.official_client.poll({"version": 1, "origin": self.official_gw.base_url, "user_id": 1, "baseline_ms": int(failed_c["started_at"] * 1000) - 500, "runs": {}, "terminal_runs": {}})
+        self.official_gw.running.clear()
+        sched_3001.record_observations(rec_3001.enrich(p_c))
+
+        self.fork_gw.add_session(
+            tid_c,
+            provider_id=tid_c,
+            model=None,
+            effort=None,
+            permission_mode=None,
+            source="provider",
+        )
+        self.fork_client._next_discovery = 0
+        self.now += 610
+        self.windows = (
+            QuotaWindow("codex", "primary", "five_hour", 300, 0.0, resets_at=self.now + 18000),
+            QuotaWindow("codex", "secondary", "weekly", 10080, 20.0, resets_at=self.now + 300000),
+        )
+        fork_peer_online["enabled"] = True
+        sched_3001.tick(quota_changed="codex")
+        t_c_ready = next(t for t in self.main_store.read()["tasks"].values() if t["session"]["app_id"] == app_c)
+        self.assertEqual(t_c_ready["status"], "ready")
+        self.assertEqual(t_c_ready["peer_baseline"]["state"], antigravity.PEER_STATE_PRESENT)
+        self.assertTrue(t_c_ready["peer_baseline"]["synced"])
+
+        def on_3001_default_send(msg, _seq):
+            _write_rollout(
+                self.codex_home,
+                tid_c,
+                str(self.project_dir),
+                originator="codex_sdk_ts",
+                source="exec",
+                turns=[
+                    failed_c,
+                    {
+                        "turn_id": "turn-3001-default-resumed",
+                        "started_at": self.now + 0.1,
+                        "finished_at": self.now + 0.5,
+                        "permission_mode": "default",
+                        "model": msg["options"]["model"],
+                        "effort": msg["options"]["effort"],
+                        "user_message": msg["content"],
+                        "work_started": True,
+                        "five_hour_pct": 1.0,
+                        "weekly_pct": 20.0,
+                        "status": "completed",
+                    },
+                ],
+            )
+            rollout_c.write_text(
+                rollout_c.read_text(encoding="utf-8").replace('"approval_policy": "never"', '"approval_policy": "on-request"'),
+                encoding="utf-8",
+            )
+
+        self.official_gw.on_chat_send = on_3001_default_send
+        self.assertIsNotNone(
+            sched_3001.dispatch_next(
+                lambda _: True,
+                lambda s, c: self.official_client.send_resume(s, c, verify_turn=rec_3001.verify_turn),
+            )
+        )
+        self.assertEqual(len(self.official_gw.received_sends), 1)
+        self.assertEqual(self.official_gw.received_sends[0]["options"]["permissionMode"], "default")
+        self.now += 1.0
+        sched_3001.confirm_dispatches(rec_3001.confirm)
+        t_c_done = next(t for t in self.main_store.read()["tasks"].values() if t["session"]["app_id"] == app_c)
+        self.assertEqual(t_c_done["status"], "resumed")
+
+        # Case D: Legacy queued task missing peer_baseline (None) in persisted state even if status=="ready":
+        # while peer unreachable -> demotes to waiting_quota / peer_session_state_unverified (0 sends);
+        # when peer reconnects and mirror is archived -> closes as superseded (0 sends).
+        fork_peer_online["enabled"] = False
+        tid_leg, app_leg, _ = queue_3001_task(4, perm="bypassPermissions")
+        self.fork_gw.add_session(tid_leg, provider_id=tid_leg, archived=True)
+        self.fork_client._next_discovery = 0
+        self.now += 610
+        with self.main_store.edit() as st:
+            leg_task = next(t for t in st["tasks"].values() if t["session"]["app_id"] == app_leg)
+            leg_task.pop("peer_baseline", None)
+            leg_task["status"] = "ready"
+            leg_task["next_check_at"] = self.now + 60
+        self.assertIsNone(
+            sched_3001.dispatch_next(
+                lambda _: True,
+                lambda s, c: self.official_client.send_resume(s, c, verify_turn=rec_3001.verify_turn),
+            )
+        )
+        self.assertEqual(len(self.official_gw.received_sends), 1)  # Still only Case C's 1 send!
+        leg_after_offline = next(t for t in self.main_store.read()["tasks"].values() if t["session"]["app_id"] == app_leg)
+        self.assertEqual(leg_after_offline["status"], "waiting_quota")
+        self.assertEqual(leg_after_offline["reason"], "peer_session_state_unverified")
+
+        fork_peer_online["enabled"] = True
+        self.now += 120
+        sched_3001.tick(quota_changed="codex")
+        leg_after_reconnect = next(t for t in self.main_store.read()["tasks"].values() if t["session"]["app_id"] == app_leg)
+        self.assertEqual(leg_after_reconnect["status"], "superseded")
+        self.assertEqual(len(self.official_gw.received_sends), 1)
+
+        # Case E: Explicit single-entry deployment (enable_peer_coordination=False) works without peer client!
+        (rec_3001, sched_3001), _ = self._make_pair(
+            peer_fork_client_factory=lambda: None,
+            enable_peer_coordination=False,
+        )
+        tid_s, app_s, failed_s = queue_3001_task(5, perm="bypassPermissions")
+        t_s_queued = next(t for t in self.main_store.read()["tasks"].values() if t["session"]["app_id"] == app_s)
+        self.assertNotIn("peer_baseline", t_s_queued)
+        self.now += 610
+        self.windows = (
+            QuotaWindow("codex", "primary", "five_hour", 300, 0.0, resets_at=self.now + 18000),
+            QuotaWindow("codex", "secondary", "weekly", 10080, 20.0, resets_at=self.now + 300000),
+        )
+        sched_3001.tick(quota_changed="codex")
+
+        def on_single_send(msg, _seq):
+            _write_rollout(
+                self.codex_home,
+                tid_s,
+                str(self.project_dir),
+                originator="codex_sdk_ts",
+                source="exec",
+                turns=[
+                    failed_s,
+                    {
+                        "turn_id": "turn-single-resumed",
+                        "started_at": self.now + 0.1,
+                        "finished_at": self.now + 0.5,
+                        "permission_mode": msg["options"]["permissionMode"],
+                        "model": msg["options"]["model"],
+                        "effort": msg["options"]["effort"],
+                        "user_message": msg["content"],
+                        "work_started": True,
+                        "five_hour_pct": 1.0,
+                        "weekly_pct": 20.0,
+                        "status": "completed",
+                    },
+                ],
+            )
+
+        self.official_gw.on_chat_send = on_single_send
+        self.assertIsNotNone(
+            sched_3001.dispatch_next(
+                lambda _: True,
+                lambda s, c: self.official_client.send_resume(s, c, verify_turn=rec_3001.verify_turn),
+            )
+        )
+        self.assertEqual(len(self.official_gw.received_sends), 2)
+        self.now += 1.0
+        sched_3001.confirm_dispatches(rec_3001.confirm)
+        t_s_done = next(t for t in self.main_store.read()["tasks"].values() if t["session"]["app_id"] == app_s)
+        self.assertEqual(t_s_done["status"], "resumed")
+
+    def test_observe_fork_dual_entry_missing_official_credential_blocks_until_reconnected_and_token_hardening(self):
+        from tests.test_antigravity import quota_frame
+        import os
+        import time as _real_time
+
+        self.now = _real_time.time()
+        token_file = self.root / "fork-dual.jwt"
+        token_file.touch(mode=0o600)
+        token_file.write_text(_TOKEN_3102 + "\n", encoding="utf-8")
+
+        # Verify token file permission hardening (chmod 0644 invalidates even without mtime/inode change!)
+        symlink_token = self.root / "fork-symlink.jwt"
+        symlink_token.symlink_to(token_file)
+        with patch.object(antigravity, "ANTIGRAVITY_TOKEN_FILE", symlink_token):
+            from cloudcli_autoresume.config import ConfigError
+            with self.assertRaises(ConfigError):
+                antigravity.fork_client(self.config, authenticated=True)
+        os.chmod(token_file, 0o644)
+        with patch.object(antigravity, "ANTIGRAVITY_TOKEN_FILE", token_file):
+            with self.assertRaises(ConfigError):
+                antigravity.fork_client(self.config, authenticated=True)
+        os.chmod(token_file, 0o600)
+
+        agy_quota = quota_frame(self.now, five_hour=0.8, weekly=0.9)
+        facts_v236 = {
+            "status": "verified",
+            "identity": ["known-v236-dual"],
+            "process": ["boot", 220, 12],
+            "fork_version": "2.36.0",
+            "agy_version": "1.6.1",
+            "fork_generation": [1, 2],
+            "agy_generation": [3],
+            "strict_resume": True,
+            "strict_unrestricted_resume": True,
+            "structured_quota": True,
+            "structured_quota_version": 2,
+        }
+        ready_fork_binding = _FakeBinding(self.scope)
+        ready_fork_binding.check_instance = Mock(return_value=("verified", self.now))
+        ready_fork_binding.instance_scope = Mock(return_value=self.scope)
+        ready_fork_binding.same_verified_account = Mock(return_value=True)
+        ready_fork_binding.path = self.root / "fork-codex-binding-dual.json"
+        ready_fork_binding.path.write_text("{}", encoding="utf-8")
+
+        prod_binding = Mock()
+        prod_binding.instance_status.return_value = "verified"
+
+        cfg_dual = replace(
+            self.config,
+            cloudcli_url=self.official_gw.base_url,
+            antigravity_enabled=True,
+            codex_auth_file=str(self.auth_file),
+            codex_binding_file=str(self.root / "codex-binding-dual.json"),
+            antigravity_interruption_policy="structured_auto",
+            wechat_enabled=False,
+        )
+
+        def make_fork_client(_cfg, authenticated=False):
+            c = self.fork_gw.make_client()
+            if not authenticated:
+                c._user_headers = {}
+                c._user_token = None
+            else:
+                orig_get = c._get
+                c._get = lambda path, **kw: (
+                    agy_quota if path.startswith("/api/providers/quota?provider=antigravity") else orig_get(path, **kw)
+                )
+            return c
+
+        codex_adapter = CodexAdapter(probe=self._quota_probe, clock=lambda: self.now)
+        official_cred = {"value": (None, None)}
+
+        with (
+            patch.object(antigravity, "ANTIGRAVITY_TOKEN_FILE", token_file),
+            patch.object(antigravity, "fork_client", side_effect=make_fork_client),
+            patch.object(antigravity.ForkRuntime, "inspect", return_value=facts_v236),
+            patch.object(antigravity.ForkRuntime, "is_orchestrated_worker", return_value=False),
+            patch.object(antigravity, "build_official_codex_binding", return_value=prod_binding),
+            patch.object(antigravity, "build_fork_codex_binding", return_value=ready_fork_binding),
+            patch.object(antigravity, "build_codex_adapter", return_value=codex_adapter),
+            patch.object(antigravity, "user_credential", side_effect=lambda: official_cred["value"]),
+        ):
+            antigravity.observe_fork(cfg_dual, self.fork_store, True, "auto")
+            base_ms = self.fork_store.read()["cursors"]["baseline_ms"]
+
+            s_ms = base_ms + 1000
+            self.now = s_ms / 1000.0 + 1.5
+            tid = _uuid7_for_unix_ms(s_ms, 199)
+            app_fork = "fork-dual-session"
+            self.fork_gw.add_session(
+                app_fork,
+                provider_id=tid,
+                model="gpt-6.3-astra",
+                effort="high",
+                permission_mode="bypassPermissions",
+                source="session",
+            )
+            failed_turn = {
+                "turn_id": "turn-dual-1",
+                "started_at": s_ms / 1000.0 + 0.1,
+                "finished_at": s_ms / 1000.0 + 0.9,
+                "permission_mode": "bypassPermissions",
+                "resets_at": int(self.now + 3600),
+                "status": "failed",
+            }
+            _write_rollout(
+                self.codex_home,
+                tid,
+                str(self.project_dir),
+                originator="cloudcli",
+                source="vscode",
+                turns=[failed_turn],
+            )
+            self.fork_gw.recent_terminal = [
+                {
+                    "sessionId": app_fork,
+                    "provider": "codex",
+                    "startedAt": s_ms,
+                    "completedAt": s_ms + 900,
+                    "lastSeq": 1,
+                    "runId": "run-dual-1",
+                }
+            ]
+            self.fork_gw.replay_after_by_session[app_fork] = 0
+            self.fork_gw.ws_frames_by_session[app_fork] = [
+                {
+                    "sessionId": app_fork,
+                    "seq": 1,
+                    "kind": "complete",
+                    "provider": "codex",
+                    "aborted": False,
+                    "success": False,
+                    "exitCode": 1,
+                    "actualSessionId": app_fork,
+                    "streamEpoch": self.fork_gw.stream_epoch,
+                }
+            ]
+            with patch("cloudcli_autoresume.antigravity.time.time", side_effect=lambda: self.now):
+                antigravity.observe_fork(cfg_dual, self.fork_store, True, "auto")
+            self.fork_gw.recent_terminal.clear()
+
+            # Quota recovers while official 3001 credential is STILL missing -> MUST NOT dispatch (0 sends)!
+            self.now += 3610
+            agy_quota = quota_frame(self.now, five_hour=0.8, weekly=0.9)
+            self.windows = (
+                QuotaWindow("codex", "primary", "five_hour", 300, 0.0, resets_at=self.now + 18000),
+                QuotaWindow("codex", "secondary", "weekly", 10080, 51.0, resets_at=self.now + 300000),
+            )
+            with patch("cloudcli_autoresume.antigravity.time.time", side_effect=lambda: self.now):
+                antigravity.observe_fork(cfg_dual, self.fork_store, True, "auto")
+            self.assertEqual(self.fork_gw.received_sends, [])
+            deferred = list(self.fork_store.read()["tasks"].values())[0]
+            self.assertEqual(deferred["status"], "waiting_quota")
+            self.assertEqual(deferred["reason"], "peer_session_state_unverified")
+
+            # Once official 3001 credential is restored and 3001 confirms no mirror exists -> dispatches 1 send & resumes!
+            official_cred["value"] = (_TOKEN_3001, None)
+            self.now = deferred["next_check_at"] + 1
+            agy_quota = quota_frame(self.now, five_hour=0.8, weekly=0.9)
+
+            def on_dual_send(msg, _seq):
+                _write_rollout(
+                    self.codex_home,
+                    tid,
+                    str(self.project_dir),
+                    originator="cloudcli",
+                    source="vscode",
+                    turns=[
+                        failed_turn,
+                        {
+                            "turn_id": "turn-dual-2",
+                            "started_at": self.now + 0.1,
+                            "finished_at": self.now + 0.5,
+                            "permission_mode": msg["options"]["permissionMode"],
+                            "model": msg["options"]["model"],
+                            "effort": msg["options"]["effort"],
+                            "user_message": msg["content"],
+                            "work_started": True,
+                            "five_hour_pct": 1.0,
+                            "weekly_pct": 51.0,
+                            "status": "completed",
+                        },
+                    ],
+                )
+
+            self.fork_gw.on_chat_send = on_dual_send
+            with patch("cloudcli_autoresume.antigravity.time.time", side_effect=lambda: self.now):
+                antigravity.observe_fork(cfg_dual, self.fork_store, True, "auto")
+            self.assertEqual(len(self.fork_gw.received_sends), 1)
+            self.now += 1.0
+            agy_quota = quota_frame(self.now, five_hour=0.8, weekly=0.9)
+            with patch("cloudcli_autoresume.antigravity.time.time", side_effect=lambda: self.now):
+                antigravity.observe_fork(cfg_dual, self.fork_store, True, "auto")
+            resumed_task = list(self.fork_store.read()["tasks"].values())[0]
+            self.assertEqual(resumed_task["status"], "resumed")
+            self.assertEqual(resumed_task["peer_baseline"]["state"], antigravity.PEER_STATE_ABSENT)
+
+    def test_post_review_peer_renewal_lstat_diagnostics_and_status_consistency(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        import os
+        from cloudcli_autoresume import auth
+        from cloudcli_autoresume.__main__ import main
+        from cloudcli_autoresume.config import ConfigError
+        from tests.test_antigravity import quota_frame
+
+        # 1. DEFAULT_TOKEN_FILE symlink / hardlink (>1) is rejected by user_credential() via lstat()
+        real_jwt = self.root / "real-official.jwt"
+        real_jwt.touch(mode=0o600)
+        real_jwt.write_text("aaa.bbb.ccc\n", encoding="utf-8")
+        sym_jwt = self.root / "sym-official.jwt"
+        sym_jwt.symlink_to(real_jwt)
+        with patch.object(auth, "DEFAULT_TOKEN_FILE", sym_jwt), patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(ConfigError):
+                auth.user_credential()
+        hard_jwt = self.root / "hard-official.jwt"
+        os.link(real_jwt, hard_jwt)
+        try:
+            with patch.object(auth, "DEFAULT_TOKEN_FILE", real_jwt), patch.dict(os.environ, {}, clear=True):
+                with self.assertRaises(ConfigError):
+                    auth.user_credential()
+        finally:
+            hard_jwt.unlink()
+
+        # 2. In-memory X-Refreshed-Token on peer client (when token_file is None / env var) is NOT rolled back!
+        renewed_jwt = "renewed.bbb.ccc"
+        seen_peer_auth = []
+
+        class RenewingOfficialHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen_peer_auth.append(self.headers.get("Authorization"))
+                body = json.dumps({"user": {"id": 1}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("X-Refreshed-Token", renewed_jwt)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        renew_srv = ThreadingHTTPServer(("127.0.0.1", 0), RenewingOfficialHandler)
+        threading.Thread(target=renew_srv.serve_forever, daemon=True).start()
+        self.addCleanup(renew_srv.server_close)
+        self.addCleanup(renew_srv.shutdown)
+        renew_url = f"http://127.0.0.1:{renew_srv.server_port}"
+
+        token_file = self.root / "fork-review.jwt"
+        token_file.touch(mode=0o600)
+        token_file.write_text(_TOKEN_3102 + "\n", encoding="utf-8")
+        now = antigravity.time.time()
+        agy_quota = quota_frame(now, five_hour=0.8, weekly=0.9)
+        facts_v236 = {
+            "status": "verified",
+            "identity": ["known-v236-rev"],
+            "process": ["boot", 230, 13],
+            "fork_version": "2.36.0",
+            "agy_version": "1.6.1",
+            "fork_generation": [1, 2],
+            "agy_generation": [3],
+            "strict_resume": True,
+            "strict_unrestricted_resume": True,
+            "structured_quota": True,
+            "structured_quota_version": 2,
+        }
+        ready_fork_binding = _FakeBinding(self.scope)
+        ready_fork_binding.check_instance = Mock(return_value=("verified", now))
+        ready_fork_binding.instance_scope = Mock(return_value=self.scope)
+        ready_fork_binding.same_verified_account = Mock(return_value=True)
+        ready_fork_binding.instance_status = Mock(return_value="verified")
+        prod_binding = Mock()
+        prod_binding.instance_status.return_value = "verified"
+
+        # Test explicit single-entry check_fork (antigravity_enabled=False, no main state.json):
+        # MUST still include "scenarios", and single-entry ready task has dispatchable == 1 (no false peer_baseline_unverified)!
+        single_root = self.root / "single_state"
+        single_main = StateStore(single_root)
+        single_fork = antigravity.fork_store(single_main)
+        with single_fork.edit() as fs:
+            fs["discovery"].update(
+                connection="connected",
+                fork_runtime="verified",
+                fork_version="2.36.0",
+                fork_codex_instance_binding="verified",
+                strict_resume_ready=True,
+                strict_unrestricted_ready=True,
+                structured_quota_ready=True,
+            )
+            fs["snapshots"]["codex:unbound"] = {
+                "provider": "codex",
+                "scope": None,
+                "observed_at": now,
+                "status": "available",
+                "windows": [
+                    {"bucket_id": "codex", "window_id": "primary", "kind": "five_hour", "duration_minutes": 300, "used_percent": 5.0, "remaining": None, "resets_at": now + 18000, "applies_to": [], "reached_type": None},
+                    {"bucket_id": "codex", "window_id": "secondary", "kind": "weekly", "duration_minutes": 10080, "used_percent": 15.0, "remaining": None, "resets_at": now + 300000, "applies_to": [], "reached_type": None},
+                ],
+                "source": "probe",
+                "reason": None,
+            }
+            fs["tasks"]["t-single-ready"] = {
+                "task_id": "t-single-ready",
+                "status": "ready",
+                "reason": "quota_and_session_confirmed",
+                "session": {"app_id": "app-s1", "provider": "codex", "permission_mode": "acceptEdits"},
+            }
+        cfg_single = replace(self.config, state_dir=str(single_root), antigravity_enabled=False)
+        auth_client = Mock()
+        auth_client.check.return_value = {"authenticated": True, "running": 0, "agent_status_available": False}
+        auth_client._get.return_value = agy_quota
+        with (
+            patch.object(antigravity, "ANTIGRAVITY_TOKEN_FILE", token_file),
+            patch.object(antigravity, "fork_client", side_effect=lambda _c, authenticated=False: auth_client if authenticated else Mock()),
+            patch.object(antigravity.ForkRuntime, "inspect", return_value=facts_v236),
+            patch.object(antigravity, "build_official_codex_binding", return_value=prod_binding),
+            patch.object(antigravity, "build_fork_codex_binding", return_value=ready_fork_binding),
+        ):
+            chk_single = antigravity.check_fork(cfg_single, single_fork, query_quota=False)
+        self.assertIn("scenarios", chk_single)
+        self.assertEqual(chk_single["providers"]["codex"]["dispatchable_tasks"], 1)
+        self.assertEqual(chk_single["providers"]["codex"]["task_blocking_reasons"], [])
+        self.assertEqual(chk_single["scenarios"]["fork_codex"]["tasks"]["dispatchable"], 1)
+        self.assertEqual(chk_single["scenarios"]["fork_codex"]["peer_coordination"], "disabled")
+
+        # 3. Dual-entry (antigravity_enabled=True) where main_store discovery is empty {} (peer never connected):
+        # ready task MUST report dispatchable == 0 and surface peer_session_state_unverified in both check & status text!
+        cfg_dual_empty = replace(self.config, state_dir=str(single_root), antigravity_enabled=True)
+        with single_fork.edit() as fs:
+            fs["tasks"]["t-single-ready"]["peer_baseline"] = {
+                "state": antigravity.PEER_STATE_ABSENT,
+                "synced": False,
+                "app_id": None,
+                "model": None,
+                "effort": None,
+                "permission_mode": None,
+                "archived": False,
+            }
+        with (
+            patch.object(antigravity, "ANTIGRAVITY_TOKEN_FILE", token_file),
+            patch.object(antigravity, "fork_client", side_effect=lambda _c, authenticated=False: auth_client if authenticated else Mock()),
+            patch.object(antigravity.ForkRuntime, "inspect", return_value=facts_v236),
+            patch.object(antigravity, "build_official_codex_binding", return_value=prod_binding),
+            patch.object(antigravity, "build_fork_codex_binding", return_value=ready_fork_binding),
+        ):
+            chk_dual = antigravity.check_fork(cfg_dual_empty, single_fork, query_quota=False)
+        self.assertEqual(chk_dual["providers"]["codex"]["dispatchable_tasks"], 0)
+        self.assertIn("peer_session_state_unverified", chk_dual["providers"]["codex"]["task_blocking_reasons"])
+        self.assertEqual(chk_dual["scenarios"]["fork_codex"]["tasks"]["dispatchable"], 0)
+        self.assertIn("peer_session_state_unverified", chk_dual["scenarios"]["fork_codex"]["tasks"]["task_blocking_reasons"])
+
+        cfg_file = self.root / "status-cfg.json"
+        cfg_file.write_text(
+            json.dumps({"state_dir": str(single_root), "antigravity_enabled": True}),
+            encoding="utf-8",
+        )
+        status_buf = StringIO()
+        with (
+            patch.object(antigravity, "ANTIGRAVITY_TOKEN_FILE", token_file),
+            patch.object(antigravity, "build_official_codex_binding", return_value=prod_binding),
+            patch.object(antigravity, "build_fork_codex_binding", return_value=ready_fork_binding),
+            redirect_stdout(status_buf),
+        ):
+            self.assertEqual(main(["--config", str(cfg_file), "status", "--instance", "antigravity"]), 0)
+        status_text = status_buf.getvalue()
+        self.assertIn("任务暂缓 peer_session_state_unverified", status_text)
+        self.assertIn("[codex] 自动续跑 就绪", status_text)
+        self.assertNotIn("可派发 1", status_text)
+
+        # 4. Verify observe_fork peer client retains in-memory X-Refreshed-Token across calls when token_file is None!
+        cfg_renew = replace(
+            self.config,
+            state_dir=str(single_root),
+            cloudcli_url=renew_url,
+            antigravity_enabled=True,
+            codex_auth_file=str(self.auth_file),
+            codex_binding_file=str(self.root / "codex-binding-rev.json"),
+            wechat_enabled=False,
+        )
+        captured_clients = []
+        orig_cap = antigravity.capture_peer_codex_baseline
+
+        def spy_capture(get_peer, sess):
+            c1 = get_peer()
+            c1._get("/api/auth/user")
+            c2 = get_peer()
+            c2._get("/api/auth/user")
+            captured_clients.append((c1, c2))
+            return orig_cap(lambda: None, sess)
+
+        def make_f_client(_cfg, authenticated=False):
+            c = self.fork_gw.make_client()
+            if not authenticated:
+                c._user_headers = {}
+                c._user_token = None
+            else:
+                orig_g = c._get
+                c._get = lambda path, **kw: (
+                    agy_quota if path.startswith("/api/providers/quota?provider=antigravity") else orig_g(path, **kw)
+                )
+            return c
+
+        with single_fork.edit() as fs:
+            fs["tasks"].clear()
+            fs["cursors"] = {}
+        self.now = now
+        with (
+            patch.object(antigravity, "ANTIGRAVITY_TOKEN_FILE", token_file),
+            patch.object(antigravity, "fork_client", side_effect=make_f_client),
+            patch.object(antigravity.ForkRuntime, "inspect", return_value=facts_v236),
+            patch.object(antigravity.ForkRuntime, "is_orchestrated_worker", return_value=False),
+            patch.object(antigravity, "build_official_codex_binding", return_value=prod_binding),
+            patch.object(antigravity, "build_fork_codex_binding", return_value=ready_fork_binding),
+            patch.object(antigravity, "build_codex_adapter", return_value=CodexAdapter(probe=self._quota_probe, clock=lambda: self.now)),
+            patch.object(antigravity, "user_credential", return_value=("initial.bbb.ccc", None)),
+            patch.object(antigravity, "capture_peer_codex_baseline", side_effect=spy_capture),
+        ):
+            antigravity.observe_fork(cfg_renew, single_fork, True, "auto")
+            s_ms = single_fork.read()["cursors"]["baseline_ms"] + 1000
+            self.now = s_ms / 1000.0 + 1.0
+            tid_r = _uuid7_for_unix_ms(s_ms, 240)
+            self.fork_gw.add_session("fork-ren", provider_id=tid_r, model="gpt-6.3-astra", effort="high", permission_mode="acceptEdits", source="session")
+            _write_rollout(self.codex_home, tid_r, str(self.project_dir), originator="cloudcli", source="vscode", turns=[{"turn_id": "tr-1", "started_at": s_ms / 1000.0, "finished_at": s_ms / 1000.0 + 0.5, "permission_mode": "acceptEdits", "resets_at": int(self.now + 3600), "status": "failed"}])
+            self.fork_gw.recent_terminal = [{"sessionId": "fork-ren", "provider": "codex", "startedAt": s_ms, "completedAt": s_ms + 500, "lastSeq": 1, "runId": "run-ren"}]
+            self.fork_gw.replay_after_by_session["fork-ren"] = 0
+            self.fork_gw.ws_frames_by_session["fork-ren"] = [{"sessionId": "fork-ren", "seq": 1, "kind": "complete", "provider": "codex", "aborted": False, "success": False, "exitCode": 1, "actualSessionId": "fork-ren", "streamEpoch": self.fork_gw.stream_epoch}]
+            with patch("cloudcli_autoresume.antigravity.time.time", side_effect=lambda: self.now):
+                antigravity.observe_fork(cfg_renew, single_fork, True, "auto")
+        self.assertEqual(len(captured_clients), 1)
+        self.assertIs(captured_clients[0][0], captured_clients[0][1])
+        self.assertEqual(seen_peer_auth[:2], ["Bearer initial.bbb.ccc", f"Bearer {renewed_jwt}"])
 
 
 if __name__ == "__main__":

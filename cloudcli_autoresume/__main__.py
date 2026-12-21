@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import stat
 import sys
 from threading import Event, Thread
 import time
@@ -26,6 +27,7 @@ from .antigravity import (
     mark_interruption,
     observe_fork,
     reconcile_peer_codex_session,
+    reconcile_peer_codex_session_with_baseline,
 )
 from .auth import ANTIGRAVITY_TOKEN_FILE, interactive_login, save_token, user_credential
 from .cloudcli import CloudCLIClient, CloudCLIError, _RESUME_SERVER_VERSIONS
@@ -151,10 +153,13 @@ def _print_scenarios_text(scenarios: dict) -> None:
             )
         blocking = info.get("blocking_reasons") or ()
         block_suffix = f"  阻塞 {','.join(str(b) for b in blocking)}" if blocking and not info.get("auto_ready") else ""
+        task_blocking = tasks.get("task_blocking_reasons") or ()
+        task_block_suffix = f"  任务暂缓 {','.join(str(b) for b in task_blocking)}" if task_blocking else ""
+        dispatchable = tasks.get("dispatchable", tasks.get("ready", 0))
         print(
             f"  {title}：自动续跑 {ready_text}  无限制模式 {unrestricted_text}  {detail}  "
-            f"等待 {tasks.get('waiting', 0)}  可派发 {tasks.get('ready', 0)}  "
-            f"成功 {tasks.get('resumed', 0)}  失败 {tasks.get('resume_failed', 0)}{block_suffix}"
+            f"等待 {tasks.get('waiting', 0)}  可派发 {dispatchable}  "
+            f"成功 {tasks.get('resumed', 0)}  失败 {tasks.get('resume_failed', 0)}{block_suffix}{task_block_suffix}"
         )
 
 
@@ -196,6 +201,11 @@ def _status(store, config, machine):
             "quota": latest["status"] if latest else "unavailable",
             "quota_reason": latest["reason"] if latest else None,
             "ready": sum(t["status"] == "ready" for t in tasks),
+            "dispatchable": (
+                scenarios["production_codex"]["tasks"]["dispatchable"]
+                if provider == "codex"
+                else 0
+            ),
             "waiting": sum(t["status"] == "waiting_quota" for t in tasks),
             "dispatching": sum(t["status"] in {"dispatching", "accepted"} for t in tasks),
             "resumed": sum(t["status"] == "resumed" for t in tasks),
@@ -223,7 +233,7 @@ def _status(store, config, machine):
         row = summary[item["provider"]]
         binding_display = row["binding_category"] if item["provider"] == "codex" else row["binding"]
         print(f"{item['provider']}  会话 {row['sessions']}  运行 {row['running']}  绑定 {binding_display}  "
-              f"额度 {row['quota']}  已入队等待 {row['waiting']}  额度恢复可派发 {row['ready']}  "
+              f"额度 {row['quota']}  已入队等待 {row['waiting']}  额度恢复可派发 {row['dispatchable']}  "
               f"自动续跑成功 {row['resumed']}  恢复失败 {row['resume_failed']}  "
               f"需人工处理 {row['needs_attention']}  仅观察 {row['observed']}")
     for snapshot in state["snapshots"].values():
@@ -268,20 +278,35 @@ def _observe(config, store, once, mode, *, service_log=False):
     peer_fork_client = None
     peer_fork_token_gen = None
 
+    def _reset_peer_fork_client():
+        nonlocal peer_fork_client, peer_fork_token_gen
+        if peer_fork_client is not None:
+            peer_fork_client.close()
+            peer_fork_client = None
+        peer_fork_token_gen = None
+
     def get_peer_fork_client():
         nonlocal peer_fork_client, peer_fork_token_gen
-        if not config.antigravity_enabled or not ANTIGRAVITY_TOKEN_FILE.exists():
+        if not config.antigravity_enabled:
+            _reset_peer_fork_client()
             return None
         try:
-            info = ANTIGRAVITY_TOKEN_FILE.stat()
-            gen = (info.st_ino, info.st_mtime_ns)
+            info = ANTIGRAVITY_TOKEN_FILE.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                _reset_peer_fork_client()
+                return None
+            gen = (info.st_ino, info.st_mtime_ns, info.st_mode, info.st_uid, info.st_size)
             if peer_fork_client is None or peer_fork_token_gen != gen:
-                if peer_fork_client is not None:
-                    peer_fork_client.close()
-                peer_fork_client = fork_client(config, authenticated=True)
+                _reset_peer_fork_client()
+                candidate = fork_client(config, authenticated=True)
+                if not candidate._user_token:
+                    candidate.close()
+                    return None
+                peer_fork_client = candidate
                 peer_fork_token_gen = gen
             return peer_fork_client
         except (ConfigError, OSError):
+            _reset_peer_fork_client()
             return None
 
     def peer_verified_fork_origins():
@@ -308,7 +333,15 @@ def _observe(config, store, once, mode, *, service_log=False):
         manual_review=eligible if mode in {"resume", "auto"} else None,
         peer_store=peer_fork_store,
         peer_reconcile=(
-            (lambda original, baseline: reconcile_peer_codex_session(get_peer_fork_client, original, baseline))
+            (
+                lambda original, baseline, *, peer_has_history=False: reconcile_peer_codex_session_with_baseline(
+                    get_peer_fork_client,
+                    original,
+                    baseline,
+                    peer_has_history=peer_has_history,
+                    created_on_peer=recovery.created_on_peer(original),
+                )
+            )
             if peer_fork_store is not None
             else None
         ),
@@ -657,10 +690,12 @@ def main(argv=None):
                 fork_provider_summary = {
                     "antigravity": {
                         **_provider_counts("antigravity"),
+                        "dispatchable": scenarios["fork_antigravity"]["tasks"]["dispatchable"],
                         "auto_ready": scenarios["fork_antigravity"]["auto_ready"],
                     },
                     "codex": {
                         **_provider_counts("codex"),
+                        "dispatchable": scenarios["fork_codex"]["tasks"]["dispatchable"],
                         "auto_ready": scenarios["fork_codex"]["auto_ready"],
                         "binding": scenarios["fork_codex"]["instance_binding"],
                         "binding_category": scenarios["fork_codex"]["instance_binding_category"],
@@ -701,7 +736,7 @@ def main(argv=None):
                         prow = fork_provider_summary[pname]
                         ready_tag = "就绪" if prow["auto_ready"] else "未就绪"
                         print(f"  [{pname}] 自动续跑 {ready_tag}  会话 {prow['sessions']}  运行 {prow['running']}  "
-                              f"等待 {prow['waiting']}  可派发 {prow['ready']}  成功 {prow['resumed']}  "
+                              f"等待 {prow['waiting']}  可派发 {prow['dispatchable']}  成功 {prow['resumed']}  "
                               f"失败 {prow['resume_failed']}  需人工 {prow['needs_attention']}  仅观察 {prow['observed']}")
                     verified_str = ",".join(meter_diag["verified_meters"]) or "无"
                     limited_str = ",".join(meter_diag["limited_meters"]) or "无"

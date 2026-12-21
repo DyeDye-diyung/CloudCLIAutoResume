@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 import json
 import math
 import os
+import stat
 
 
 CONFIG_PATH = Path("~/.config/cloudcli-autoresume/config.json").expanduser()
@@ -128,11 +129,18 @@ def credential(name: str, *, default_file: Path | None = None, use_environment=T
     if filename:
         try:
             path = Path(filename).expanduser()
-            info = path.stat()
-            if info.st_uid != os.getuid() or info.st_mode & 0o077 or not path.is_file():
+            info = path.lstat()
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1
+                or info.st_uid != os.getuid()
+                or info.st_mode & 0o077
+            ):
                 raise ConfigError("credential_file_permissions")
             with path.open(encoding="utf-8") as stream:
                 value = stream.read(8193).strip()
+        except ConfigError:
+            raise
         except (OSError, UnicodeError):
             raise ConfigError("credential_file_unreadable") from None
     if value and (len(value) > 8192 or not value.isascii() or any(c.isspace() for c in value)):
