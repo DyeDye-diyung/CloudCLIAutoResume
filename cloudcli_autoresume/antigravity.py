@@ -1444,6 +1444,7 @@ def build_three_scenarios_summary(
     prod_binding_status: str | None = None,
     prod_quota: dict | QuotaSnapshot | None = None,
     prod_authenticated: bool | None = None,
+    prod_connection: str | None = None,
     fork_diag: dict | None = None,
     now: float | None = None,
     strict_freshness: bool = False,
@@ -1479,9 +1480,14 @@ def build_three_scenarios_summary(
         if prod_authenticated is not None
         else main_disc.get("connection") == "connected"
     )
+    raw_prod_conn = prod_connection if prod_connection is not None else main_disc.get("connection")
     prod_blocking = []
     if not p_conn_ok:
-        prod_blocking.append(str(main_disc.get("connection") or "cloudcli_unauthenticated"))
+        prod_blocking.append(
+            str(raw_prod_conn)
+            if (raw_prod_conn and raw_prod_conn != "connected")
+            else "cloudcli_unauthenticated"
+        )
     if p_bstatus != "verified":
         prod_blocking.append(p_bstatus)
     if not p_quota_ok:
@@ -1787,7 +1793,32 @@ def check_fork(config, store, query_quota, session_id=None, *, startup_wait=None
             result["session"] = session_info
         return result
     except (CloudCLIError, ConfigError) as error:
-        return {**result, "cloudcli": {"connection": str(error)}, "auto_ready": False}
+        err_text = str(error)
+        failed = {
+            **result,
+            **_daemon_mode_info(config, store, state, live_ready=False),
+            "cloudcli": {"connection": err_text},
+            "auto_ready": False,
+            "antigravity_auto_ready": False,
+            "codex_auto_ready": False,
+        }
+        providers = failed.get("providers")
+        if isinstance(providers, dict):
+            updated_providers = {}
+            for p_name, p_entry in providers.items():
+                if isinstance(p_entry, dict):
+                    reasons = list(p_entry.get("blocking_reasons") or ())
+                    if err_text not in reasons:
+                        reasons.insert(0, err_text)
+                    updated_providers[p_name] = {**p_entry, "auto_ready": False, "blocking_reasons": reasons}
+                else:
+                    updated_providers[p_name] = p_entry
+            failed["providers"] = updated_providers
+        if peer_store is not None:
+            failed["scenarios"] = build_three_scenarios_summary(
+                config, peer_store, store, fork_diag=failed, now=time.time(),
+            )
+        return failed
     finally:
         public.close()
         if client:

@@ -536,6 +536,8 @@ def _check(config, store, query_quota, auto_ready=False, *, startup_wait=None):
             {"status": "unknown", "reason": "codex_scope_unverified"} if (auto_ready and not valid and live_snap is not None) else None
         ),
         prod_authenticated=cloud.get("authenticated") is True,
+        prod_connection=cloud.get("connection"),
+        now=time.time(),
         strict_freshness=bool(query_quota or auto_ready),
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
