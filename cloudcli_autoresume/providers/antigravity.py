@@ -109,6 +109,23 @@ class ForkRuntime:
         self._agy_generation = None
         self._agy_version = None
 
+    def is_orchestrated_worker(self, app_id: str) -> bool:
+        """Return True when app_id belongs to an orchestrated execution worker task."""
+        if not isinstance(app_id, str) or not app_id:
+            return False
+        database = self.root / "state/auth.db"
+        try:
+            if not database.is_file() or database.is_symlink():
+                return False
+            with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=2.0)) as conn:
+                row = conn.execute(
+                    "SELECT 1 FROM execution_tasks WHERE worker_session_id = ? LIMIT 1",
+                    (app_id,),
+                ).fetchone()
+                return row is not None
+        except (OSError, sqlite3.Error, ValueError):
+            return False
+
     def inspect(self, public_client, *, startup_wait=0.0, sleep=time.sleep, clock=time.monotonic):
         """Compare the marker, installation and actual process independently."""
         app, state = self.root / "app", self.root / "state"

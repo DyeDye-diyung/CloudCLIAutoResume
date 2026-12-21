@@ -18,6 +18,7 @@ from cloudcli_autoresume.config import Config
 from cloudcli_autoresume.providers.base import Session
 from cloudcli_autoresume.providers.binding import (
     CodexBinding,
+    ForkCodexBinding,
     _capture,
     _argv_matches,
     _file_version,
@@ -509,3 +510,115 @@ class CodexBindingTest(unittest.TestCase):
             webhook.assert_called_once()
             self.assertIn("Codex 计量绑定失效", webhook.call_args.args[1])
             self.assertIn("环境覆盖（runtime_environment_override）", webhook.call_args.args[1])
+
+    def test_fork_codex_binding_verifies_independently_and_blocks_historical_or_untrusted_reuse(self):
+        self.instance_binding()
+        fork_root = self.directory / "fork-service"
+        app_dir = fork_root / "app"
+        codex_dir = app_dir / "dist-server/server/modules/providers/list/codex"
+        entry_dir = app_dir / "dist-server/server"
+        state_dir = fork_root / "state"
+        codex_dir.mkdir(parents=True)
+        state_dir.mkdir(parents=True)
+        (entry_dir / "index.js").write_text("// fork entry\n")
+        (app_dir / "package.json").write_text(json.dumps({"name": "cloudcli", "version": "2.36.0"}))
+        (codex_dir / "codex-cli-path.js").write_text("// resolver\n")
+        (codex_dir / "codex-app-server.client.js").write_text(
+            "export const clientInfo = { name: 'cloudcli', title: 'CloudCLI', version: '1' };\n"
+        )
+        (codex_dir / "codex-runtime.provider.js").write_text("// runtime\n")
+        (codex_dir / "codex-session-manager.js").write_text("// manager\n")
+
+        fork_env = {
+            "HOME": str(self.directory),
+            "HOST": "127.0.0.1",
+            "PORT": "3102",
+            "SERVER_PORT": "3102",
+            "CLOUDCLI_STATE_DIR": str(state_dir),
+            "DATABASE_PATH": str(state_dir / "auth.db"),
+            "CODEX_CLI_PATH": str(self.binary),
+        }
+        fork_gen = ["boot", 31, 9, _file_version(entry_dir / "index.js")]
+        fork_binding_file = self.directory / "fork-codex-binding.json"
+        fork_binding = ForkCodexBinding(
+            fork_binding_file,
+            self.auth,
+            str(self.binary),
+            fork_root=fork_root,
+            official_binding=self.binding,
+        )
+
+        def fake_fork_resolver(_env, _pid, f_root, bin_path):
+            from cloudcli_autoresume.providers.binding import _fork_codex_instance_facts
+            return _fork_codex_instance_facts(f_root, bin_path)
+
+        with (
+            patch("cloudcli_autoresume.providers.binding._fork_service", return_value=(fork_env, fork_gen)),
+            patch("cloudcli_autoresume.providers.binding._verify_fork_resolver", side_effect=fake_fork_resolver) as v_res,
+            patch("cloudcli_autoresume.providers.codex._run_probe", return_value=self.response) as probe,
+        ):
+            # Before bootstrap, read-only status reports pending refresh without writing.
+            self.assertEqual(fork_binding.instance_status(), "fork_codex_binding_pending_refresh")
+            self.assertFalse(fork_binding_file.exists())
+
+            # Bootstrap verifies fork runtime + resolver + server meter and shares verified official account_ref.
+            status, refreshed_at = fork_binding.check_instance(refresh_timeout=8, persist=True)
+            self.assertEqual(status, "verified")
+            self.assertIsNotNone(refreshed_at)
+            self.assertTrue(fork_binding_file.exists())
+            v_res.assert_called_once()
+            probe.assert_called_once()
+            self.assertTrue(fork_binding.same_verified_account(self.binding))
+            self.assertEqual(fork_binding.instance_scope(), self.binding.instance_scope())
+
+            saved = json.loads(fork_binding_file.read_text())
+            # Historical turn before bootstrap (e.g., Dec 19 failure) is rejected.
+            self.assertIsNone(
+                fork_binding.check(
+                    "gpt-6.3-astra",
+                    project_path=str(self.project),
+                    turn_started_at=saved["captured_at"] - 10,
+                    creator_matches=lambda a, u: (a, u) == ("workspace-a", "user-a"),
+                    reported_bucket="codex",
+                    reported_plan="plus",
+                )
+            )
+            # Post-bootstrap turn with fork creator matches.
+            self.assertEqual(
+                fork_binding.check(
+                    "gpt-6.3-astra",
+                    project_path=str(self.project),
+                    turn_started_at=saved["captured_at"] + 1,
+                    creator_matches=lambda a, u: (a, u) == ("workspace-a", "user-a"),
+                    reported_bucket="codex",
+                    reported_plan="plus",
+                ),
+                self.binding.instance_scope(),
+            )
+
+            # Fork upgrade (v2.36.0 -> v2.37.0) triggers runtime re-verification and renews cleanly.
+            (app_dir / "package.json").write_text(json.dumps({"name": "cloudcli", "version": "2.37.0"}))
+            self.assertEqual(fork_binding.instance_status(), "fork_codex_runtime_files_changed")
+            self.assertEqual(fork_binding.check_instance(refresh_timeout=8, persist=True)[0], "verified")
+
+            # Changing CODEX_CLI_PATH in fork process environment across restart triggers re-verification.
+            fork_env["CODEX_CLI_PATH"] = ""
+            self.assertEqual(fork_binding.instance_status(), "fork_codex_runtime_files_changed")
+            self.assertEqual(fork_binding.check_instance(refresh_timeout=8, persist=True)[0], "verified")
+            fork_env["CODEX_CLI_PATH"] = str(self.binary)
+            self.assertEqual(fork_binding.check_instance(refresh_timeout=8, persist=True)[0], "verified")
+
+            # Tampering with originator clientInfo in fork fails closed.
+            (codex_dir / "codex-app-server.client.js").write_text("export const clientInfo = { name: 'other' };\n")
+            self.assertEqual(
+                fork_binding.check_instance(refresh_timeout=8, persist=True)[0],
+                "fork_codex_originator_contract_unverified",
+            )
+
+            # Legacy 2.29.1 fork fails closed for fork Codex.
+            (codex_dir / "codex-app-server.client.js").write_text("export const clientInfo = { name: 'cloudcli' };\n")
+            (app_dir / "package.json").write_text(json.dumps({"name": "cloudcli", "version": "2.29.1"}))
+            self.assertEqual(
+                fork_binding.check_instance(refresh_timeout=8, persist=True)[0],
+                "fork_codex_requires_upgraded_fork",
+            )

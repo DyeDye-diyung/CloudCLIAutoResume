@@ -4,15 +4,37 @@ from pathlib import Path
 import time
 
 from ..cloudcli import CloudCLIError, _RESUME_PERMISSIONS
-from .rollout import CodexRollout
+from .rollout import CodexRollout, OFFICIAL_CODEX_ORIGIN
+
+
+def _normalize_effective_options(options: dict | None) -> dict | None:
+    if not isinstance(options, dict):
+        return options
+    normalized = dict(options)
+    if normalized.get("cyber_access_program") in (None, "standard"):
+        normalized.pop("cyber_access_program", None)
+    return normalized
 
 
 class CodexRecovery:
-    def __init__(self, client, auth_file: Path, binding, clock=time.time):
+    def __init__(
+        self,
+        client,
+        auth_file: Path,
+        binding,
+        clock=time.time,
+        *,
+        allowed_origins: tuple[tuple[str, str], ...] = (OFFICIAL_CODEX_ORIGIN,),
+        peer_origins_provider=None,
+        session_guard=None,
+    ):
         self.client = client
         self.binding = binding
         self.clock = clock
         self.rollout = CodexRollout(auth_file.parent)
+        self.allowed_origins = tuple(allowed_origins)
+        self.peer_origins_provider = peer_origins_provider
+        self.session_guard = session_guard
         self.awaiting_terminal = {}
 
     def session(self, app_id):
@@ -22,6 +44,10 @@ class CodexRecovery:
             return None
         if not session or session.provider != "codex":
             return session
+        if self.session_guard is not None:
+            guard_issue = self.session_guard(session)
+            if guard_issue:
+                return replace(session, settings_verified=False, settings_reason=guard_issue)
         if hasattr(self.rollout, "latest_with_issue"):
             turn, scan_issue = self.rollout.latest_with_issue(session)
         else:
@@ -54,19 +80,39 @@ class CodexRecovery:
             settings_verified=reason is None, settings_reason=reason,
         )
 
+    def _effective_origins(self) -> tuple[tuple[str, str], ...]:
+        extra = ()
+        if self.peer_origins_provider is not None:
+            try:
+                extra = tuple(self.peer_origins_provider() or ())
+            except Exception:
+                extra = ()
+        return tuple(dict.fromkeys((*self.allowed_origins, *extra)))
+
+    def _creator_matches(self, session, account: str, user: str) -> bool:
+        origins = self._effective_origins()
+        try:
+            return self.rollout.creator_matches(
+                session, account, user, cloudcli=True, allowed_origins=origins,
+            )
+        except TypeError:
+            return self.rollout.creator_matches(session, account, user, cloudcli=True)
+
     def _scope(self, session, turn):
         return self.binding.check(
             turn.model, project_path=session.project_path, turn_started_at=turn.started_at,
-            creator_matches=lambda account, user: self.rollout.creator_matches(session, account, user, cloudcli=True),
+            creator_matches=lambda account, user: self._creator_matches(session, account, user),
             reported_bucket=turn.meter_bucket, reported_plan=turn.meter_plan,
         )
 
     def verify_turn(self, original):
+        if self.session_guard is not None and self.session_guard(original):
+            return False
         turn = self.rollout.latest(original)
         if (not turn or turn.turn_id != original.latest_turn_id or turn.status != "failed"
                 or turn.runtime_issue() is not None
-                or (turn.model, turn.effort, turn.effective_options) !=
-                   (original.model, original.effort, original.effective_options)):
+                or (turn.model, turn.effort, _normalize_effective_options(turn.effective_options)) !=
+                   (original.model, original.effort, _normalize_effective_options(original.effective_options))):
             return False
         scope = self._scope(original, turn)
         return scope is not None and scope == original.scope
@@ -92,16 +138,26 @@ class CodexRecovery:
                 continue
             if not native or native.running is not False or native.background_active is not False:
                 continue
-            try:
-                prefix, started = event.run_id.split(":", 1)
-                run_at = int(started) / 1000
-            except (ValueError, AttributeError):
+            if self.session_guard is not None and self.session_guard(native):
                 del self.awaiting_terminal[app_id]
                 continue
+            if type(event.started_at) in (int, float) and event.started_at > 0:
+                run_at = float(event.started_at)
+            else:
+                try:
+                    prefix, started = event.run_id.split(":", 1)
+                    if prefix != "cloudcli":
+                        raise ValueError("unexpected run_id prefix")
+                    run_at = int(started) / 1000
+                except (ValueError, AttributeError):
+                    del self.awaiting_terminal[app_id]
+                    continue
+            if native.provider_id is None:
+                continue
             if (
-                prefix != "cloudcli" or native.archived is not False
+                native.archived is not False
                 or native.app_id != app_id or native.provider != event.session.provider
-                or native.provider_id != event.session.provider_id
+                or (event.session.provider_id is not None and native.provider_id != event.session.provider_id)
                 or native.project_id != event.session.project_id
                 or native.project_path != event.session.project_path
             ):
@@ -176,7 +232,7 @@ class CodexRecovery:
         if issue:
             # Codex can emit the input event before the context arrives.
             return issue if turn.work_started or turn.status != "running" else None
-        if turn.effective_options != session.effective_options:
+        if _normalize_effective_options(turn.effective_options) != _normalize_effective_options(session.effective_options):
             return "resume_effective_options_mismatch"
         for name in ("model", "effort", "permission_mode"):
             if getattr(current, name) != getattr(session, name):

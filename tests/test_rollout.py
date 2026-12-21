@@ -6,7 +6,11 @@ import unittest
 from unittest.mock import patch
 
 from cloudcli_autoresume.providers.base import Session
-from cloudcli_autoresume.providers.rollout import CodexRollout
+from cloudcli_autoresume.providers.rollout import (
+    CodexRollout,
+    FORK_CODEX_ORIGIN,
+    OFFICIAL_CODEX_ORIGIN,
+)
 
 
 PROVIDER_ID = "018cc251-f400-7000-a000-000000000001"
@@ -123,6 +127,44 @@ class CodexRolloutTests(unittest.TestCase):
         self.header["payload"].update(model_provider="openai", source="exec", originator="codex_sdk_ts")
         self.write(*start("verified"))
         self.assertTrue(self.reader.creator_matches(SESSION, "account", "user", cloudcli=True))
+        self.assertFalse(
+            self.reader.creator_matches(SESSION, "account", "user", allowed_origins=(FORK_CODEX_ORIGIN,))
+        )
+        self.header["payload"].update(model_provider="openai", source="vscode", originator="cloudcli")
+        self.write(*start("verified-fork"))
+        self.assertFalse(self.reader.creator_matches(SESSION, "account", "user", cloudcli=True))
+        self.assertFalse(
+            self.reader.creator_matches(SESSION, "account", "user", allowed_origins=(OFFICIAL_CODEX_ORIGIN,))
+        )
+        self.assertTrue(
+            self.reader.creator_matches(SESSION, "account", "user", allowed_origins=(FORK_CODEX_ORIGIN,))
+        )
+        # Bare source=vscode with another originator (e.g. VS Code extension) must never match fork origin.
+        for bad_originator, bad_source in (
+            ("codex_vscode", "vscode"),
+            ("vscode", "vscode"),
+            ("codex_cli_rs", "cli"),
+            ("cloudcli", "cli"),
+        ):
+            self.header["payload"].update(originator=bad_originator, source=bad_source)
+            self.write(*start("untrusted-origin"))
+            self.assertFalse(
+                self.reader.creator_matches(
+                    SESSION, "account", "user", allowed_origins=(OFFICIAL_CODEX_ORIGIN, FORK_CODEX_ORIGIN),
+                )
+            )
+        # Subagent or auxiliary title-worker headers fail closed.
+        self.header["payload"].update(
+            originator="cloudcli", source="vscode", thread_source="cloudcli_title_worker",
+        )
+        self.write(*start("title-worker"))
+        self.assertIsNone(self.reader.latest(SESSION))
+        self.header["payload"].pop("thread_source", None)
+        self.header["payload"]["source"] = {"subagent": "review"}
+        self.write(*start("subagent-dict"))
+        self.assertIsNone(self.reader.latest(SESSION))
+        self.header["payload"].update(originator="codex_sdk_ts", source="exec")
+        self.write(*start("verified"))
         self.assertNotIn("account", repr(self.reader.latest(SESSION)))
 
     def test_conflicting_settings_snapshot_invalidates_effective_options(self):
@@ -290,7 +332,58 @@ class CodexRolloutTests(unittest.TestCase):
         self.assertEqual(bypass_turn.permission_profile, {"type": "disabled"})
         self.assertIsNone(bypass_turn.file_system_sandbox_policy)
 
-        # Single-field `disabled` on workspace-write must never be accepted.
+        # Sanitized Dec 19 Codex 0.179.0 real failure structure: cyber_access_program omitted -> verified;
+        # non-standard Daybreak treatments (daybreak_blue / daybreak_red) -> fail closed.
+        dec19_ctx = dict(bypass_ctx, payload=dict(
+            bypass_ctx["payload"],
+            turn_id="dec19-0179",
+            model="gpt-6.3-astra",
+            effort="high",
+            collaboration_mode={
+                "mode": "default",
+                "settings": {"model": "gpt-6.3-astra", "reasoning_effort": "high"},
+            },
+        ))
+        del dec19_ctx["payload"]["cyber_access_program"]
+        self.header["payload"].update(model_provider="openai", originator="cloudcli", source="vscode")
+        self.write(
+            event("task_started", 0, turn_id="dec19-0179", collaboration_mode_kind="default"),
+            dec19_ctx,
+            event("token_count", 1, rate_limits={
+                "limit_id": "codex",
+                "plan_type": "pro",
+                "primary": {"used_percent": 100.0, "window_minutes": 300, "resets_at": T0 + 17800},
+                "secondary": {"used_percent": 51.0, "window_minutes": 10080, "resets_at": T0 + 360000},
+            }),
+            event("token_count", 2, rate_limits={
+                "limit_id": "premium",
+                "plan_type": None,
+                "primary": None,
+                "secondary": None,
+            }),
+            event("task_complete", 3, turn_id="dec19-0179", error={"codex_error_info": "usage_limit_exceeded"}),
+        )
+        dec19_turn = self.reader.latest(SESSION)
+        self.assertIsNone(dec19_turn.runtime_issue())
+        self.assertNotIn("cyber_access_program", dec19_turn.effective_options)
+        self.assertEqual(dec19_turn.error_code, "usageLimitExceeded")
+        self.assertEqual(dec19_turn.bucket_ids, ("codex",))
+        self.assertEqual(dec19_turn.window_ids, ("primary",))
+        self.assertEqual(dec19_turn.retry_at, T0 + 17800)
+
+        for daybreak_val in ("daybreak_blue", "daybreak_red", "daybreakBlue", "daybreakRed", ""):
+            bad_cyber = dict(dec19_ctx, payload=dict(
+                dec19_ctx["payload"], turn_id=f"cyber-{daybreak_val or 'empty'}", cyber_access_program=daybreak_val,
+            ))
+            self.write(
+                event("task_started", 0, turn_id=bad_cyber["payload"]["turn_id"]),
+                bad_cyber,
+                event("task_complete", 1, turn_id=bad_cyber["payload"]["turn_id"]),
+            )
+            self.assertEqual(
+                self.reader.latest(SESSION).runtime_issue(),
+                "resume_extra_runtime_settings_unverified",
+            )
         bad_hybrid = dict(bypass_ctx, payload=dict(bypass_ctx["payload"], turn_id="bad-hybrid", sandbox_policy={
             "type": "workspace-write", "writable_roots": [], "network_access": True,
             "exclude_tmpdir_env_var": False, "exclude_slash_tmp": False,

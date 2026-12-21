@@ -7,14 +7,14 @@
 ```text
 cloudcli_autoresume/
   __main__.py   # login / run / check / status / cancel / mark-antigravity-quota
-  antigravity.py # fork 独立观察、有界落盘核验与严格续聊派发
+  antigravity.py # fork 双 Provider（Antigravity + Codex）观察、落盘核验与三场景诊断
   auth.py       # 交互登录和 CloudCLI 私有 JWT 文件
-  cloudcli.py   # HTTP、WS、会话定位与短轮次按 runId 重放
-  scheduler.py # 排队、到期复查和核对
+  cloudcli.py   # HTTP、WS、跨入口会话定位与短轮次按 runId 重放
+  scheduler.py # 排队、跨入口共享线程单次派发锁、到期复查和核对
   state.py     # JSON 和进程锁
   notify.py    # 通知合并和 Go-WXPush 适配
-  providers/rollout.py  # 有界向后扩展流式读失败和新轮次证据
-  providers/binding.py  # 单账号宿主计量证据
+  providers/rollout.py  # 有界向后扩展流式读失败和新轮次证据（含 Codex 0.179+ 可选字段）
+  providers/binding.py  # 官方与 fork 独立宿主运行时及同账号计量绑定证据
   providers/
     antigravity.py # fork 实例核验、模型组额度与原生轨迹库结构化错误校验
     base.py    # 统一事件、额度和能力
@@ -28,7 +28,7 @@ cloudcli_autoresume/
 
 1. 分页发现全部可见项目和会话，订阅已知活动运行。CloudCLI WS 只为活动运行提供有限重放。短任务可能在轮询之间结束，缺口保留为观察状态。
 2. 额度分类优先使用已验证的结构化 Provider 错误。可针对同时满足 app ID、Provider UUID 和项目目录的单份 Codex rollout，采用短尾快路径与有界向后扩展流式行解析（最高 256 MiB）从观察边界读取必要的轮次事件。确认轮次开始、结构化终止原因、取消及后续轮次。缺少可靠对应关系或超出扫描上限时记录脱敏原因并停止在观察状态。常规文本、通用 Webhook 和裸 429 无法证明额度中断。
-3. Codex 宿主实例绑定核对运行时、认证来源和订阅工作区。每个精确失败轮次须证明原项目配置、线程创建身份和实际计量范围与绑定相符。账户、认证方式、计费入口或运行时变化时重新核对。
+3. Codex 宿主实例绑定按入口独立核对运行时、实际可执行文件解析器、认证来源和订阅工作区：官方 `3001` 校验 `codex_sdk_ts / exec`，新 fork `3102`（`v2.32.0+` `codex app-server`）独立校验进程环境、`codex-cli-path.js` 解析器与 `cloudcli / vscode` 创建身份，禁止放宽全局白名单或直接复用未核验绑定。每个精确失败轮次须证明原项目配置、线程创建身份、实际运行设置（兼容 Codex `0.179.0+` 默认省略 `cyber_access_program` 并拒绝非标准 `daybreak_*`）和计量范围与绑定相符。账户、认证方式、计费入口或运行时变化时重新核对。
 4. 使用服务商给出的重置时间安排复查，同一计量范围合并查询。只有适用的所有窗口在新鲜快照中可用时才考虑恢复。未知数据和瞬时失败走有限退避，超出后进入人工处理。
 
 ## 原会话恢复
@@ -40,9 +40,11 @@ cloudcli_autoresume/
 
 现有通知合并、北京时间、已有本地日志替身保持可用。第三阶段通过 `notify.send_wechat` 复用现有 Hook 开关与 `send_wxpush`。使用额度中断、恢复和人工处置摘要，包含时间与必要的脱敏状态。通知结果不明时只处理通知状态，任务派发依据各自的证据。
 
-## Antigravity fork
+## 新 fork（Antigravity 与 Codex 双 Provider）
 
-单实例侧车可同时观察独立的 fork。fork 自己持有 JWT、HTTP/WS、游标和子状态目录。生产观察器是共享 Codex 会话的唯一恢复来源。fork 的运行列表提供运行 ID（补丁版同时提供短时保留的近期完成运行摘要供侧车按 `expectedRunId` 精确重放基线之后的快速失败轮次，支持有界跨轮询补收、断线按连续水位重连及重启去重），订阅同时核对该 ID、流代际与连续水位。侧车仅针对精确映射的 Antigravity 会话只读读取 agy 原生摘要索引、结构化 `conversations/<nativeId>.db` `steps` 错误元数据及用于模型和后继核对的紧凑 `transcript.jsonl`。
+单实例侧车同时观察官方 CloudCLI（`127.0.0.1:3001`）与新 fork（`127.0.0.1:3102`），统一覆盖三个无人值守自动续跑场景：官方 `3001` Codex、新 fork `3102` Codex 与新 fork `3102` Antigravity。fork 自己持有 JWT、HTTP/WS、游标和子状态目录，只订阅本入口自有前台 `chatRunRegistry` 运行（排除外部镜像运行 `canInterrupt: false`、后台引擎汇报 `reporting: true`、子代理与 `execution_tasks` 编排子任务）。针对两个 CloudCLI 入口同步 `~/.codex/sessions` 产生的“同一原生 Codex 线程 ID、不同网页 `app_id`”情况，侧车坚持“谁发起谁恢复”并通过跨状态目录 `codex_dispatch.lock` 保证同一次失败最多续跑一次、共享同一 ChatGPT 账号的派发冷却；任一入口出现人工继续、取消、归档、模型/推理等级/权限模式变更或更新轮次时，立即停止原等待任务。`check` 与 `status` 独立报告三个场景的就绪状态与阻塞原因，在升级版 fork 上只有 Antigravity 与 Fork Codex 均就绪时整实例 `auto_ready` 才为 `true`。
+
+fork 的运行列表提供运行 ID 及近期完成运行摘要供侧车按 `expectedRunId` 精确重放基线之后的快速失败轮次（支持有界跨轮询补收、断线按连续水位重连及重启去重），订阅同时核对该 ID、流代际与连续水位。fork Codex 续跑适配会话级单调递增 `seq` 回执，并在原生 rollout 中独立确认新轮次工作开始及原权限模式保持。侧车仅针对精确映射的 Antigravity 会话只读读取 agy 原生摘要索引、结构化 `conversations/<nativeId>.db` `steps` 错误元数据及用于模型和后继核对的紧凑 `transcript.jsonl`。
 
 fork 后端使用正式 agy 获取只读额度，并按模型组（`gemini`、`3p`）独立核验双窗口与重置时间。额度请求在观察线程之外运行，实例变化会废弃仍在途的旧快照。Antigravity 使用独立实例内的模型组作为计量范围。人工用精确 app ID 和原生用户步号标记额度中断（或在开启 `structured_auto`、fork 暴露 `antigravityStructuredQuota`、fork 与侧车统一按无序集合交叉核验同轮原生 `CortexStepErrorMessage` 机器码一致为 `QUOTA_EXHAUSTED` 且对应模型组存在阻塞窗口时自动入队；不可自动重置的付费积分耗尽转人工处理；仅错误文案、冲突机器码或 WS 与原生不一致均拒绝自动入队并保留人工标记兜底）后，侧车按所属模型组的五小时及周窗口复查并调度。普通失败与瞬时流量 429 继续观察。
 

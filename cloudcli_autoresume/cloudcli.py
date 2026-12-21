@@ -27,13 +27,26 @@ _WS_FRAME_LIMIT = 1024
 _WS_REPLAY_FRAME_LIMIT = 6144
 _WS_REPLAY_RETENTION_MS = 30_000
 _PROVIDERS = frozenset({"claude", "codex", "cursor", "opencode"})
+_FORK_OBSERVED_PROVIDERS = frozenset({"antigravity", "codex"})
 _RESUME_SERVER_VERSION = "1.37.11"
 _RESUME_SERVER_VERSIONS = frozenset({"1.37.11", "1.37.13"})
+_MIN_FORK_CODEX_VERSION = (2, 32, 0)
+_MAX_FORK_MAJOR_VERSION = 3
 _RESUME_PERMISSIONS = {
     "default": ("workspace-write", "on-request"),
     "acceptEdits": ("workspace-write", "never"),
     "bypassPermissions": ("danger-full-access", "never"),
 }
+
+
+def _fork_codex_version_supported(version: object) -> bool:
+    if not isinstance(version, str):
+        return False
+    parts = version.split(".")
+    if len(parts) != 3 or any(not part.isdigit() for part in parts):
+        return False
+    parsed = tuple(int(part) for part in parts)
+    return _MIN_FORK_CODEX_VERSION <= parsed < (_MAX_FORK_MAJOR_VERSION, 0, 0)
 
 # The websocket library logs headers and conversation frames at DEBUG level.
 _WS_LOG = logging.Logger("cloudcli-autoresume.transport", level=logging.CRITICAL + 1)
@@ -193,6 +206,7 @@ class CloudCLIClient:
         on_renewal=None,
         *,
         antigravity_fork: bool = False,
+        exclude_session=None,
     ):
         try:
             url = urlsplit(base_url)
@@ -222,12 +236,15 @@ class CloudCLIClient:
         self._agent_headers = {"X-API-Key": agent_key} if agent_key else {}
         self._timeout = timeout
         self._antigravity_fork = antigravity_fork
-        self._observed_providers = {"antigravity"} if antigravity_fork else _PROVIDERS
+        self._exclude_session = exclude_session
+        self._observed_providers = _FORK_OBSERVED_PROVIDERS if antigravity_fork else _PROVIDERS
         self._discovery_interval = discovery_interval
         self._next_discovery = 0.0
         self._user_id: int | None = None
         self._session_locations: dict[str, tuple[str, str]] = {}
         self._project_paths: dict[str, str] = {}
+        self._orchestrated_sessions: set[str] = set()
+        self._provider_id_index: dict[tuple[str, str], str] = {}
         self._discovery: dict = {}
         self._opener = build_opener(ProxyHandler({}), _NoRedirect())
         self._ws: ClientConnection | None = None
@@ -300,6 +317,7 @@ class CloudCLIClient:
         )
         project_ids: set[str] = set()
         sessions: dict[str, tuple[str, str]] = {}
+        orchestrated: set[str] = set()
         paths = {}
         for project in projects:
             page = _object(project)
@@ -321,6 +339,8 @@ class CloudCLIClient:
                     if app_id in sessions and sessions[app_id] != mapping:
                         raise CloudCLIError("CloudCLI returned conflicting app session mappings")
                     sessions[app_id] = mapping
+                    if row.get("orchestrationParentSessionId"):
+                        orchestrated.add(app_id)
                 if not _bool(meta.get("hasMore")):
                     break
                 total = _sequence(meta.get("total"))
@@ -334,6 +354,7 @@ class CloudCLIClient:
         by_provider = Counter(provider for _, provider in sessions.values())
         self._session_locations = sessions
         self._project_paths = paths
+        self._orchestrated_sessions = orchestrated
         return {
             "projects": len(project_ids),
             "sessions": len(sessions),
@@ -352,8 +373,12 @@ class CloudCLIClient:
             provider = _text(row.get("provider"))
             external = row.get("canInterrupt") is False and not background
             registry_id = None
-            if self._antigravity_fork and provider == "antigravity" and not background and not external:
-                registry_id = _text(row.get("runId"))
+            if self._antigravity_fork and provider in _FORK_OBSERVED_PROVIDERS and not background and not external:
+                raw_run_id = row.get("runId")
+                if raw_run_id is None or row.get("reporting") is True or self.is_orchestrated_worker(app_id):
+                    external = True
+                else:
+                    registry_id = _text(raw_run_id)
             if app_id in result:
                 raise CloudCLIError("CloudCLI returned a duplicate running app session")
             result[app_id] = _Running(
@@ -371,7 +396,12 @@ class CloudCLIClient:
                 row = _object(item)
                 app_id = _text(row.get("sessionId"))
                 provider = _text(row.get("provider"))
-                if provider != "antigravity" or app_id in result or app_id in recent:
+                if (
+                    provider not in _FORK_OBSERVED_PROVIDERS
+                    or self.is_orchestrated_worker(app_id)
+                    or app_id in result
+                    or app_id in recent
+                ):
                     continue
                 recent[app_id] = _RecentTerminal(
                     provider=provider,
@@ -408,14 +438,120 @@ class CloudCLIClient:
         """Read current metadata and activity for one exact app session."""
         return self._session(app_id, self._running())
 
+    def is_orchestrated_worker(self, app_id: str) -> bool:
+        if app_id in self._orchestrated_sessions:
+            return True
+        if self._exclude_session is not None and bool(self._exclude_session(app_id)):
+            self._orchestrated_sessions.add(app_id)
+            return True
+        return False
+
+    def find_session_by_provider_id(
+        self,
+        provider: str,
+        provider_id: str,
+        project_path: str | None = None,
+        *,
+        known_app_id: str | None = None,
+    ) -> Session | None:
+        """Locate the peer session row for a shared native thread ID without mutating state."""
+        if not provider or not provider_id:
+            return None
+        running = self._running()
+
+        def _matches(session: Session | None) -> Session | None:
+            if (
+                session is not None
+                and session.provider == provider
+                and session.provider_id == provider_id
+                and (project_path is None or session.project_path == project_path)
+            ):
+                self._provider_id_index[(provider, provider_id)] = session.app_id
+                return session
+            return None
+
+        def _probe_exact(candidate_app_id: str) -> Session | None:
+            return _matches(self._session(candidate_app_id, running))
+
+        def _probe_by_native_id() -> Session | None:
+            try:
+                detail = self._data(f"/api/providers/sessions/{_segment(provider_id)}")
+            except CloudCLIError as exc:
+                if exc.status == 404:
+                    return None
+                raise
+            canonical_app_id = _text(detail.get("sessionId"))
+            tried.add(canonical_app_id)
+            return _probe_exact(canonical_app_id)
+
+        tried: set[str] = set()
+        for first_id in (known_app_id, self._provider_id_index.get((provider, provider_id))):
+            if isinstance(first_id, str) and first_id and first_id not in tried:
+                tried.add(first_id)
+                matched = _probe_exact(first_id)
+                if matched is not None:
+                    return matched
+
+        if provider_id not in tried:
+            tried.add(provider_id)
+            matched = _probe_by_native_id()
+            if matched is not None:
+                return matched
+
+        if not self._session_locations or time.monotonic() >= self._next_discovery:
+            self._discovery = self._discover()
+            self._next_discovery = time.monotonic() + self._discovery_interval
+
+        cached_id = self._provider_id_index.get((provider, provider_id))
+        if isinstance(cached_id, str) and cached_id not in tried:
+            tried.add(cached_id)
+            matched = _probe_exact(cached_id)
+            if matched is not None:
+                return matched
+
+        for app_id, (project_id, row_provider) in list(self._session_locations.items()):
+            if row_provider != provider or app_id in tried:
+                continue
+            if project_path is not None and self._project_paths.get(project_id) != project_path:
+                continue
+            tried.add(app_id)
+            matched = _probe_exact(app_id)
+            if matched is not None:
+                return matched
+
+        try:
+            archived_payload = self._data("/api/providers/sessions/archived")
+            archived_rows = _list(archived_payload.get("sessions", []))
+        except CloudCLIError as exc:
+            if exc.status == 404:
+                archived_rows = []
+            else:
+                raise
+        for item in archived_rows:
+            row = _object(item)
+            if row.get("provider") != provider:
+                continue
+            if project_path is not None and row.get("projectPath") not in (None, project_path):
+                continue
+            app_id = _optional_text(row.get("sessionId") or row.get("id"))
+            if not app_id or app_id in tried:
+                continue
+            tried.add(app_id)
+            matched = _probe_exact(app_id)
+            if matched is not None:
+                return matched
+        return None
+
     def send_resume(self, session: Session, content: str, *, verify_turn=None) -> ResumeReceipt:
         """Send once on a dedicated socket after rechecking the exact session.
 
         A Codex event on this sender socket confirms receipt. The caller
         verifies the corresponding native turn independently.
         """
-        if self._antigravity_fork:
+        if self._antigravity_fork and session.provider != "codex":
             return ResumeReceipt("not_sent", "antigravity_native_resume_unverified")
+        if self._antigravity_fork and self.is_orchestrated_worker(session.app_id):
+            return ResumeReceipt("not_sent", "cloudcli_resume_orchestrated_worker")
         if not self._user_token:
             return ResumeReceipt("not_sent", "cloudcli_user_auth_required")
         if (
@@ -457,7 +593,14 @@ class CloudCLIClient:
                 return ResumeReceipt("not_sent", "cloudcli_resume_permission_unverified")
 
         try:
-            if _object(self._get("/health")).get("version") not in _RESUME_SERVER_VERSIONS:
+            health = _object(self._get("/health"))
+            version = health.get("version")
+            version_ok = (
+                health.get("status") == "ok" and _fork_codex_version_supported(version)
+                if self._antigravity_fork
+                else version in _RESUME_SERVER_VERSIONS
+            )
+            if not version_ok:
                 return ResumeReceipt("not_sent", "cloudcli_resume_version_unverified")
             catalog = self._data("/api/providers/codex/models")
             models = _list(_object(catalog.get("models")).get("OPTIONS"))
@@ -517,7 +660,8 @@ class CloudCLIClient:
         })
         try:
             ws.send(payload)
-            deadline = time.monotonic() + self._timeout
+            wait_budget = max(self._timeout, 10.0) if self._antigravity_fork else self._timeout
+            deadline = time.monotonic() + wait_budget
             for _ in range(_WS_FRAME_LIMIT):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -534,7 +678,12 @@ class CloudCLIClient:
                         return ResumeReceipt("rejected", "cloudcli_resume_target_rejected")
                     break
                 seq = frame.get("seq")
-                if frame.get("provider") == "codex" and type(seq) is int and seq == 1:
+                seq_ok = (
+                    type(seq) is int and 1 <= seq < _MAX_SEQ
+                    if self._antigravity_fork
+                    else type(seq) is int and seq == 1
+                )
+                if frame.get("provider") == "codex" and seq_ok:
                     return ResumeReceipt("accepted", "cloudcli_resume_receipt_observed")
         except (CloudCLIError, OSError, TimeoutError, WebSocketException, ValueError, RecursionError):
             pass
@@ -569,13 +718,14 @@ class CloudCLIClient:
             if exc.status != 409:
                 raise
             provider_id = None
+        if provider_id is not None:
+            self._provider_id_index[(provider, provider_id)] = app_id
 
         active = running.get(app_id)
         model = effort = permission_mode = None
-        # Codex v1.37.11 resolves this endpoint from saved session settings
-        # or its static catalog and global config. Other adapters can query
-        # provider clients or session data to resolve a fallback.
-        if provider == "codex" and not self._antigravity_fork:
+        # Both official CloudCLI and the custom fork resolve saved session
+        # settings (model, effort, permissionMode) from this read-only endpoint.
+        if provider == "codex":
             selection = self._data(
                 f"/api/providers/{provider}/sessions/{_segment(app_id)}/active-model"
             )
@@ -699,7 +849,15 @@ class CloudCLIClient:
         native_step: int | None = None,
         observed_at: float | None = None,
     ) -> None:
-        if app_id not in poll.sessions:
+        cached_session = poll.sessions.get(app_id)
+        if (
+            app_id not in poll.sessions
+            or (
+                kind in {"failed", "completed", "cancelled", "observed"}
+                and cached_session is not None
+                and cached_session.provider_id is None
+            )
+        ):
             poll.sessions[app_id] = self._session(app_id, poll.running)
         session = poll.sessions[app_id]
         if session is None or session.provider != cursor.provider:
@@ -714,6 +872,7 @@ class CloudCLIClient:
                 coverage_complete=cursor.coverage,
                 error_code=error_code,
                 native_step=native_step,
+                started_at=cursor.started_ms / 1000.0,
             )
         )
 

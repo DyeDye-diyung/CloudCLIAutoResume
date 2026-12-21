@@ -38,6 +38,8 @@ _USAGE_LIMIT_REACHED = {
 }
 _KNOWN_REACHED_TYPES = _CREDIT_LIMITS | _USAGE_LIMIT_REACHED | {"spend_control_reached"}
 _BUCKET = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+OFFICIAL_CODEX_ORIGIN = ("codex_sdk_ts", "exec")
+FORK_CODEX_ORIGIN = ("cloudcli", "vscode")
 
 
 def is_empty_auxiliary_rate_limit(reported: dict) -> bool:
@@ -120,7 +122,7 @@ class TurnEvidence:
             return "resume_collaboration_mode_unverified"
         if (
             self.effective_options.get("realtime_active") is not False
-            or self.effective_options.get("cyber_access_program") != "standard"
+            or self.effective_options.get("cyber_access_program") not in (None, "standard")
             or self.effective_options.get("disabled_plugin_ids") != []
             or self.effective_options.get("service_tier") is not None
         ):
@@ -283,6 +285,14 @@ def _record_applied(turn: TurnEvidence, session: Session, applied: dict, *, allo
         if key in applied and applied[key] != expected:
             turn.settings_issue = reason
             return
+    if "cyber_access_program" in applied:
+        applied_cyber = applied["cyber_access_program"]
+        expected_cyber = turn.effective_options.get("cyber_access_program")
+        if applied_cyber not in (None, "standard") or (
+            expected_cyber not in (None, "standard") and applied_cyber != expected_cyber
+        ):
+            turn.settings_issue = "resume_extra_runtime_settings_mismatch"
+            return
     if "collaboration_mode" in applied:
         if not _default_collaboration(applied["collaboration_mode"], turn.model, turn.effort):
             turn.settings_issue = "resume_collaboration_mode_mismatch"
@@ -336,17 +346,33 @@ class CodexRollout:
         return None, None
 
     def creator_matches(
-        self, session: Session, account_id: str, user_id: str, *, cloudcli: bool = False,
+        self,
+        session: Session,
+        account_id: str,
+        user_id: str,
+        *,
+        cloudcli: bool = False,
+        allowed_origins: tuple[tuple[str, str], ...] | None = None,
     ) -> bool:
         if not _text(account_id) or not _text(user_id):
             return False
+        origins = allowed_origins if allowed_origins is not None else (
+            (OFFICIAL_CODEX_ORIGIN,) if cloudcli else None
+        )
         try:
             with self._open(session) as stream:
                 meta = self._header(stream, session)
-                return (meta.get("creator_account_id") == account_id and meta.get("creator_user_id") == user_id
-                        and (not cloudcli or (meta.get("model_provider") == "openai"
-                                             and meta.get("originator") == "codex_sdk_ts"
-                                             and meta.get("source") == "exec")))
+                return (
+                    meta.get("creator_account_id") == account_id
+                    and meta.get("creator_user_id") == user_id
+                    and (
+                        origins is None
+                        or (
+                            meta.get("model_provider") == "openai"
+                            and (meta.get("originator"), meta.get("source")) in origins
+                        )
+                    )
+                )
         except (OSError, ValueError, OverflowError, RecursionError):
             return False
 
@@ -409,8 +435,15 @@ class CodexRollout:
             raise ValueError("missing complete rollout header")
         row = _record(json.loads(header))
         meta = _record(row.get("payload"))
-        if (row.get("type") != "session_meta" or meta.get("id") != session.provider_id
-                or meta.get("cwd") != session.project_path or meta.get("parent_thread_id")):
+        if (
+            row.get("type") != "session_meta"
+            or meta.get("id") != session.provider_id
+            or meta.get("cwd") != session.project_path
+            or meta.get("parent_thread_id")
+            or meta.get("thread_source") not in (None, "user")
+            or isinstance(meta.get("source"), dict)
+            or meta.get("source") == "subagent"
+        ):
             raise ValueError("rollout header identity mismatch")
         return meta
 

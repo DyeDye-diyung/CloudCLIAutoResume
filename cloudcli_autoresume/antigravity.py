@@ -3,15 +3,16 @@
 from collections import Counter
 from dataclasses import asdict, replace
 import logging
+from pathlib import Path
 from queue import Empty, Queue
 import stat
 import time
 from threading import Event, Thread
 
-from .auth import ANTIGRAVITY_TOKEN_FILE, save_token
-from .cloudcli import CloudCLIClient, CloudCLIError
+from .auth import ANTIGRAVITY_TOKEN_FILE, save_token, user_credential
+from .cloudcli import CloudCLIClient, CloudCLIError, _fork_codex_version_supported
 from .config import ConfigError, credential
-from .notify import deliver_due, log_notice, queue_notice, send_wechat
+from .notify import deliver_due, describe_binding_status, log_notice, queue_notice, send_wechat
 from .providers.antigravity import (
     _TRANSIENT_STARTUP_STATUSES,
     AntigravityAdapter,
@@ -30,6 +31,10 @@ from .providers.antigravity import (
     supported_model,
 )
 from .providers.base import QuotaSnapshot, RunEvent
+from .providers.binding import CodexBinding, ForkCodexBinding
+from .providers.codex import CodexAdapter
+from .providers.recovery import CodexRecovery
+from .providers.rollout import FORK_CODEX_ORIGIN, OFFICIAL_CODEX_ORIGIN
 from .scheduler import Scheduler, scope_key
 from .state import StateError, StateStore
 
@@ -40,7 +45,146 @@ def fork_store(store):
     return StateStore(store.directory / "antigravity")
 
 
-def fork_client(config, *, authenticated=False):
+def _main_store_for_fork(store: StateStore) -> StateStore | None:
+    if store.directory.name == "antigravity":
+        return StateStore(store.directory.parent)
+    return None
+
+
+def fork_codex_binding_path(config) -> Path:
+    base = Path(config.codex_binding_file).expanduser()
+    return base.with_name("fork-codex-binding.json")
+
+
+def build_official_codex_binding(config, *, instance_only: bool = True) -> CodexBinding:
+    return CodexBinding(
+        Path(config.codex_binding_file).expanduser(),
+        Path(config.codex_auth_file).expanduser(),
+        config.codex_executable,
+        cloudcli_url=config.cloudcli_url,
+        instance_only=instance_only,
+    )
+
+
+def build_fork_codex_binding(
+    config, *, fork_root: Path | None = None, official_binding: CodexBinding | None = None,
+) -> ForkCodexBinding:
+    official = official_binding or build_official_codex_binding(config, instance_only=True)
+    return ForkCodexBinding(
+        fork_codex_binding_path(config),
+        Path(config.codex_auth_file).expanduser(),
+        config.codex_executable,
+        fork_root=fork_root,
+        official_binding=official,
+        cloudcli_url=FORK_URL,
+    )
+
+
+def build_codex_adapter(config, binding=None) -> CodexAdapter:
+    return CodexAdapter(
+        executable=config.codex_executable,
+        auth_file=Path(config.codex_auth_file).expanduser(),
+        timeout=config.quota_timeout,
+        freshness=config.quota_freshness,
+        binding=binding,
+        watch_retry=config.waiting_quota_interval,
+    )
+
+
+def _valid_codex_quota_snapshot(snapshot: dict | QuotaSnapshot | None, *, freshness: float, now: float) -> bool:
+    if snapshot is None:
+        return False
+    data = snapshot if isinstance(snapshot, dict) else asdict(snapshot)
+    status = data.get("status")
+    observed_at = data.get("observed_at")
+    windows = data.get("windows") or ()
+    if status not in {"available", "observed"} or type(observed_at) not in (int, float):
+        return False
+    if not -1 <= now - observed_at < freshness or data.get("reason"):
+        return False
+    pairs = set()
+    for item in windows:
+        w = item if isinstance(item, dict) else asdict(item)
+        if w.get("resets_at") is None or w.get("used_percent") is None:
+            return False
+        pairs.add((w.get("window_id"), w.get("duration_minutes")))
+    return pairs == {("primary", 300), ("secondary", 10080)}
+
+
+def _latest_codex_snapshot_dict(*states: dict) -> dict | None:
+    candidates = [
+        row
+        for state in states
+        if isinstance(state, dict)
+        for row in (state.get("snapshots") or {}).values()
+        if isinstance(row, dict) and row.get("provider") == "codex"
+    ]
+    return max(candidates, key=lambda row: row.get("observed_at") or 0, default=None)
+
+
+def capture_peer_codex_baseline(get_peer_client, session) -> dict | None:
+    if session.provider != "codex" or not session.provider_id:
+        return None
+    peer_client = get_peer_client()
+    if peer_client is None:
+        return None
+    try:
+        peer = peer_client.find_session_by_provider_id("codex", session.provider_id, session.project_path)
+    except CloudCLIError:
+        return {"unverified": True}
+    if peer is None:
+        return {
+            "synced": False,
+            "app_id": None,
+            "model": None,
+            "effort": None,
+            "permission_mode": None,
+            "archived": False,
+        }
+    if peer.archived is True or peer.running is True or peer.background_active is True:
+        return {"blocked_reason": "peer_session_active_or_archived"}
+    return {
+        "synced": True,
+        "app_id": peer.app_id,
+        "model": peer.model,
+        "effort": peer.effort,
+        "permission_mode": peer.permission_mode,
+        "archived": False,
+    }
+
+
+def reconcile_peer_codex_session(get_peer_client, original, baseline: dict | None) -> str:
+    if original.provider != "codex" or not original.provider_id:
+        return "match"
+    peer_client = get_peer_client()
+    if peer_client is None:
+        return "unknown" if isinstance(baseline, dict) else "match"
+    known_id = baseline.get("app_id") if isinstance(baseline, dict) else None
+    try:
+        peer = peer_client.find_session_by_provider_id(
+            "codex", original.provider_id, original.project_path, known_app_id=known_id,
+        )
+    except CloudCLIError:
+        return "unknown"
+    if peer is None:
+        if isinstance(baseline, dict) and baseline.get("synced") is True:
+            return "superseded"
+        return "match"
+    if peer.archived is True or peer.running is True or peer.background_active is True:
+        return "superseded"
+    if isinstance(baseline, dict) and not baseline.get("unverified"):
+        for name in ("permission_mode", "model", "effort"):
+            if getattr(peer, name) != baseline.get(name):
+                return f"original_{name}_changed"
+    else:
+        for name in ("permission_mode", "model", "effort"):
+            curr_val = getattr(peer, name)
+            if curr_val is not None and curr_val != getattr(original, name):
+                return f"original_{name}_changed"
+    return "match"
+
+
+def fork_client(config, *, authenticated=False, exclude_session=None):
     token = None
     path = ANTIGRAVITY_TOKEN_FILE
     if authenticated:
@@ -61,7 +205,7 @@ def fork_client(config, *, authenticated=False):
 
     return CloudCLIClient(FORK_URL, timeout=config.cloudcli_timeout,
                           discovery_interval=config.discovery_interval, token=token, on_renewal=renew,
-                          antigravity_fork=True)
+                          antigravity_fork=True, exclude_session=exclude_session)
 
 
 def record_runtime(state, facts, now, *, live_notice=False):
@@ -146,7 +290,8 @@ def _runtime_diagnostic(
         else (1 if structured_quota_ready else 0)
     )
     tasks = list(state.get("tasks", {}).values())
-    marked_waiting = sum(task.get("status") in {"waiting_quota", "ready"} for task in tasks)
+    agy_tasks = [t for t in tasks if (t.get("session") or {}).get("provider", "antigravity") == "antigravity"]
+    marked_waiting = sum(task.get("status") in {"waiting_quota", "ready"} for task in agy_tasks)
     freshness = _diagnostic_freshness(config, marked_waiting=marked_waiting, strict_freshness=strict_freshness)
     policy = config.antigravity_interruption_policy if config is not None else "operator_attested"
     effective_policy = (
@@ -162,7 +307,7 @@ def _runtime_diagnostic(
     limited_meters = meter_diag["limited_meters"]
     dispatchable = sum(
         1
-        for task in tasks
+        for task in agy_tasks
         if task.get("status") == "ready"
         and strict_ready
         and (
@@ -172,7 +317,7 @@ def _runtime_diagnostic(
         and (task.get("session", {}).get("scope") or {}).get("meter") in verified_meters
         and (task.get("session", {}).get("scope") or {}).get("meter") not in limited_meters
     )
-    auto_ready = bool(strict_ready and verified_meters)
+    antigravity_auto_ready = bool(strict_ready and verified_meters)
     gaps = []
     if not strict_ready:
         gaps.append("antigravity_strict_resume_unavailable")
@@ -196,7 +341,8 @@ def _runtime_diagnostic(
         "meter_status": meter_diag["meter_status"],
         "marked_waiting_tasks": marked_waiting,
         "dispatchable_tasks": dispatchable,
-        "auto_ready": auto_ready,
+        "antigravity_auto_ready": antigravity_auto_ready,
+        "auto_ready": antigravity_auto_ready,
         "interruption_policy": policy,
         "effective_interruption_policy": effective_policy,
         "evidence_gaps": tuple(gaps),
@@ -237,6 +383,9 @@ def _annotate(
     mappings = {}
     for event in batch.events:
         session = event.session
+        if session.provider != "antigravity":
+            events.append(event)
+            continue
         if session.app_id not in mappings:
             mappings[session.app_id] = inspect_native(runtime.native_root, session)["mapping"]
         if (
@@ -493,18 +642,174 @@ def _annotate(
     return replace(batch, events=events)
 
 
+def _fork_codex_diagnostic(
+    state: dict,
+    facts: dict,
+    *,
+    config=None,
+    binding_status: str | None = None,
+    codex_snapshot: dict | QuotaSnapshot | None = None,
+    peer_state: dict | None = None,
+    now: float | None = None,
+    strict_freshness: bool = False,
+    authenticated: bool = True,
+) -> dict:
+    ts = time.time() if now is None else now
+    fork_ver = facts.get("fork_version")
+    supported = (
+        facts.get("status") in {"verified", "fork_process_unavailable"}
+        and not state.get("fork_quarantined")
+        and _fork_codex_version_supported(fork_ver)
+    )
+    tasks = [
+        t for t in state.get("tasks", {}).values()
+        if (t.get("session") or {}).get("provider") == "codex"
+    ]
+    waiting_count = sum(t.get("status") in {"waiting_quota", "ready"} for t in tasks)
+    freshness = _diagnostic_freshness(config, marked_waiting=waiting_count, strict_freshness=strict_freshness)
+    effective_bstatus = (
+        binding_status
+        if binding_status is not None
+        else (
+            state.get("discovery", {}).get("fork_codex_instance_binding", "unchecked")
+            if supported
+            else (
+                "fork_codex_requires_upgraded_fork"
+                if facts.get("status") in {"verified", "fork_process_unavailable"}
+                else facts.get("status", "unchecked")
+            )
+        )
+    )
+    snap = codex_snapshot if codex_snapshot is not None else _latest_codex_snapshot_dict(state, peer_state or {})
+    quota_ok = _valid_codex_quota_snapshot(snap, freshness=freshness, now=ts)
+    snap_dict = snap if isinstance(snap, dict) or snap is None else asdict(snap)
+    quota_status = snap_dict.get("status") if isinstance(snap_dict, dict) else "unavailable"
+    quota_reason = snap_dict.get("reason") if isinstance(snap_dict, dict) else None
+    blocking = []
+    if not supported:
+        blocking.append(
+            "fork_quarantined"
+            if state.get("fork_quarantined")
+            else ("fork_codex_requires_upgraded_fork" if not _fork_codex_version_supported(fork_ver) else str(facts.get("status")))
+        )
+    if not authenticated:
+        blocking.append("antigravity_cloudcli_login_required")
+    if supported and effective_bstatus != "verified":
+        blocking.append(effective_bstatus)
+    if supported and not quota_ok:
+        blocking.append(quota_reason or "codex_quota_unverified")
+    ready = bool(supported and authenticated and effective_bstatus == "verified" and quota_ok)
+    return {
+        "supported": bool(_fork_codex_version_supported(fork_ver)),
+        "auto_ready": ready,
+        "unrestricted_resume_ready": bool(supported and effective_bstatus == "verified"),
+        "instance_binding": effective_bstatus,
+        "instance_binding_category": describe_binding_status(effective_bstatus),
+        "quota_status": quota_status or "unavailable",
+        "quota_reason": quota_reason,
+        "waiting_tasks": waiting_count,
+        "blocking_reasons": blocking,
+    }
+
+
+def _merge_fork_diagnostics(
+    agy_diag: dict,
+    codex_diag: dict,
+    *,
+    authenticated: bool = True,
+) -> dict:
+    agy_blocking = list(agy_diag.get("evidence_gaps", ()))
+    if not authenticated and "antigravity_cloudcli_login_required" not in agy_blocking:
+        agy_blocking.insert(0, "antigravity_cloudcli_login_required")
+    agy_ready = bool(agy_diag.get("antigravity_auto_ready") and authenticated)
+    codex_ready = bool(codex_diag.get("auto_ready") and authenticated)
+    overall_ready = (
+        bool(agy_ready and codex_ready)
+        if codex_diag.get("supported")
+        else agy_ready
+    )
+    return {
+        **agy_diag,
+        "antigravity_auto_ready": agy_ready,
+        "codex_auto_ready": codex_ready,
+        "fork_codex_instance_binding": codex_diag["instance_binding"],
+        "fork_codex_instance_binding_category": codex_diag["instance_binding_category"],
+        "providers": {
+            "antigravity": {
+                "auto_ready": agy_ready,
+                "strict_resume_ready": agy_diag["strict_resume_ready"],
+                "strict_unrestricted_ready": agy_diag["strict_unrestricted_ready"],
+                "structured_quota_ready": agy_diag["structured_quota_ready"],
+                "effective_interruption_policy": agy_diag["effective_interruption_policy"],
+                "verified_meters": agy_diag["verified_meters"],
+                "limited_meters": agy_diag["limited_meters"],
+                "blocking_reasons": agy_blocking,
+            },
+            "codex": codex_diag,
+        },
+        "auto_ready": overall_ready,
+    }
+
+
 def observe_fork(config, store, once, mode, stop=None):
     if mode == "resume" and not config.resume_session_ids:
         raise ConfigError("resume_requires_explicit_session_ids")
     stop = stop or Event()
     runtime, public = ForkRuntime(), fork_client(config)
+    peer_store = _main_store_for_fork(store)
+    official_binding = build_official_codex_binding(config, instance_only=True)
+    fork_codex_binding = build_fork_codex_binding(
+        config, fork_root=runtime.root, official_binding=official_binding,
+    )
+    fork_codex_adapter = build_codex_adapter(config, fork_codex_binding)
+    fork_codex_recovery = None
+    fork_codex_binding_status = "unchecked"
+    next_codex_binding = 0.0
+    codex_quota_changed = False
     client = None
+    peer_client = None
+    peer_token_value = None
     token_generation = None
     next_runtime = 0.0
     quota = _QuotaObserver(config)
     live_notice = mode in {"auto", "resume"} and config.wechat_enabled
     diagnostic = {}
     current_facts = {"status": "unchecked"}
+
+    def get_peer_client():
+        nonlocal peer_client, peer_token_value
+        if peer_store is None:
+            return None
+        try:
+            token, _ = user_credential()
+        except ConfigError:
+            return None
+        if not token:
+            return None
+        if peer_client is None or peer_token_value != token:
+            if peer_client is not None:
+                peer_client.close()
+            peer_token_value = token
+            peer_client = CloudCLIClient(
+                config.cloudcli_url,
+                token=token,
+                timeout=config.cloudcli_timeout,
+                discovery_interval=config.discovery_interval,
+            )
+        return peer_client
+
+    def peer_verified_origins():
+        if fork_codex_binding.same_verified_account(official_binding):
+            return (OFFICIAL_CODEX_ORIGIN,)
+        return ()
+
+    def fork_codex_session_guard(session):
+        if client is not None and client.is_orchestrated_worker(session.app_id):
+            return "fork_orchestrated_worker_excluded"
+        if runtime.is_orchestrated_worker(session.app_id):
+            return "fork_orchestrated_worker_excluded"
+        return None
+
     try:
         with store.daemon_lock():
             with store.edit() as state:
@@ -512,15 +817,78 @@ def observe_fork(config, store, once, mode, stop=None):
             def review_eligible(session):
                 return mode != "resume" or session.app_id in config.resume_session_ids
 
-            def dispatch_eligible(session):
-                return review_eligible(session) and (
-                    session.permission_mode != "bypassPermissions"
-                    or bool(diagnostic.get("strict_unrestricted_ready"))
+            def agy_dispatch_eligible(session):
+                return (
+                    session.provider == "antigravity"
+                    and review_eligible(session)
+                    and (
+                        (mode == "resume" and bool(diagnostic.get("strict_resume_ready")))
+                        or (mode == "auto" and bool(diagnostic.get("antigravity_auto_ready")))
+                    )
+                    and (
+                        session.permission_mode != "bypassPermissions"
+                        or bool(diagnostic.get("strict_unrestricted_ready"))
+                    )
                 )
 
+            def codex_dispatch_eligible(session):
+                return (
+                    session.provider == "codex"
+                    and review_eligible(session)
+                    and (
+                        mode == "resume"
+                        or (mode == "auto" and fork_codex_binding_status == "verified")
+                    )
+                )
+
+            def dispatch_eligible(session):
+                if session.provider == "codex":
+                    return codex_dispatch_eligible(session)
+                return (
+                    agy_dispatch_eligible(session)
+                    and adapter is not None
+                    and adapter.snapshot is not None
+                    and adapter.snapshot.status == "observed"
+                )
+
+            adapter = None
+
+            def resolve_fork_session(app_id: str):
+                if client is None:
+                    return None
+                task_providers = {
+                    (t.get("session") or {}).get("provider")
+                    for t in store.read()["tasks"].values()
+                    if (t.get("session") or {}).get("app_id") == app_id
+                }
+                if task_providers == {"codex"} and fork_codex_recovery is not None:
+                    return fork_codex_recovery.session(app_id)
+                if task_providers == {"antigravity"}:
+                    return resume_target(client, runtime, app_id)
+                loc = client._session_locations.get(app_id)
+                if loc and loc[1] == "codex" and fork_codex_recovery is not None:
+                    return fork_codex_recovery.session(app_id)
+                if loc and loc[1] == "antigravity":
+                    return resume_target(client, runtime, app_id)
+                base = client.session_state(app_id)
+                if base is None:
+                    return None
+                if base.provider == "codex" and fork_codex_recovery is not None:
+                    return fork_codex_recovery.session(app_id)
+                return resume_target(client, runtime, app_id)
+
             scheduler = Scheduler(
-                store, config, {}, lambda _: None,
+                store,
+                config,
+                {"codex": fork_codex_adapter},
+                resolve_fork_session,
+                clock=lambda: time.time(),
                 manual_review=review_eligible if mode in {"auto", "resume"} else None,
+                peer_store=peer_store,
+                peer_reconcile=lambda original, baseline: reconcile_peer_codex_session(
+                    get_peer_client, original, baseline,
+                ),
+                peer_baseline_capture=lambda cand: capture_peer_codex_baseline(get_peer_client, cand),
             )
             if mode == "auto":
                 scheduler.start_auto()
@@ -532,6 +900,8 @@ def observe_fork(config, store, once, mode, stop=None):
                 now = time.monotonic()
                 if now >= next_runtime:
                     facts = runtime.inspect(public)
+                    # Read peer_store BEFORE acquiring store.edit() so two state.lock fds never nest.
+                    peer_state_snap = peer_store.read() if peer_store is not None else None
                     with store.edit() as state:
                         change = record_runtime(state, facts, time.time(), live_notice=live_notice)
                         current_facts = (
@@ -545,8 +915,25 @@ def observe_fork(config, store, once, mode, stop=None):
                             if change == "fork_restart_required"
                             else facts
                         )
-                        diagnostic = _runtime_diagnostic(state, current_facts, config=config, now=time.time())
+                        agy_diag = _runtime_diagnostic(state, current_facts, config=config, now=time.time())
+                        if not _fork_codex_version_supported(current_facts.get("fork_version")):
+                            fork_codex_binding_status = (
+                                "fork_codex_requires_upgraded_fork"
+                                if current_facts.get("status") in {"verified", "fork_process_unavailable"}
+                                else current_facts.get("status", "unchecked")
+                            )
+                        codex_diag = _fork_codex_diagnostic(
+                            state,
+                            current_facts,
+                            config=config,
+                            binding_status=fork_codex_binding_status if fork_codex_binding_status != "unchecked" else None,
+                            peer_state=peer_state_snap,
+                            now=time.time(),
+                        )
+                        diagnostic = _merge_fork_diagnostics(agy_diag, codex_diag)
                     next_runtime = now + min(config.idle_quota_interval, 60)
+                    if change != "verified":
+                        next_codex_binding = 0.0
                     if change not in {"verified", "fork_process_unavailable"}:
                         quota.invalidate()
                         with store.edit() as state:
@@ -554,6 +941,49 @@ def observe_fork(config, store, once, mode, stop=None):
                         if client:
                             client.close()
                         client = None
+                if (
+                    _fork_codex_version_supported(current_facts.get("fork_version"))
+                    and current_facts.get("status") == "verified"
+                    and not diagnostic.get("instance_quarantined")
+                    and now >= next_codex_binding
+                ):
+                    fork_codex_binding_status, refreshed_at = fork_codex_binding.check_instance(
+                        refresh_timeout=config.quota_timeout if mode == "auto" else None,
+                        persist=mode == "auto",
+                    )
+                    with store.edit() as state:
+                        disc = state["discovery"]
+                        refreshed = (
+                            mode == "auto"
+                            and refreshed_at is not None
+                            and refreshed_at != state.get("fork_codex_binding_refreshed_at")
+                            and state.get("fork_codex_binding_refreshed_at") is not None
+                        )
+                        if fork_codex_binding_status == "verified":
+                            state["fork_codex_binding_refreshed_at"] = (
+                                refreshed_at or state.get("fork_codex_binding_refreshed_at") or time.time()
+                            )
+                            state.pop("fork_codex_binding_alert", None)
+                            state["notification_outbox"].get("fork_codex_binding", {}).pop("pending", None)
+                        elif (
+                            mode == "auto"
+                            and live_notice
+                            and state.get("fork_codex_binding_alert") != fork_codex_binding_status
+                        ):
+                            state["fork_codex_binding_alert"] = fork_codex_binding_status
+                            queue_notice(
+                                state, "fork_codex_binding", "fork_codex_binding",
+                                time.time(), config.notification_delay,
+                            )
+                        if refreshed and live_notice:
+                            queue_notice(
+                                state, "fork_codex_binding_refreshed", "fork_codex_binding_refreshed",
+                                refreshed_at, 0,
+                            )
+                        disc["fork_codex_instance_binding"] = fork_codex_binding_status
+                    if refreshed:
+                        fork_codex_adapter.watch_quota(False)
+                    next_codex_binding = now + min(config.idle_quota_interval, 60)
                 try:
                     # An exact known layout can still be observed from an isolated
                     # process namespace. The missing process evidence stays visible.
@@ -564,16 +994,51 @@ def observe_fork(config, store, once, mode, stop=None):
                         raise CloudCLIError("antigravity_cloudcli_login_required")
                     token_info = ANTIGRAVITY_TOKEN_FILE.stat()
                     generation = token_info.st_ino, token_info.st_mtime_ns
+                    if client is not None and token_generation != generation:
+                        try:
+                            disk_token = credential(
+                                "CLOUDCLI_ANTIGRAVITY_USER_TOKEN",
+                                default_file=ANTIGRAVITY_TOKEN_FILE,
+                                use_environment=False,
+                            )
+                        except ConfigError:
+                            disk_token = None
+                        if disk_token is not None and getattr(client, "_user_token", None) == disk_token:
+                            token_generation = generation
                     if client is None or token_generation != generation:
+                        prev_awaiting = (
+                            dict(fork_codex_recovery.awaiting_terminal)
+                            if fork_codex_recovery is not None
+                            else {}
+                        )
                         if client:
                             client.close()
-                        client = fork_client(config, authenticated=True)
+                        try:
+                            client = fork_client(
+                                config,
+                                authenticated=True,
+                                exclude_session=runtime.is_orchestrated_worker,
+                            )
+                        except TypeError:
+                            client = fork_client(config, authenticated=True)
                         token_generation = generation
                         adapter = AntigravityAdapter(
-                            client, interruption_policy=config.antigravity_interruption_policy,
+                            client,
+                            clock=lambda: time.time(),
+                            interruption_policy=config.antigravity_interruption_policy,
                         )
+                        fork_codex_recovery = CodexRecovery(
+                            client,
+                            Path(config.codex_auth_file).expanduser(),
+                            fork_codex_binding,
+                            clock=lambda: time.time(),
+                            allowed_origins=(FORK_CODEX_ORIGIN,),
+                            peer_origins_provider=peer_verified_origins,
+                            session_guard=fork_codex_session_guard,
+                        )
+                        fork_codex_recovery.awaiting_terminal.update(prev_awaiting)
                         scheduler.adapters["antigravity"] = adapter
-                        scheduler.session_state = lambda app_id: resume_target(client, runtime, app_id)
+                        scheduler.adapters["codex"] = fork_codex_adapter
                         quota.invalidate()
                     effective_policy = diagnostic.get(
                         "effective_interruption_policy", "operator_attested",
@@ -585,12 +1050,13 @@ def observe_fork(config, store, once, mode, stop=None):
                         for row in batch.cursors.get("runs", {}).values()
                     )
                     strict_live = mode in {"auto", "resume"} and diagnostic["strict_resume_ready"]
-                    live = strict_live and diagnostic["auto_ready"]
+                    codex_live = mode == "resume" or (mode == "auto" and fork_codex_binding_status == "verified")
+                    any_live = (strict_live and diagnostic.get("antigravity_auto_ready")) or codex_live
                     batch.discovery.update(
                         diagnostic,
                         instance="antigravity",
                         mode=mode,
-                        effective_mode=mode if live or mode == "dry-run" else "observe",
+                        effective_mode=mode if any_live or mode == "dry-run" else "observe",
                         quota_refresh_pending=quota.next_read == 0,
                     )
                     annotated = _annotate(
@@ -603,6 +1069,10 @@ def observe_fork(config, store, once, mode, stop=None):
                         freshness=config.quota_freshness,
                         should_stop=stop.is_set,
                     )
+                    if fork_codex_recovery is not None and _fork_codex_version_supported(
+                        current_facts.get("fork_version")
+                    ):
+                        annotated = fork_codex_recovery.enrich(annotated)
                     if any(
                         item.confirmed and item.error_code == STRUCTURED_QUOTA_ERROR_CODE
                         for item in annotated.events
@@ -610,11 +1080,14 @@ def observe_fork(config, store, once, mode, stop=None):
                         quota.invalidate()
                     scheduler.record_observations(annotated)
                     if not stop.is_set():
-                        scheduler.confirm_dispatches(
-                            lambda *args: confirm_resume(client, runtime, *args), stop.is_set,
-                        )
+                        def confirm_fork_dispatch(original, claimed_at, message):
+                            if original.provider == "codex" and fork_codex_recovery is not None:
+                                return fork_codex_recovery.confirm(original, claimed_at, message)
+                            return confirm_resume(client, runtime, original, claimed_at, message)
+
+                        scheduler.confirm_dispatches(confirm_fork_dispatch, stop.is_set)
                         due = (
-                            scheduler.next_quota_check("antigravity", eligible=dispatch_eligible)
+                            scheduler.next_quota_check("antigravity", eligible=agy_dispatch_eligible)
                             if strict_live or mode == "dry-run"
                             else None
                         )
@@ -626,38 +1099,103 @@ def observe_fork(config, store, once, mode, stop=None):
                                 scheduler.tick(
                                     stop.is_set,
                                     quota_changed="antigravity",
-                                    eligible=dispatch_eligible,
+                                    eligible=lambda s: s.provider == "antigravity" and review_eligible(s),
                                 )
-                        diagnostic = _runtime_diagnostic(
-                            store.read(),
+                        if _fork_codex_version_supported(current_facts.get("fork_version")):
+                            if not once:
+                                fork_codex_adapter.watch_quota(
+                                    scheduler.next_quota_check("codex", eligible=codex_dispatch_eligible) is not None
+                                )
+                                codex_quota_changed = codex_quota_changed or fork_codex_adapter.wait_for_quota_change(
+                                    0, stop,
+                                )
+                            if codex_live or mode == "dry-run":
+                                scheduler.tick(
+                                    stop.is_set,
+                                    quota_changed="codex" if codex_quota_changed else None,
+                                    eligible=lambda s: s.provider == "codex" and review_eligible(s),
+                                )
+                            codex_quota_changed = False
+                        now_ts = time.time()
+                        curr_state = store.read()
+                        agy_diag = _runtime_diagnostic(
+                            curr_state,
                             current_facts,
                             config=config,
                             snapshot=adapter.snapshot,
                             meter_reasons=adapter._meter_reasons,
-                            now=time.time(),
+                            now=now_ts,
                         )
-                        live = strict_live and diagnostic["auto_ready"]
-                        if (live and adapter.snapshot is not None and adapter.snapshot.status == "observed"
-                                and not stop.is_set()):
-                            scheduler.dispatch_next(
-                                dispatch_eligible, lambda original, text: send_resume(
+                        codex_diag = _fork_codex_diagnostic(
+                            curr_state,
+                            current_facts,
+                            config=config,
+                            binding_status=fork_codex_binding_status if fork_codex_binding_status != "unchecked" else None,
+                            peer_state=peer_store.read() if peer_store is not None else None,
+                            now=now_ts,
+                        )
+                        diagnostic = _merge_fork_diagnostics(agy_diag, codex_diag)
+                        any_live = (strict_live and diagnostic.get("antigravity_auto_ready")) or codex_live
+                        dispatched = None
+                        if any_live and not stop.is_set():
+                            def send_fork_resume(original, text):
+                                if original.provider == "codex":
+                                    return client.send_resume(
+                                        original,
+                                        text,
+                                        verify_turn=(
+                                            fork_codex_recovery.verify_turn
+                                            if fork_codex_recovery is not None
+                                            else None
+                                        ),
+                                    )
+                                return send_resume(
                                     client, runtime, public, current_facts, original, text, config.cloudcli_timeout,
-                                ),
+                                )
+
+                            dispatched = scheduler.dispatch_next(dispatch_eligible, send_fork_resume)
+                        if (
+                            mode != "resume"
+                            and not dispatched
+                            and not stop.is_set()
+                            and _fork_codex_version_supported(current_facts.get("fork_version"))
+                            and fork_codex_binding_status == "verified"
+                        ):
+                            peer_snap = _latest_codex_snapshot_dict(
+                                store.read(), peer_store.read() if peer_store is not None else {},
                             )
-                            diagnostic = _runtime_diagnostic(
-                                store.read(),
-                                current_facts,
-                                config=config,
-                                snapshot=adapter.snapshot,
-                                meter_reasons=adapter._meter_reasons,
-                                now=time.time(),
-                            )
+                            if not _valid_codex_quota_snapshot(
+                                peer_snap, freshness=config.idle_quota_interval, now=time.time(),
+                            ):
+                                scheduler.refresh_unbound("codex")
+                        now_ts = time.time()
+                        curr_state = store.read()
+                        agy_diag = _runtime_diagnostic(
+                            curr_state,
+                            current_facts,
+                            config=config,
+                            snapshot=adapter.snapshot,
+                            meter_reasons=adapter._meter_reasons,
+                            now=now_ts,
+                        )
+                        codex_diag = _fork_codex_diagnostic(
+                            curr_state,
+                            current_facts,
+                            config=config,
+                            binding_status=fork_codex_binding_status if fork_codex_binding_status != "unchecked" else None,
+                            peer_state=peer_store.read() if peer_store is not None else None,
+                            now=now_ts,
+                        )
+                        diagnostic = _merge_fork_diagnostics(agy_diag, codex_diag)
+                        any_live = (strict_live and diagnostic.get("antigravity_auto_ready")) or (
+                            codex_live and diagnostic.get("codex_auto_ready")
+                        )
                         with store.edit() as state:
                             state["discovery"].update(
                                 diagnostic,
                                 instance="antigravity",
                                 mode=mode,
-                                effective_mode=mode if live or mode == "dry-run" else "observe",
+                                effective_mode=mode if any_live or mode == "dry-run" else "observe",
                                 quota_refresh_pending=quota.next_read == 0,
                             )
                 except (CloudCLIError, ConfigError, OSError) as error:
@@ -682,14 +1220,37 @@ def observe_fork(config, store, once, mode, stop=None):
                                 live=live_notice)
                 if once:
                     break
-                stop.wait(min(config.poll_interval, 0.25) if pending_replay else config.poll_interval)
+                next_codex_due = scheduler.next_quota_check("codex", eligible=codex_dispatch_eligible)
+                wait_delay = min(config.poll_interval, 0.25) if pending_replay else config.poll_interval
+                if next_codex_due is not None:
+                    wait_delay = min(wait_delay, max(0.0, next_codex_due - time.time()))
+                if (
+                    _fork_codex_version_supported(current_facts.get("fork_version"))
+                    and next_codex_due is not None
+                    and not pending_replay
+                ):
+                    fork_codex_adapter.watch_quota(True)
+                    codex_quota_changed = fork_codex_adapter.wait_for_quota_change(wait_delay, stop)
+                else:
+                    fork_codex_adapter.watch_quota(False)
+                    stop.wait(wait_delay)
     finally:
+        fork_codex_adapter.watch_quota(False)
         public.close()
         if client:
             client.close()
+        if peer_client:
+            peer_client.close()
 
 
 def _send_notice(content):
+    if "Provider：codex" in content or "Fork Codex" in content:
+        title = (
+            "CloudCLIAutoResume · Fork"
+            if "antigravity" in content
+            else "CloudCLIAutoResume · Fork Codex"
+        )
+        return send_wechat(title, content)
     return send_wechat("CloudCLIAutoResume · Antigravity", content)
 
 
@@ -875,11 +1436,200 @@ def _daemon_mode_info(config, store, state, *, live_ready=None):
     }
 
 
+def build_three_scenarios_summary(
+    config,
+    main_store: StateStore,
+    f_store: StateStore,
+    *,
+    prod_binding_status: str | None = None,
+    prod_quota: dict | QuotaSnapshot | None = None,
+    prod_authenticated: bool | None = None,
+    fork_diag: dict | None = None,
+    now: float | None = None,
+    strict_freshness: bool = False,
+) -> dict:
+    ts = time.time() if now is None else now
+    main_state = main_store.read()
+    fork_state = f_store.read()
+    main_disc = main_state.get("discovery", {})
+    fork_disc = fork_state.get("discovery", {})
+
+    # 1. Official CloudCLI (3001) Codex
+    prod_tasks = [
+        t for t in main_state.get("tasks", {}).values()
+        if (t.get("session") or {}).get("provider") == "codex"
+    ]
+    prod_waiting = sum(t.get("status") in {"waiting_quota", "ready"} for t in prod_tasks)
+    prod_freshness = _diagnostic_freshness(
+        config,
+        marked_waiting=prod_waiting,
+        strict_freshness=bool(strict_freshness and prod_quota is not None),
+    )
+    p_bstatus = prod_binding_status
+    if p_bstatus is None:
+        if config is not None:
+            p_bstatus = build_official_codex_binding(config, instance_only=True).instance_status()
+        else:
+            p_bstatus = main_disc.get("codex_instance_binding", "unchecked")
+    p_snap = prod_quota if prod_quota is not None else _latest_codex_snapshot_dict(main_state)
+    p_quota_ok = _valid_codex_quota_snapshot(p_snap, freshness=prod_freshness, now=ts)
+    p_snap_dict = p_snap if isinstance(p_snap, dict) or p_snap is None else asdict(p_snap)
+    p_conn_ok = (
+        prod_authenticated is True
+        if prod_authenticated is not None
+        else main_disc.get("connection") == "connected"
+    )
+    prod_blocking = []
+    if not p_conn_ok:
+        prod_blocking.append(str(main_disc.get("connection") or "cloudcli_unauthenticated"))
+    if p_bstatus != "verified":
+        prod_blocking.append(p_bstatus)
+    if not p_quota_ok:
+        prod_blocking.append((p_snap_dict or {}).get("reason") or "codex_quota_unverified")
+    prod_ready = bool(p_conn_ok and p_bstatus == "verified" and p_quota_ok)
+
+    # 2 & 3. Fork (3102) Codex and Antigravity
+    if fork_diag is not None:
+        f_providers = fork_diag.get("providers") or {}
+        f_codex = f_providers.get("codex") or {}
+        f_agy = f_providers.get("antigravity") or {}
+        fork_codex_ready = bool(f_codex.get("auto_ready"))
+        fork_codex_binding = f_codex.get("instance_binding", "unchecked")
+        fork_codex_unrestricted = bool(f_codex.get("unrestricted_resume_ready"))
+        fork_codex_quota = f_codex.get("quota_status", "unavailable")
+        fork_codex_blocking = list(f_codex.get("blocking_reasons", ()))
+        fork_agy_ready = bool(f_agy.get("auto_ready"))
+        fork_agy_unrestricted = bool(f_agy.get("strict_unrestricted_ready"))
+        fork_agy_blocking = list(f_agy.get("blocking_reasons", ()))
+        fork_runtime_status = fork_diag.get("fork_runtime", "unchecked")
+        fork_agy_policy = fork_diag.get("effective_interruption_policy", "operator_attested")
+        fork_agy_meters = list(fork_diag.get("verified_meters", ()))
+    else:
+        f_runtime = fork_disc.get("fork_runtime", "unchecked")
+        f_ver = fork_disc.get("fork_version")
+        f_facts = {
+            "status": f_runtime,
+            "fork_version": f_ver,
+            "agy_version": fork_disc.get("agy_version"),
+            "strict_resume": bool(fork_disc.get("strict_resume_ready")),
+            "strict_unrestricted_resume": bool(fork_disc.get("strict_unrestricted_ready")),
+            "structured_quota": bool(fork_disc.get("structured_quota_ready")),
+            "structured_quota_version": fork_disc.get("structured_quota_version", 0),
+        }
+        fork_conn = fork_disc.get("connection")
+        fork_auth_ok = ANTIGRAVITY_TOKEN_FILE.exists() and fork_conn == "connected"
+        agy_d = _runtime_diagnostic(fork_state, f_facts, config=config, now=ts, strict_freshness=False)
+        f_bstatus = None
+        if config is not None and _fork_codex_version_supported(f_ver):
+            f_bstatus = build_fork_codex_binding(config).instance_status()
+        codex_d = _fork_codex_diagnostic(
+            fork_state,
+            f_facts,
+            config=config,
+            binding_status=f_bstatus,
+            peer_state=main_state,
+            now=ts,
+            strict_freshness=False,
+            authenticated=fork_auth_ok,
+        )
+        merged = _merge_fork_diagnostics(agy_d, codex_d, authenticated=fork_auth_ok)
+        if not fork_auth_ok and fork_conn and fork_conn != "connected":
+            for p_entry in merged["providers"].values():
+                reasons = p_entry["blocking_reasons"]
+                if fork_conn not in reasons:
+                    reasons.insert(0, str(fork_conn))
+        f_codex = merged["providers"]["codex"]
+        f_agy = merged["providers"]["antigravity"]
+        fork_codex_ready = bool(f_codex["auto_ready"])
+        fork_codex_binding = f_codex["instance_binding"]
+        fork_codex_unrestricted = bool(f_codex["unrestricted_resume_ready"])
+        fork_codex_quota = f_codex["quota_status"]
+        fork_codex_blocking = list(f_codex["blocking_reasons"])
+        fork_agy_ready = bool(f_agy["auto_ready"])
+        fork_agy_unrestricted = bool(f_agy["strict_unrestricted_ready"])
+        fork_agy_blocking = list(f_agy["blocking_reasons"])
+        fork_runtime_status = merged["fork_runtime"]
+        fork_agy_policy = merged["effective_interruption_policy"]
+        fork_agy_meters = list(merged["verified_meters"])
+
+    fork_codex_tasks = [
+        t for t in fork_state.get("tasks", {}).values()
+        if (t.get("session") or {}).get("provider") == "codex"
+    ]
+    fork_agy_tasks = [
+        t for t in fork_state.get("tasks", {}).values()
+        if (t.get("session") or {}).get("provider", "antigravity") == "antigravity"
+    ]
+
+    def _counts(rows):
+        rf = sum(
+            t["status"] == "needs_attention"
+            and (t.get("failure_stage") == "resume_failed" or t.get("dispatch") is not None)
+            for t in rows
+        )
+        na = sum(t["status"] == "needs_attention" for t in rows) - rf
+        return {
+            "waiting": sum(t["status"] == "waiting_quota" for t in rows),
+            "ready": sum(t["status"] == "ready" for t in rows),
+            "dispatching": sum(t["status"] in {"dispatching", "accepted"} for t in rows),
+            "resumed": sum(t["status"] == "resumed" for t in rows),
+            "resume_failed": rf,
+            "needs_attention": na,
+            "observed": sum(t["status"] == "observed" for t in rows),
+        }
+
+    return {
+        "production_codex": {
+            "origin": config.cloudcli_url if config is not None else "http://127.0.0.1:3001",
+            "instance": "production",
+            "provider": "codex",
+            "auto_ready": prod_ready,
+            "unrestricted_resume_ready": p_bstatus == "verified",
+            "instance_binding": p_bstatus,
+            "instance_binding_category": describe_binding_status(p_bstatus),
+            "quota_status": (p_snap_dict or {}).get("status", "unavailable"),
+            "blocking_reasons": prod_blocking,
+            "tasks": _counts(prod_tasks),
+        },
+        "fork_codex": {
+            "origin": FORK_URL,
+            "instance": "antigravity",
+            "provider": "codex",
+            "auto_ready": fork_codex_ready,
+            "unrestricted_resume_ready": fork_codex_unrestricted,
+            "fork_runtime": fork_runtime_status,
+            "instance_binding": fork_codex_binding,
+            "instance_binding_category": describe_binding_status(fork_codex_binding),
+            "quota_status": fork_codex_quota,
+            "blocking_reasons": fork_codex_blocking,
+            "tasks": _counts(fork_codex_tasks),
+        },
+        "fork_antigravity": {
+            "origin": FORK_URL,
+            "instance": "antigravity",
+            "provider": "antigravity",
+            "auto_ready": fork_agy_ready,
+            "unrestricted_resume_ready": fork_agy_unrestricted,
+            "fork_runtime": fork_runtime_status,
+            "effective_interruption_policy": fork_agy_policy,
+            "verified_meters": fork_agy_meters,
+            "blocking_reasons": fork_agy_blocking,
+            "tasks": _counts(fork_agy_tasks),
+        },
+    }
+
+
 def check_fork(config, store, query_quota, session_id=None, *, startup_wait=None):
     runtime, public = ForkRuntime(), fork_client(config)
+    peer_store = _main_store_for_fork(store)
+    official_binding = build_official_codex_binding(config, instance_only=True)
+    fork_codex_binding = build_fork_codex_binding(
+        config, fork_root=runtime.root, official_binding=official_binding,
+    )
     client = None
     wait_budget = _startup_wait_budget(config) if startup_wait is None else max(0.0, float(startup_wait))
     state = store.read()
+    peer_state = peer_store.read() if peer_store is not None else {}
     mode_info = _daemon_mode_info(config, store, state)
     cached_snapshot = state.get("snapshots", {}).get("antigravity:unbound")
     cached_observed_at = cached_snapshot.get("observed_at") if isinstance(cached_snapshot, dict) else None
@@ -894,6 +1644,7 @@ def check_fork(config, store, query_quota, session_id=None, *, startup_wait=None
     try:
         facts = runtime.inspect(public, startup_wait=wait_budget)
         state = store.read()
+        peer_state = peer_store.read() if peer_store is not None else {}
         cached_snapshot = state.get("snapshots", {}).get("antigravity:unbound")
         cached_observed_at = cached_snapshot.get("observed_at") if isinstance(cached_snapshot, dict) else None
         if record_runtime(state, facts, time.time()) == "fork_restart_required":
@@ -904,8 +1655,27 @@ def check_fork(config, store, query_quota, session_id=None, *, startup_wait=None
                 "structured_quota": False,
                 "structured_quota_version": 0,
             }
-        diag = _runtime_diagnostic(state, facts, config=config, now=time.time())
-        mode_info = _daemon_mode_info(config, store, state, live_ready=diag["auto_ready"])
+        now_ts = time.time()
+        agy_diag = _runtime_diagnostic(state, facts, config=config, now=now_ts)
+        fork_codex_supported = _fork_codex_version_supported(facts.get("fork_version"))
+        fork_bstatus = None
+        if fork_codex_supported and facts["status"] == "verified" and not agy_diag["instance_quarantined"]:
+            fork_bstatus, _ = fork_codex_binding.check_instance(
+                refresh_timeout=config.quota_timeout if query_quota else None,
+                persist=False,
+            )
+        codex_diag = _fork_codex_diagnostic(
+            state,
+            facts,
+            config=config,
+            binding_status=fork_bstatus,
+            peer_state=peer_state,
+            now=now_ts,
+            authenticated=ANTIGRAVITY_TOKEN_FILE.exists(),
+        )
+        diag = _merge_fork_diagnostics(agy_diag, codex_diag, authenticated=ANTIGRAVITY_TOKEN_FILE.exists())
+        any_live_ready = bool(diag["antigravity_auto_ready"] or diag["codex_auto_ready"])
+        mode_info = _daemon_mode_info(config, store, state, live_ready=any_live_ready)
         result = {
             "instance": "antigravity",
             "origin": FORK_URL,
@@ -917,11 +1687,21 @@ def check_fork(config, store, query_quota, session_id=None, *, startup_wait=None
         if facts["status"] not in {"verified", "fork_process_unavailable"} or result["instance_quarantined"]:
             if facts["status"] in _TRANSIENT_STARTUP_STATUSES:
                 result["cloudcli"] = {"connection": facts["status"]}
+            if peer_store is not None:
+                result["scenarios"] = build_three_scenarios_summary(
+                    config, peer_store, store, fork_diag=diag, now=now_ts,
+                )
             return result
         if not ANTIGRAVITY_TOKEN_FILE.exists():
             result["cloudcli"] = {"connection": "antigravity_cloudcli_login_required"}
             result["auto_ready"] = False
+            result["antigravity_auto_ready"] = False
+            result["codex_auto_ready"] = False
             result.update(_daemon_mode_info(config, store, state, live_ready=False))
+            if peer_store is not None:
+                result["scenarios"] = build_three_scenarios_summary(
+                    config, peer_store, store, fork_diag=result, now=now_ts,
+                )
             return result
         client = fork_client(config, authenticated=True)
         result["cloudcli"] = client.check()
@@ -930,23 +1710,64 @@ def check_fork(config, store, query_quota, session_id=None, *, startup_wait=None
         )
         if query_quota:
             adapter.snapshot = adapter.read_quota()
+            live_codex_snap = None
+            shared_prod_quota = None
+            if fork_codex_supported:
+                f_scope = fork_codex_binding.instance_scope() if fork_bstatus == "verified" else None
+                live_codex_snap = build_codex_adapter(config, fork_codex_binding).read_quota(f_scope)
+                result["codex_quota"] = asdict(live_codex_snap)
+                if f_scope is None or live_codex_snap.scope != f_scope:
+                    live_codex_snap = replace(
+                        live_codex_snap, status="unknown", reason=live_codex_snap.reason or "codex_scope_unverified",
+                    )
+                elif fork_codex_binding.same_verified_account(official_binding):
+                    shared_prod_quota = live_codex_snap
+            now_ts = time.time()
             state = store.read()
-            live_diag = _runtime_diagnostic(
+            peer_state = peer_store.read() if peer_store is not None else {}
+            live_agy_diag = _runtime_diagnostic(
                 state,
                 facts,
                 config=config,
                 snapshot=adapter.snapshot,
                 meter_reasons=adapter._meter_reasons,
-                now=time.time(),
+                now=now_ts,
                 strict_freshness=True,
             )
+            live_codex_diag = _fork_codex_diagnostic(
+                state,
+                facts,
+                config=config,
+                binding_status=fork_bstatus,
+                codex_snapshot=live_codex_snap,
+                peer_state=peer_state,
+                now=now_ts,
+                strict_freshness=True,
+                authenticated=True,
+            )
+            live_diag = _merge_fork_diagnostics(live_agy_diag, live_codex_diag, authenticated=True)
+            any_live_ready = bool(live_diag["antigravity_auto_ready"] or live_diag["codex_auto_ready"])
             result.update(
-                _daemon_mode_info(config, store, state, live_ready=live_diag["auto_ready"]),
+                _daemon_mode_info(config, store, state, live_ready=any_live_ready),
                 **live_diag,
             )
             result["quota_source"] = "live_query"
             result["quota_observed_at"] = adapter.snapshot.observed_at
             result["quota"] = asdict(adapter.snapshot)
+            if peer_store is not None:
+                result["scenarios"] = build_three_scenarios_summary(
+                    config,
+                    peer_store,
+                    store,
+                    prod_quota=shared_prod_quota,
+                    fork_diag=result,
+                    now=now_ts,
+                    strict_freshness=True,
+                )
+        elif peer_store is not None:
+            result["scenarios"] = build_three_scenarios_summary(
+                config, peer_store, store, fork_diag=result, now=time.time(), strict_freshness=False,
+            )
         if session_id is not None:
             session_info = inspect_session(client, runtime, session_id)
             if session_info.get("mapping") == "matched":

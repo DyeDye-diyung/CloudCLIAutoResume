@@ -45,7 +45,11 @@ class _Service:
         self.frames = []
         self.processing = True
         self.background = False
+        self.can_interrupt = True
+        self.reporting = False
+        self.orchestration_parent = None
         self.fork = fork
+        self.fork_version = "2.36.0"
         self.stream_epoch = "epoch-a"
         self.run_id = "run-a"
         self.replay_after = 0
@@ -126,10 +130,15 @@ class _Service:
                 },
                 *self.extra_projects,
             ]
+        if path == "/health":
+            return 200, {"status": "ok", "version": self.fork_version if self.fork else "1.37.13"}
         if path == "/api/projects/project%2Fa/sessions":
+            row = {"id": _APP_ID, "provider": self.provider}
+            if self.orchestration_parent:
+                row["orchestrationParentSessionId"] = self.orchestration_parent
             return 200, {
                 "projectId": _PROJECT_ID,
-                "sessions": [{"id": _APP_ID, "provider": self.provider}],
+                "sessions": [row],
                 "sessionMeta": {"hasMore": False, "total": 2},
             }
         if path == "/api/providers/sessions/running":
@@ -141,11 +150,15 @@ class _Service:
                     "startedAt": self.started_ms,
                     "lastSeq": self.last_seq,
                 }
+                if not self.can_interrupt:
+                    session["canInterrupt"] = False
+                if self.reporting:
+                    session["reporting"] = True
                 if self.background:
                     session["tasks"] = [{"privateDetail": "do-not-disclose"}]
                     if not self.processing:
                         session.update(background=True, canInterrupt=False)
-                if self.fork and self.processing:
+                if self.fork and self.processing and self.can_interrupt and self.run_id is not None:
                     session["runId"] = self.run_id
                 sessions.append(session)
             return 200, _success({"sessions": sessions})
@@ -265,17 +278,38 @@ class CloudCLITest(unittest.TestCase):
     def test_fork_observes_its_run_and_never_subscribes_to_shared_codex(self):
         fork = self.service(fork=True)
         first = fork.client.poll({})
+        # 1. External mirror Codex runs (canInterrupt=False / no runId) and reporting/worker runs are ignored.
+        fork.can_interrupt = False
         fork.start_after(first, seq=42)
         shared = fork.client.poll(first.cursors)
         self.assertEqual(shared.discovery["running_by_provider"], {"codex": 1})
         self.assertEqual(shared.events, [])
         self.assertEqual(fork.subscriptions, [])
 
+        # 2. Foreground Codex runs owned by the fork (with runId) ARE observed with active-model settings.
+        fork.can_interrupt = True
+        fork.started_ms += 1
+        fork.replay_after = 40
+        fork.frames = [fork.frame(41), fork.complete(42)]
+        codex_batch = fork.client.poll(shared.cursors)
+        self.assertEqual([event.kind for event in codex_batch.events], ["started", "failed"])
+        self.assertEqual(codex_batch.events[-1].session.provider, "codex")
+        self.assertEqual(codex_batch.events[-1].session.model, "synthetic-model")
+        self.assertEqual(codex_batch.events[-1].session.effort, "medium")
+        self.assertEqual(codex_batch.events[-1].session.permission_mode, "acceptEdits")
+        self.assertEqual(codex_batch.events[-1].run_id, fork.run_id)
+        self.assertAlmostEqual(codex_batch.events[-1].started_at, fork.started_ms / 1000.0, places=3)
+
+        # 3. Foreground Antigravity runs continue to observe and still reject generic CloudCLIClient.send_resume.
+        fork.client.close()
+        fork.subscriptions.clear()
         fork.provider = "antigravity"
+        fork.run_id = "run-agy"
+        fork.started_ms += 1
         fork.client._next_discovery = 0
         fork.replay_after = 40
         fork.frames = [fork.frame(40, "error"), fork.frame(41), fork.complete(42)]
-        batch = fork.client.poll(shared.cursors)
+        batch = fork.client.poll(codex_batch.cursors)
         self.assertEqual([event.kind for event in batch.events], ["started", "failed"])
         self.assertTrue(batch.events[-1].coverage_complete)
         self.assertEqual(batch.events[-1].run_id, fork.run_id)

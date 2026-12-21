@@ -1,6 +1,10 @@
 # CloudCLIAutoResume
 
-面向 CloudCLI 的 Python 侧车。全局发现现有和新增项目及会话。默认只读观察。启用 `auto` 并通过宿主账户核验后，Codex 按同一 ChatGPT 订阅的共享额度排队，通过 CloudCLI 原生 WebSocket 恢复满足条件的原会话。
+面向 CloudCLI 的单实例 Python 侧车。全局发现现有和新增项目及会话，默认只读观察；启用 `auto` 并通过各入口宿主核验后，统一覆盖以下三个生产场景的额度耗尽无人值守自动续跑（均支持普通模式与 `bypassPermissions` 无限制模式）：
+
+1. 官方 CloudCLI（`http://127.0.0.1:3001`）中的 Codex。
+2. 新 fork（`http://127.0.0.1:3102`，`v2.32.0+` 个人维护分支）中的 Codex（`codex app-server`）。
+3. 新 fork（`http://127.0.0.1:3102`）中的 Antigravity（`structured_auto` 结构化机器码自动识别 + 人工标记兜底）。
 
 ## 安装与运行
 
@@ -58,7 +62,7 @@ python -m cloudcli_autoresume check --auto-ready
 
 在 `auto` 模式下，原路径上的 Codex 可执行文件更新或已识别的本地设置变动后，侧车会自动复核实例绑定。项目受信任状态、默认模型和沙箱为此类本地设置。侧车使用 Codex 的只读额度接口检查原 ChatGPT 账号及计量范围，并核对 CloudCLI 选择的实际可执行文件。绑定保存成功后通过现有微信 webhook 通知一次。复核期间或证据不足时，侧车继续观察，原因可用 `status` 查看。配置变动后，只有重新核验完成后开始的轮次具备自动续跑资格。
 
-首次绑定或变动超出自动复核范围时，选择 `AutoResume-Test-01` 按[第三阶段宿主采集步骤](PHASE3REPORT.md)重新核对，并在命令增加 `--instance`。宿主上可用 `python -m cloudcli_autoresume.providers.binding --promote-instance` 将仍有效的第三阶段绑定升级为实例绑定。绑定状态保留在仓库外。同安装的 CloudCLI 重启可复用已验证的身份和运行时证据。不同项目或模型共用经验证的一个账户额度快照。服务商若报告无法确认的独立计量范围，相关任务转人工。Claude Code、OpenCode、Cursor 仅观测。官方生产 CloudCLI 继续独占 Codex 自动恢复。
+首次绑定或变动超出自动复核范围时，选择 `AutoResume-Test-01` 按[第三阶段宿主采集步骤](PHASE3REPORT.md)重新核对，并在命令增加 `--instance`。宿主上可用 `python -m cloudcli_autoresume.providers.binding --promote-instance` 将仍有效的第三阶段绑定升级为实例绑定。新 fork（`3102`）中的 Codex 使用独立核验的 `~/.config/cloudcli-autoresume/fork-codex-binding.json`（核对 fork 进程干净环境、`codex-cli-path.js` 实际解析到的二进制、`cloudcli / vscode` 客户端身份及零 Token 消耗的只读额度 RPC，绝不直接复用未核验的官方绑定，也不回放绑定建立前的历史失败任务）。两个 CloudCLI 入口共享同一原生 Codex 线程但网页 `app_id` 不同时，严格遵守“从哪个入口发起就从哪个入口恢复”，并通过跨状态锁保证同一次失败最多自动续跑一次；任一入口发生人工继续、取消、归档、权限/模型/推理等级变更或更新轮次时自动停止原等待任务。Claude Code、OpenCode、Cursor 仅观测。
 
 每个任务独立保存实际失败轮次的模型、推理等级、原权限（含普通 `default`、编辑 `acceptEdits`、无限制 `bypassPermissions`）及其它有效选项。仅当原始失败轮次有可信同轮原生或服务端执行证据证明其权限、等待期间未被切换或撤销权限且身份与设置完全匹配时，自动沿用原权限继续；禁止错误提权或悄悄降级重发。恢复前复核双 ID、路径、活动状态、原参数、计量和所有阻塞窗口，发送时明确指定原模型、推理等级和权限。项目或 Provider 映射由 CloudCLI 根据精确 app ID 解析。候选与实际恢复使用相同资格条件。模型不可用或参数缺失、变化、恢复后无法确认时，保留状态并提示人工。第三阶段隔离模式 `resume` 仍可通过 `resume_session_ids` 指定测试会话。`auto` 无需填写此项。
 
@@ -87,9 +91,9 @@ pm2 save
 - `observed` 表示已观察到中断或缺口，证据尚不完整。`waiting_quota` 等待可确认的额度。`ready` 是只读候选。`needs_attention` 需要人工核对。`accepted` 表示已观察到原生接纳，`resumed` 表示已有同线程新轮次的运行证据。
 - 常规查询和普通会话结束不触发通知。额度事件按窗口合并，观察模式使用本地日志，默认使用北京时间。
 
-## Antigravity 人工标记与自动续跑
+## 新 fork（Antigravity 与 Fork Codex）观察与自动续跑
 
-同一个 PM2 侧车观察 fork `127.0.0.1:3102`。fork 使用独立 JWT、游标和 `<state_dir>/antigravity/`，只订阅 Antigravity 运行。生产入口继续负责 Codex。Antigravity 使用已核验实例内的模型组计量，服务不采集或比较 Google 账号标识。更换 agy 登录前请取消或处理旧等待任务。
+同一个 PM2 侧车观察 fork `127.0.0.1:3102`。fork 使用独立 JWT、游标和 `<state_dir>/antigravity/`，同时观察该入口自有的前台 Antigravity 运行与前台 Codex 运行（忽略无 `runId` / `canInterrupt: false` 的外部镜像运行、`reporting: true` 后台汇报及 `execution_tasks` 编排子任务）。`check` 与 `status` 均包含 `scenarios` 字段，独立列出 `production_codex`、`fork_codex`、`fork_antigravity` 三个场景的就绪状态、无限制模式支持与阻塞原因；在 `v2.32.0+` fork 上，`check --instance antigravity --auto-ready` 要求 Antigravity 与 Fork Codex 均就绪才会判定整实例 `auto_ready: true`。Antigravity 使用已核验实例内的模型组计量，服务不采集或比较 Google 账号标识。更换 agy 登录前请取消或处理旧等待任务。
 
 在 fork 中确认中断确由额度造成，然后依次核对和标记原轮次：
 

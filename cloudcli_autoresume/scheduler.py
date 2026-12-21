@@ -1,6 +1,8 @@
 """Persistent observer and single-attempt resume scheduler."""
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, replace
 from collections.abc import Callable
+import fcntl
 import time
 from uuid import uuid4
 
@@ -50,14 +52,87 @@ def cancel_task(store: StateStore, task_id: str, now: float) -> bool:
 
 
 class Scheduler:
-    def __init__(self, store, config: Config, adapters, session_state, clock=time.time, *, manual_review=None):
+    def __init__(
+        self,
+        store,
+        config: Config,
+        adapters,
+        session_state,
+        clock=time.time,
+        *,
+        manual_review=None,
+        peer_store: StateStore | None = None,
+        peer_reconcile: Callable[[Session, dict | None], str] | None = None,
+        peer_baseline_capture: Callable[[Session], dict | None] | None = None,
+    ):
         self.store = store
         self.config = config
         self.adapters = adapters
         self.session_state: Callable[[str], Session | None] = session_state
         self.clock = clock
         self.manual_review = manual_review
+        self.peer_store = peer_store
+        self.peer_reconcile = peer_reconcile
+        self.peer_baseline_capture = peer_baseline_capture
         self.auto_since = None
+
+    @contextmanager
+    def _cross_store_lock(self):
+        if self.peer_store is None:
+            yield
+            return
+        mine = self.store.directory.resolve(strict=False)
+        theirs = self.peer_store.directory.resolve(strict=False)
+        root_dir = mine if theirs.is_relative_to(mine) else (
+            theirs if mine.is_relative_to(theirs) else sorted((mine, theirs), key=str)[0]
+        )
+        with StateStore(root_dir)._lock("codex_dispatch.lock", fcntl.LOCK_EX):
+            yield
+
+    @staticmethod
+    def _same_native_codex_thread(task: dict, session: Session) -> bool:
+        task_session = task.get("session") or {}
+        return (
+            session.provider == "codex"
+            and bool(session.provider_id)
+            and task_session.get("provider") == "codex"
+            and task_session.get("provider_id") == session.provider_id
+        )
+
+    def _supersede_peer_codex_tasks(self, event: RunEvent, now: float) -> None:
+        if (
+            self.peer_store is None
+            or event.session.provider != "codex"
+            or not event.session.provider_id
+            or event.kind not in {"started", "completed", "cancelled", "approval"}
+        ):
+            return
+        with self.peer_store.edit() as peer_state:
+            for peer_task in peer_state["tasks"].values():
+                if (
+                    self._same_native_codex_thread(peer_task, event.session)
+                    and peer_task["status"] in ACTIVE
+                    and event.observed_at >= peer_task["interrupted_at"]
+                ):
+                    status = "cancelled" if event.kind == "cancelled" else "superseded"
+                    peer_task.update(status=status, reason=f"peer_session_{event.kind}", closed_at=now)
+
+    @staticmethod
+    def _peer_handles_codex_turn(peer_state: dict | None, session: Session, turn_id: str | None) -> bool:
+        if not peer_state or session.provider != "codex" or not session.provider_id or not turn_id:
+            return False
+        for peer_task in peer_state["tasks"].values():
+            if not Scheduler._same_native_codex_thread(peer_task, session):
+                continue
+            if peer_task.get("turn_id") != turn_id:
+                continue
+            if (
+                peer_task.get("dispatch") is not None
+                or peer_task.get("resumed_at") is not None
+                or peer_task.get("status") in {"waiting_quota", "ready", "dispatching", "accepted", "resumed"}
+            ):
+                return True
+        return False
 
     def start_auto(self):
         with self.store.edit() as state:
@@ -74,25 +149,67 @@ class Scheduler:
                     task["next_check_at"] = min(task["next_check_at"], limit)
 
     def record_observations(self, batch) -> None:
-        with self.store.edit() as state:
+        # Capture peer baselines BEFORE acquiring any file locks so cross-entry HTTP I/O
+        # never blocks state.lock or codex_dispatch.lock.
+        peer_baselines: dict[tuple[str, str], dict | None] = {}
+        if self.peer_baseline_capture is not None:
             for event in batch.events:
-                self._record_event(state, event)
-            state["cursors"] = batch.cursors
-            state["discovery"] = batch.discovery
-            self._prune(state, self.clock())
+                sess = event.session
+                if (
+                    sess.provider == "codex"
+                    and event.kind in {"failed", "observed"}
+                    and event.confirmed
+                    and sess.provider_id
+                    and event.turn_id
+                ):
+                    bkey = (sess.provider_id, event.turn_id)
+                    if bkey not in peer_baselines:
+                        peer_baselines[bkey] = self.peer_baseline_capture(
+                            replace(sess, latest_turn_id=event.turn_id, latest_status=event.kind)
+                        )
+        has_codex_events = (
+            self.peer_store is not None
+            and any(event.session.provider == "codex" for event in batch.events)
+        )
+        lock_ctx = self._cross_store_lock() if has_codex_events else nullcontext()
+        with lock_ctx:
+            # Read peer_store BEFORE self.store.edit() so two state.lock descriptors are never nested.
+            peer_state = self.peer_store.read() if has_codex_events else None
+            with self.store.edit() as state:
+                for event in batch.events:
+                    self._record_event(
+                        state, event, peer_state=peer_state, peer_baselines=peer_baselines,
+                    )
+                state["cursors"] = batch.cursors
+                state["discovery"] = batch.discovery
+                self._prune(state, self.clock())
+            if has_codex_events:
+                now = self.clock()
+                for event in batch.events:
+                    self._supersede_peer_codex_tasks(event, now)
 
     def record_manual_interruption(self, state, event):
         """Queue one operator-attested interruption in the caller's state transaction."""
         return self._record_event(state, event)
 
-    def _record_event(self, state: dict, event: RunEvent) -> None:
+    def _record_event(
+        self,
+        state: dict,
+        event: RunEvent,
+        *,
+        peer_state: dict | None = None,
+        peer_baselines: dict[tuple[str, str], dict | None] | None = None,
+    ) -> None:
         session = event.session
         now = self.clock()
         if event.observed_at < now - self.config.terminal_retention:
             return
         matches = [
             task for task in state["tasks"].values()
-            if task["session"]["app_id"] == session.app_id and task["session"]["provider"] == session.provider
+            if (
+                (task["session"]["app_id"] == session.app_id and task["session"]["provider"] == session.provider)
+                or self._same_native_codex_thread(task, session)
+            )
         ]
         for task in matches:
             if (task["status"] in ACTIVE and event.observed_at >= task["interrupted_at"]
@@ -155,6 +272,24 @@ class Scheduler:
             return
         candidate_session = replace(session, latest_turn_id=event.turn_id, latest_status=event.kind)
         can_wait, reason = self._can_wait(adapter, event, limit, candidate_session)
+        peer_baseline = None
+        if can_wait and candidate_session.provider == "codex":
+            effective_peer_state = (
+                peer_state
+                if peer_state is not None
+                else (self.peer_store.read() if self.peer_store is not None else None)
+            )
+            if self._peer_handles_codex_turn(effective_peer_state, candidate_session, event.turn_id):
+                can_wait, reason = False, "peer_entry_already_handling_turn"
+            elif self.peer_baseline_capture is not None:
+                bkey = (candidate_session.provider_id or "", event.turn_id or "")
+                if peer_baselines is not None and bkey in peer_baselines:
+                    peer_baseline = peer_baselines[bkey]
+                else:
+                    peer_baseline = self.peer_baseline_capture(candidate_session)
+                if isinstance(peer_baseline, dict) and peer_baseline.get("blocked_reason"):
+                    can_wait, reason = False, str(peer_baseline["blocked_reason"])
+                    peer_baseline = None
         old_group_id = None
         if duplicate is None:
             task_id = uuid4().hex
@@ -180,6 +315,10 @@ class Scheduler:
             noticed_reset=limit.retry_at, reset_noticed=limit.retry_at is not None, next_check_at=None,
             retry_deadline_at=event.observed_at + self.config.max_wait_age,
         )
+        if peer_baseline is not None:
+            task["peer_baseline"] = peer_baseline
+        else:
+            task.pop("peer_baseline", None)
         if can_wait:
             reset_check = (limit.retry_at + self.config.reset_buffer) if limit.retry_at is not None else now
             task["next_check_at"] = min(max(now, reset_check), now + self.config.waiting_quota_interval,
@@ -206,6 +345,7 @@ class Scheduler:
                     if isinstance(pending, dict) and isinstance(pending.get("kinds"), list):
                         pending["kinds"] = [k for k in pending["kinds"] if k != "needs_attention"]
         elif (self.manual_review and self.manual_review(session) and limit.confirmed
+              and reason != "peer_entry_already_handling_turn"
               and (limit.resumable or limit.kind in {"credits_exhausted", "antigravity_credits_exhausted"})
               and event.turn_id and event.run_id and event.coverage_complete):
             self._attach_group(state, task, now)
@@ -301,6 +441,8 @@ class Scheduler:
                 continue
             current = self.session_state(original.app_id)
             session_action = self._reconcile(original, current)
+            if session_action == "match" and original.provider == "codex" and self.peer_reconcile is not None:
+                session_action = self.peer_reconcile(original, task.get("peer_baseline"))
             if session_action == "superseded":
                 self._update(task, close="superseded")
                 continue
@@ -458,10 +600,12 @@ class Scheduler:
     def dispatch_next(self, eligible, send):
         """Persist one send attempt per launch interval before touching the transport."""
         now = self.clock()
-        tasks = self.store.read()["tasks"].values()
+        tasks = list(self.store.read()["tasks"].values())
+        peer_tasks = list(self.peer_store.read()["tasks"].values()) if self.peer_store is not None else []
         cooling = {
             scope_key(session.provider, session.scope)
-            for task in tasks if not task.get("simulation") and (task["dispatch"] or {}).get(
+            for task in (*tasks, *peer_tasks)
+            if not task.get("simulation") and (task["dispatch"] or {}).get(
                 "claimed_at", float("-inf"),
             ) > now - self.config.launch_interval
             for session in (session_from_record(task["session"]),)
@@ -477,6 +621,8 @@ class Scheduler:
             if not eligible(original):
                 continue
             action = self._reconcile(original, self.session_state(original.app_id))
+            if action == "match" and original.provider == "codex" and self.peer_reconcile is not None:
+                action = self.peer_reconcile(original, task.get("peer_baseline"))
             if action == "superseded":
                 self._update(task, close="superseded")
                 continue
@@ -574,35 +720,75 @@ class Scheduler:
 
     def _claim(self, task, original, *, simulation):
         now = self.clock()
-        with self.store.edit() as state:
-            saved = state["tasks"].get(task["task_id"])
+        needs_cross_lock = self.peer_store is not None and original.provider == "codex"
+        lock_ctx = self._cross_store_lock() if needs_cross_lock else nullcontext()
+        with lock_ctx:
             key = scope_key(original.provider, original.scope)
-            quota = state["snapshots"].get(key)
-            if (saved != task or now >= task["next_check_at"] or not quota
-                    or quota.get("recheck_after_dispatch")
-                    or saved.get("dispatch") is not None
-                    or not -1 <= now - quota["observed_at"] < self.config.quota_freshness):
-                return None
-            snapshot = QuotaSnapshot(**{
-                **quota,
-                "scope": _scope_from_record(quota["scope"]),
-                "windows": tuple(QuotaWindow(**window) for window in quota["windows"]),
-            })
-            decision = self.adapters[original.provider].decide_readiness(
-                Interruption(**task["interruption"]), snapshot, original, now,
-            )
-            if snapshot.scope != original.scope or decision.status != "ready":
-                return None
-            request_id = uuid4().hex
-            saved.update(status="dispatching", simulation=simulation,
-                         dispatch={"request_id": request_id, "claimed_at": now,
-                                   "deadline_at": now + self.config.confirmation_timeout})
-            if not simulation:
-                quota["recheck_after_dispatch"] = True
-                for sibling in state["tasks"].values():
-                    if sibling["status"] == "ready" and sibling["session"]["scope"] == saved["session"]["scope"]:
-                        sibling.update(status="waiting_quota", reason="quota_recheck_after_send",
-                                       next_check_at=now + self.config.launch_interval)
+            if needs_cross_lock:
+                peer_state = self.peer_store.read()
+                for peer_task in peer_state["tasks"].values():
+                    if not self._same_native_codex_thread(peer_task, original):
+                        continue
+                    same_turn = peer_task.get("turn_id") == original.latest_turn_id
+                    newer_turn = (
+                        peer_task.get("turn_id") not in (None, original.latest_turn_id)
+                        and peer_task.get("interrupted_at", 0) >= task["interrupted_at"]
+                    )
+                    if newer_turn or (
+                        same_turn
+                        and (
+                            peer_task.get("dispatch") is not None
+                            or peer_task.get("resumed_at") is not None
+                            or peer_task.get("status") in {"dispatching", "accepted", "resumed"}
+                        )
+                    ):
+                        self._update(task, close="superseded")
+                        return None
+                peer_quota = peer_state["snapshots"].get(key)
+                if peer_quota and peer_quota.get("recheck_after_dispatch") and any(
+                    not pt.get("simulation")
+                    and (pt.get("dispatch") or {}).get("claimed_at", float("-inf")) > now - self.config.launch_interval
+                    for pt in peer_state["tasks"].values()
+                    if (pt.get("session") or {}).get("scope") == task["session"]["scope"]
+                ):
+                    return None
+            with self.store.edit() as state:
+                saved = state["tasks"].get(task["task_id"])
+                quota = state["snapshots"].get(key)
+                if (saved != task or now >= task["next_check_at"] or not quota
+                        or quota.get("recheck_after_dispatch")
+                        or saved.get("dispatch") is not None
+                        or not -1 <= now - quota["observed_at"] < self.config.quota_freshness):
+                    return None
+                snapshot = QuotaSnapshot(**{
+                    **quota,
+                    "scope": _scope_from_record(quota["scope"]),
+                    "windows": tuple(QuotaWindow(**window) for window in quota["windows"]),
+                })
+                decision = self.adapters[original.provider].decide_readiness(
+                    Interruption(**task["interruption"]), snapshot, original, now,
+                )
+                if snapshot.scope != original.scope or decision.status != "ready":
+                    return None
+                request_id = uuid4().hex
+                saved.update(status="dispatching", simulation=simulation,
+                             dispatch={"request_id": request_id, "claimed_at": now,
+                                       "deadline_at": now + self.config.confirmation_timeout})
+                if not simulation:
+                    quota["recheck_after_dispatch"] = True
+                    for sibling in state["tasks"].values():
+                        if sibling["status"] == "ready" and sibling["session"]["scope"] == saved["session"]["scope"]:
+                            sibling.update(status="waiting_quota", reason="quota_recheck_after_send",
+                                           next_check_at=now + self.config.launch_interval)
+            if needs_cross_lock and not simulation:
+                with self.peer_store.edit() as peer_state:
+                    p_quota = peer_state["snapshots"].get(key)
+                    if p_quota is not None:
+                        p_quota["recheck_after_dispatch"] = True
+                    for sibling in peer_state["tasks"].values():
+                        if sibling["status"] == "ready" and sibling["session"]["scope"] == task["session"]["scope"]:
+                            sibling.update(status="waiting_quota", reason="quota_recheck_after_send",
+                                           next_check_at=now + self.config.launch_interval)
         return request_id
 
     def record_simulation(self, task_id: str, request_id: str, outcome: str) -> bool:

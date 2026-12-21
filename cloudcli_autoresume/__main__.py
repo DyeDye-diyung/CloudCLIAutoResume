@@ -15,7 +15,18 @@ from threading import Event, Thread
 import time
 from zoneinfo import ZoneInfo
 
-from .antigravity import check_fork, fork_client, fork_store, fork_worker, mark_interruption, observe_fork
+from .antigravity import (
+    build_fork_codex_binding,
+    build_three_scenarios_summary,
+    capture_peer_codex_baseline,
+    check_fork,
+    fork_client,
+    fork_store,
+    fork_worker,
+    mark_interruption,
+    observe_fork,
+    reconcile_peer_codex_session,
+)
 from .auth import ANTIGRAVITY_TOKEN_FILE, interactive_login, save_token, user_credential
 from .cloudcli import CloudCLIClient, CloudCLIError, _RESUME_SERVER_VERSIONS
 from .config import CONFIG_PATH, ConfigError, credential, load
@@ -33,6 +44,7 @@ from .providers.base import provider_capability
 from .providers.binding import CodexBinding
 from .providers.codex import CodexAdapter
 from .providers.recovery import CodexRecovery
+from .providers.rollout import FORK_CODEX_ORIGIN, OFFICIAL_CODEX_ORIGIN
 from .scheduler import Scheduler, cancel_task
 from .state import StateError, StateStore
 
@@ -114,8 +126,41 @@ def _display_time(timestamp, zone):
     return f"{local:%Y-%m-%d %H:%M:%S} {name}"
 
 
+def _print_scenarios_text(scenarios: dict) -> None:
+    labels = (
+        ("production_codex", "场景1 官方 CloudCLI（3001）· Codex"),
+        ("fork_codex", "场景2 新 fork（3102）· Codex"),
+        ("fork_antigravity", "场景3 新 fork（3102）· Antigravity"),
+    )
+    print("三场景自动续跑就绪状态：")
+    for key, title in labels:
+        info = scenarios.get(key) or {}
+        ready_text = "就绪" if info.get("auto_ready") else "未就绪"
+        unrestricted_text = "支持" if info.get("unrestricted_resume_ready") else "未就绪"
+        tasks = info.get("tasks") or {}
+        if info.get("provider") == "codex":
+            detail = (
+                f"绑定 {info.get('instance_binding_category') or info.get('instance_binding') or '未知'}  "
+                f"额度 {info.get('quota_status') or 'unavailable'}"
+            )
+        else:
+            meters = ",".join(info.get("verified_meters") or ()) or "无"
+            detail = (
+                f"策略 {info.get('effective_interruption_policy') or '未知'}  "
+                f"已核验组 {meters}"
+            )
+        blocking = info.get("blocking_reasons") or ()
+        block_suffix = f"  阻塞 {','.join(str(b) for b in blocking)}" if blocking and not info.get("auto_ready") else ""
+        print(
+            f"  {title}：自动续跑 {ready_text}  无限制模式 {unrestricted_text}  {detail}  "
+            f"等待 {tasks.get('waiting', 0)}  可派发 {tasks.get('ready', 0)}  "
+            f"成功 {tasks.get('resumed', 0)}  失败 {tasks.get('resume_failed', 0)}{block_suffix}"
+        )
+
+
 def _status(store, config, machine):
     state = store.read()
+    scenarios = build_three_scenarios_summary(config, store, fork_store(store))
     providers = {
         "codex", "claude", "opencode", "cursor", "antigravity", "gemini",
         *(task["session"]["provider"] for task in state["tasks"].values()),
@@ -161,14 +206,19 @@ def _status(store, config, machine):
             "reasons": dict(ineligible),
         }
     if machine:
-        print(json.dumps({**state, "capabilities": capabilities, "provider_summary": summary},
-                         ensure_ascii=False, indent=2))
+        print(json.dumps({
+            **state,
+            "capabilities": capabilities,
+            "provider_summary": summary,
+            "scenarios": scenarios,
+        }, ensure_ascii=False, indent=2))
         return
     zone = ZoneInfo(config.timezone)
     print(f"CloudCLI 观察状态 {discovery.get('connection', '尚无观测')}  "
           f"模式 {discovery.get('mode', '未启动')}")
     print(f"项目 {discovery.get('projects', 0)}  会话 {discovery.get('sessions', 0)}  "
           f"运行 {discovery.get('running', 0)}")
+    _print_scenarios_text(scenarios)
     for item in capabilities:
         row = summary[item["provider"]]
         binding_display = row["binding_category"] if item["provider"] == "codex" else row["binding"]
@@ -213,14 +263,60 @@ def _observe(config, store, once, mode, *, service_log=False):
     old_handlers = {sig: signal.signal(sig, lambda *_: stop.set()) for sig in (signal.SIGINT, signal.SIGTERM)}
     client = _client(config)
     binding = _binding(config, instance_only=mode in {"dry-run", "auto"})
-    recovery = CodexRecovery(client, Path(config.codex_auth_file).expanduser(), binding)
+    fork_binding = build_fork_codex_binding(config, official_binding=binding)
+    peer_fork_store = fork_store(store) if config.antigravity_enabled else None
+    peer_fork_client = None
+    peer_fork_token_gen = None
+
+    def get_peer_fork_client():
+        nonlocal peer_fork_client, peer_fork_token_gen
+        if not config.antigravity_enabled or not ANTIGRAVITY_TOKEN_FILE.exists():
+            return None
+        try:
+            info = ANTIGRAVITY_TOKEN_FILE.stat()
+            gen = (info.st_ino, info.st_mtime_ns)
+            if peer_fork_client is None or peer_fork_token_gen != gen:
+                if peer_fork_client is not None:
+                    peer_fork_client.close()
+                peer_fork_client = fork_client(config, authenticated=True)
+                peer_fork_token_gen = gen
+            return peer_fork_client
+        except (ConfigError, OSError):
+            return None
+
+    def peer_verified_fork_origins():
+        if binding.same_verified_account(fork_binding):
+            return (FORK_CODEX_ORIGIN,)
+        return ()
+
+    recovery = CodexRecovery(
+        client,
+        Path(config.codex_auth_file).expanduser(),
+        binding,
+        allowed_origins=(OFFICIAL_CODEX_ORIGIN,),
+        peer_origins_provider=peer_verified_fork_origins,
+    )
     codex = _adapter(config, binding)
     def eligible(session):
         return session.provider == "codex" and (mode == "auto" or session.app_id in allowed)
 
     scheduler = Scheduler(
-        store, config, {"codex": codex}, recovery.session,
+        store,
+        config,
+        {"codex": codex},
+        recovery.session,
         manual_review=eligible if mode in {"resume", "auto"} else None,
+        peer_store=peer_fork_store,
+        peer_reconcile=(
+            (lambda original, baseline: reconcile_peer_codex_session(get_peer_fork_client, original, baseline))
+            if peer_fork_store is not None
+            else None
+        ),
+        peer_baseline_capture=(
+            (lambda cand: capture_peer_codex_baseline(get_peer_fork_client, cand))
+            if peer_fork_store is not None
+            else None
+        ),
     )
     live_notice = mode in {"resume", "auto"} and config.wechat_enabled
 
@@ -242,10 +338,6 @@ def _observe(config, store, once, mode, *, service_log=False):
             LOG.info("观察程序启动 [%s]", mode)
             with store.edit() as state:
                 state["discovery"]["mode"] = mode
-            if config.antigravity_enabled and not once and mode != "resume":
-                fork_thread = Thread(target=fork_worker, name="antigravity-observer", daemon=True,
-                                     args=(config, fork_store(store), False, mode, stop))
-                fork_thread.start()
             if mode == "auto":
                 scheduler.start_auto()
             scheduler.cap_waiting_checks()
@@ -278,6 +370,10 @@ def _observe(config, store, once, mode, *, service_log=False):
                     elif mode == "auto" and binding_status != "verified" and previous != binding_status:
                         LOG.info("Codex 实例绑定待复核 [%s]", binding_status)
                     next_binding_check = time.monotonic() + min(config.idle_quota_interval, 60)
+                if fork_thread is None and config.antigravity_enabled and not once and mode != "resume":
+                    fork_thread = Thread(target=fork_worker, name="antigravity-observer", daemon=True,
+                                         args=(config, fork_store(store), False, mode, stop))
+                    fork_thread.start()
                 observed = False
                 try:
                     batch = client.poll(store.read()["cursors"])
@@ -348,6 +444,8 @@ def _observe(config, store, once, mode, *, service_log=False):
             fork_thread.join(timeout=1)
         codex.watch_quota(False)
         client.close()
+        if peer_fork_client is not None:
+            peer_fork_client.close()
         LOG.info("观察程序退出 [%s]", mode)
         if log_handler:
             logging.getLogger().removeHandler(log_handler)
@@ -416,18 +514,30 @@ def _check(config, store, query_quota, auto_ready=False, *, startup_wait=None):
         "codex_cli_available": shutil.which(config.codex_executable) is not None,
     }
     valid = True
+    live_snap = None
     if query_quota or auto_ready:
         scope = binding.instance_scope() if result["codex_instance_binding"] == "verified" else None
-        snapshot = _adapter(config, binding).read_quota(scope)
-        result["codex"] = asdict(snapshot)
+        live_snap = _adapter(config, binding).read_quota(scope)
+        result["codex"] = asdict(live_snap)
         if auto_ready:
             valid = (cloud.get("authenticated") is True and compatible and scope is not None
-                     and snapshot.status == "available" and snapshot.scope == scope and not snapshot.reason
-                     and {(window.window_id, window.duration_minutes) for window in snapshot.windows}
+                     and live_snap.status == "available" and live_snap.scope == scope and not live_snap.reason
+                     and {(window.window_id, window.duration_minutes) for window in live_snap.windows}
                          == {("primary", 300), ("secondary", 10080)}
                      and all(window.resets_at is not None and window.used_percent is not None
-                             for window in snapshot.windows))
+                             for window in live_snap.windows))
             result["auto_ready"] = valid
+    result["scenarios"] = build_three_scenarios_summary(
+        config,
+        store,
+        fork_store(store),
+        prod_binding_status=bstatus,
+        prod_quota=live_snap if (live_snap is not None and (not auto_ready or valid)) else (
+            {"status": "unknown", "reason": "codex_scope_unverified"} if (auto_ready and not valid and live_snap is not None) else None
+        ),
+        prod_authenticated=cloud.get("authenticated") is True,
+        strict_freshness=bool(query_quota or auto_ready),
+    )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if valid else 2
 
@@ -501,6 +611,32 @@ def main(argv=None):
                 meter_diag = meter_diagnostics_from_snapshot(
                     quota, freshness=status_freshness, now=time.time(),
                 )
+                main_st = StateStore(Path(config.state_dir).expanduser())
+                scenarios = build_three_scenarios_summary(config, main_st, store)
+
+                def _provider_counts(provider_name: str) -> dict:
+                    rows = [
+                        t for t in tasks
+                        if (t.get("session") or {}).get("provider", "antigravity") == provider_name
+                    ]
+                    rf = sum(
+                        t["status"] == "needs_attention"
+                        and (t.get("failure_stage") == "resume_failed" or t.get("dispatch") is not None)
+                        for t in rows
+                    )
+                    na = sum(t["status"] == "needs_attention" for t in rows) - rf
+                    return {
+                        "sessions": discovery.get("sessions_by_provider", {}).get(provider_name, 0),
+                        "running": discovery.get("running_by_provider", {}).get(provider_name, 0),
+                        "waiting": sum(t["status"] == "waiting_quota" for t in rows),
+                        "ready": sum(t["status"] == "ready" for t in rows),
+                        "dispatching": sum(t["status"] in {"dispatching", "accepted"} for t in rows),
+                        "resumed": sum(t["status"] == "resumed" for t in rows),
+                        "resume_failed": rf,
+                        "needs_attention": na,
+                        "observed": sum(t["status"] == "observed" for t in rows),
+                    }
+
                 resume_failed = sum(
                     t["status"] == "needs_attention"
                     and (t.get("failure_stage") == "resume_failed" or t.get("dispatch") is not None)
@@ -516,12 +652,27 @@ def main(argv=None):
                     "needs_attention": needs_attention,
                     "observed": sum(t["status"] == "observed" for t in tasks),
                 }
+                fork_provider_summary = {
+                    "antigravity": {
+                        **_provider_counts("antigravity"),
+                        "auto_ready": scenarios["fork_antigravity"]["auto_ready"],
+                    },
+                    "codex": {
+                        **_provider_counts("codex"),
+                        "auto_ready": scenarios["fork_codex"]["auto_ready"],
+                        "binding": scenarios["fork_codex"]["instance_binding"],
+                        "binding_category": scenarios["fork_codex"]["instance_binding_category"],
+                        "quota": scenarios["fork_codex"]["quota_status"],
+                    },
+                }
                 state.update(
                     instance="antigravity",
                     origin=FORK_URL,
                     enabled_in_sidecar=config.antigravity_enabled,
                     meter_diagnostics=meter_diag,
                     task_summary=task_summary,
+                    provider_summary=fork_provider_summary,
+                    scenarios=scenarios,
                 )
                 if args.json:
                     print(json.dumps(state, ensure_ascii=False, indent=2))
@@ -538,27 +689,29 @@ def main(argv=None):
                     strict_label = "就绪" if discovery.get("strict_resume_ready") else "未就绪"
                     unrestricted_label = "就绪" if discovery.get("strict_unrestricted_ready") else "未就绪"
                     structured_label = "就绪" if discovery.get("structured_quota_ready") else "未就绪"
-                    print(f"Antigravity {FORK_URL}  {discovery.get('connection', '尚无观测')}  "
-                          f"模式 {discovery.get('effective_mode', 'observe')}  策略 {policy_label}")
+                    print(f"Fork {FORK_URL}  {discovery.get('connection', '尚无观测')}  "
+                          f"模式 {discovery.get('effective_mode', 'observe')}  Antigravity策略 {policy_label}")
                     print(f"fork {discovery.get('fork_version') or '未知'}  agy {discovery.get('agy_version') or '未知'}  "
                           f"运行实例 {discovery.get('fork_runtime', 'unchecked')}  "
-                          f"严格续聊 {strict_label}  无限制续聊 {unrestricted_label}  自动中断识别 {structured_label}")
-                    print(f"项目 {discovery.get('projects', 0)}  会话 "
-                          f"{discovery.get('sessions_by_provider', {}).get('antigravity', 0)}  "
-                          f"运行 {discovery.get('running_by_provider', {}).get('antigravity', 0)}  "
-                          f"已入队等待 {task_summary['waiting']}  额度恢复可派发 {task_summary['ready']}  "
-                          f"自动续跑成功 {task_summary['resumed']}  恢复失败 {task_summary['resume_failed']}  "
-                          f"需人工处理 {task_summary['needs_attention']}  仅观察 {task_summary['observed']}")
+                          f"AGY严格续聊 {strict_label}  AGY无限制续聊 {unrestricted_label}  AGY自动中断识别 {structured_label}")
+                    _print_scenarios_text(scenarios)
+                    for pname in ("antigravity", "codex"):
+                        prow = fork_provider_summary[pname]
+                        ready_tag = "就绪" if prow["auto_ready"] else "未就绪"
+                        print(f"  [{pname}] 自动续跑 {ready_tag}  会话 {prow['sessions']}  运行 {prow['running']}  "
+                              f"等待 {prow['waiting']}  可派发 {prow['ready']}  成功 {prow['resumed']}  "
+                              f"失败 {prow['resume_failed']}  需人工 {prow['needs_attention']}  仅观察 {prow['observed']}")
                     verified_str = ",".join(meter_diag["verified_meters"]) or "无"
                     limited_str = ",".join(meter_diag["limited_meters"]) or "无"
-                    print(f"范围 按模型组  整包额度 {quota_row.get('status', 'unknown')}  "
+                    print(f"Antigravity 范围 按模型组  整包额度 {quota_row.get('status', 'unknown')}  "
                           f"已核验组 {verified_str}  受限组 {limited_str}")
                     for meter, info in meter_diag["meter_status"].items():
                         print(f"  模型组 {meter}  状态 {info['status']}  "
                               f"刷新 {_display_time(info.get('resets_at'), zone)}  {info.get('reason') or ''}")
                     for task in tasks:
                         perm = task["session"].get("permission_mode") or "未知"
-                        print(f"{task['task_id']}  {task['status']}（{task_stage_label(task)}）  权限 {perm}  "
+                        prov = task["session"].get("provider") or "antigravity"
+                        print(f"{task['task_id']}  [{prov}]  {task['status']}（{task_stage_label(task)}）  权限 {perm}  "
                               f"{task['session']['app_id']}  {task.get('reason') or ''}")
             else:
                 _status(store, config, args.json)

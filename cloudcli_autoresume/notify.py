@@ -21,6 +21,8 @@ _NOTICE_TITLES = {
     "authentication": "CloudCLI 登录失效",
     "binding": "Codex 计量绑定失效",
     "binding_refreshed": "Codex 实例绑定已自动恢复",
+    "fork_codex_binding": "Fork Codex 计量绑定失效",
+    "fork_codex_binding_refreshed": "Fork Codex 实例绑定已自动就绪",
     "quota_authentication": "Codex 额度认证失效",
     "antigravity_authentication": "Antigravity 网页登录失效",
     "antigravity_review": "Antigravity 实例复核",
@@ -51,6 +53,13 @@ _BINDING_CATEGORIES = {
     "binding_config_changed": "本地配置变化",
     "binding_service_changed": "服务进程变化",
     "instance_binding_or_service_missing": "绑定或服务缺失",
+    "fork_codex_binding_pending_refresh": "待自动核验保存",
+    "fork_codex_requires_upgraded_fork": "fork 版本不支持 app-server",
+    "fork_codex_runtime_files_changed": "fork Codex 运行时文件变化",
+    "fork_codex_runtime_files_missing": "fork Codex 运行时文件缺失",
+    "fork_codex_selection_unverified": "fork Codex 解析器未核验",
+    "fork_codex_originator_contract_unverified": "fork Codex 来源标识未核验",
+    "fork_codex_service_missing": "fork 服务缺失",
 }
 
 
@@ -144,6 +153,15 @@ def _summary(state, group_id, kinds, zone, now, *, live):
         return (f"{heading}｜Codex 实例绑定已自动恢复\n"
                 f"完成时间：{_format_time(state.get('codex_binding_refreshed_at'), zone)}\n"
                 "已核验原 ChatGPT 账号及计量范围，并保存实例绑定。Codex 自动续跑已启用。")
+    if kinds == ["fork_codex_binding"]:
+        reason = describe_binding_status(state["discovery"].get("fork_codex_instance_binding"))
+        return (f"{heading}｜Fork Codex 计量绑定失效\n"
+                f"检测时间：{_format_time(now, zone)}\n"
+                f"状态：{reason}。新 fork（3102）中的 Codex 保留观察。请在宿主核对 fork Codex 绑定。")
+    if kinds == ["fork_codex_binding_refreshed"]:
+        return (f"{heading}｜Fork Codex 实例绑定已自动就绪\n"
+                f"完成时间：{_format_time(state.get('fork_codex_binding_refreshed_at'), zone)}\n"
+                "已核验新 fork（3102）的 Codex 运行时、原 ChatGPT 账号及计量范围。Fork Codex 自动续跑已启用。")
     if kinds == ["quota_authentication"]:
         return (f"{heading}｜Codex 额度认证失效\n"
                 f"检测时间：{_format_time(now, zone)}\n"

@@ -89,6 +89,7 @@ class RunEvent:
     retry_at: float | None = None
     confirmed: bool = False
     native_step: int | None = None
+    started_at: float | None = None
 
 
 @dataclass(frozen=True)

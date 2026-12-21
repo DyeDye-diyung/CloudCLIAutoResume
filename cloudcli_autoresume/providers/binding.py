@@ -32,6 +32,7 @@ from .rollout import (
 )
 
 DEFAULT_BINDING_FILE = Path("~/.config/cloudcli-autoresume/codex-binding.json").expanduser()
+DEFAULT_FORK_BINDING_FILE = Path("~/.config/cloudcli-autoresume/fork-codex-binding.json").expanduser()
 _AUTH_CLAIM = "https://api.openai.com/auth"
 _OPENAI_ISSUER = "https://auth.openai.com"
 _CODEX_CLI = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}")
@@ -196,7 +197,12 @@ def _environment(pid: int) -> dict[str, str]:
     env = {}
     node_path = None
     seen_monitored = set()
-    monitored = {"HOME", "CODEX_HOME", "PATH", "CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "NODE_PATH"} | _UNSUPPORTED_ENV
+    kept_keys = {
+        "HOME", "CODEX_HOME", "PATH", "CODEX_INTERNAL_ORIGINATOR_OVERRIDE",
+        "CODEX_CLI_PATH", "CLOUDCLI_CODEX_RESIDENT", "PORT", "SERVER_PORT",
+        "HOST", "CLOUDCLI_STATE_DIR", "DATABASE_PATH",
+    }
+    monitored = kept_keys | {"NODE_PATH"} | _UNSUPPORTED_ENV
     for item in (Path("/proc") / str(pid) / "environ").read_bytes().decode(errors="surrogateescape").split("\0"):
         if not item:
             continue
@@ -213,7 +219,7 @@ def _environment(pid: int) -> dict[str, str]:
             continue
         if key in _UNSUPPORTED_ENV and value:
             raise _Unverified("runtime_environment_override")
-        if key in {"HOME", "CODEX_HOME", "PATH", "CODEX_INTERNAL_ORIGINATOR_OVERRIDE"}:
+        if key in kept_keys:
             env[key] = value
     if node_path is not None:
         if not _verified_browser_node_path(node_path, env.get("HOME")):
@@ -622,6 +628,472 @@ class CodexBinding:
     def check_quota(self, response: dict) -> AccountScope | None:
         try:
             meta = _private_json(self.path)
+            identity, scope = self._verify(meta)
+            if _quota_matches(response, identity, meta["bucket"]):
+                return scope
+        except (OSError, ValueError, KeyError, IndexError, TypeError, RecursionError):
+            pass
+        return None
+
+    def verified_account_facts(self) -> tuple[str, str, str, str] | None:
+        """Return sanitized (codex_home, identity_ref, bucket, account_ref) when verified."""
+        try:
+            meta = _private_json(self.path)
+            if meta.get("version") != 2:
+                return None
+            identity, scope = self._verify(meta)
+            return meta["codex_home"], _identity_ref(identity), meta["bucket"], scope.account_ref
+        except (OSError, ValueError, KeyError, IndexError, TypeError, RecursionError):
+            return None
+
+    def same_verified_account(self, other) -> bool:
+        if other is None or not hasattr(other, "verified_account_facts"):
+            return False
+        mine = self.verified_account_facts()
+        theirs = other.verified_account_facts()
+        return bool(mine and theirs and mine[:3] == theirs[:3])
+
+
+_FORK_CODEX_DIR = Path("dist-server/server/modules/providers/list/codex")
+_FORK_CODEX_MODULES = (
+    _FORK_CODEX_DIR / "codex-cli-path.js",
+    _FORK_CODEX_DIR / "codex-app-server.client.js",
+    _FORK_CODEX_DIR / "codex-runtime.provider.js",
+    _FORK_CODEX_DIR / "codex-session-manager.js",
+)
+
+
+def _fork_service(fork_root: Path, port: int) -> tuple[dict[str, str], list]:
+    """Verify the fork Node process, its listener, and clean Codex environment."""
+    app_dir = fork_root / "app"
+    state_dir = fork_root / "state"
+    entry = (app_dir / "dist-server/server/index.js").resolve(strict=True)
+    marker_path = state_dir / "local-server.json"
+    with marker_path.open("rb") as stream:
+        marker = json.loads(stream.read(65537))
+    if not isinstance(marker, dict):
+        raise _Unverified("fork_marker_unverified")
+    pid = marker.get("pid")
+    if (
+        type(pid) is not int or pid <= 1
+        or marker.get("host") != "127.0.0.1"
+        or marker.get("port") != port
+        or marker.get("appRoot") != str(app_dir)
+        or marker.get("installMode") != "npm"
+    ):
+        raise _Unverified("fork_marker_unverified")
+    proc = Path("/proc") / str(pid)
+    if proc.stat().st_uid != os.getuid():
+        raise _Unverified("fork_process_unavailable")
+    binary = Path(os.readlink(proc / "exe"))
+    if binary.name not in {"node", "nodejs"}:
+        raise _Unverified("fork_launch_unverified")
+    args = _args(pid)
+    if str(entry) not in args and args[0] != f"node {entry}":
+        raise _Unverified("fork_launch_unverified")
+    env = _environment(pid)
+    if (
+        env.get("HOST") != "127.0.0.1"
+        or env.get("PORT") != str(port)
+        or env.get("SERVER_PORT") != str(port)
+        or env.get("CLOUDCLI_STATE_DIR") != str(state_dir)
+        or env.get("DATABASE_PATH") != str(state_dir / "auth.db")
+        or env.get("CODEX_INTERNAL_ORIGINATOR_OVERRIDE")
+    ):
+        raise _Unverified("runtime_environment_override")
+    sockets = set()
+    for fd in (proc / "fd").iterdir():
+        try:
+            target = os.readlink(fd)
+        except FileNotFoundError:
+            continue
+        if target.startswith("socket:["):
+            sockets.add(target[8:-1])
+    for family, addresses in (
+        ("tcp", {"00000000", "0100007F"}),
+        ("tcp6", {"00000000000000000000000000000000", "0000000000000000FFFF00000100007F"}),
+    ):
+        net_path = proc / "net" / family
+        if not net_path.exists():
+            continue
+        with net_path.open() as stream:
+            next(stream)
+            for row in stream:
+                fields = row.split()
+                address, local_port = fields[1].split(":")
+                if (
+                    fields[3] == "0A" and fields[9] in sockets
+                    and int(local_port, 16) == port and address in addresses
+                ):
+                    return env, [_boot(), pid, _process(pid)[1], _file_version(entry)]
+    raise _Unverified("fork_listener_unverified")
+
+
+def _fork_codex_instance_facts(fork_root: Path, binary: Path) -> list:
+    from ..cloudcli import _fork_codex_version_supported
+
+    app_dir = (fork_root / "app").resolve(strict=True)
+    if os.path.lexists(app_dir / ".env"):
+        raise _Unverified("cloudcli_environment_layer_unverified")
+    manifest_path = app_dir / "package.json"
+    with manifest_path.open(encoding="utf-8") as stream:
+        manifest = json.load(stream)
+    version = manifest.get("version")
+    if manifest.get("name") != "cloudcli" or not _fork_codex_version_supported(version):
+        raise _Unverified("fork_codex_requires_upgraded_fork")
+    app_server_client = app_dir / (_FORK_CODEX_DIR / "codex-app-server.client.js")
+    if not app_server_client.is_file():
+        raise _Unverified("fork_codex_runtime_files_missing")
+    source_text = app_server_client.read_text(encoding="utf-8", errors="replace")
+    if "name: 'cloudcli'" not in source_text and 'name: "cloudcli"' not in source_text:
+        raise _Unverified("fork_codex_originator_contract_unverified")
+    files = [manifest_path, *(app_dir / rel for rel in _FORK_CODEX_MODULES)]
+    bundled_pkg = app_dir / "node_modules/@openai/codex/package.json"
+    if bundled_pkg.is_file():
+        files.append(bundled_pkg)
+    files.append(binary)
+    for item in files:
+        if not item.is_file():
+            raise _Unverified("fork_codex_runtime_files_missing")
+    return [[str(path), _file_version(path)] for path in files]
+
+
+def _verify_fork_resolver(env: dict[str, str], pid: int, fork_root: Path, binary: Path) -> list:
+    from .codex import _ProbeFailure, _probe_binary
+
+    facts = _fork_codex_instance_facts(fork_root, binary)
+    resolver_uri = (fork_root / "app" / (_FORK_CODEX_DIR / "codex-cli-path.js")).resolve(strict=True).as_uri()
+    safe_env = {
+        key: value for key, value in env.items()
+        if key in {"HOME", "PATH", "CODEX_HOME", "CODEX_CLI_PATH", "NODE_PATH"}
+    }
+    try:
+        result = subprocess.run(
+            [
+                str(Path(f"/proc/{pid}/exe").resolve(strict=True)),
+                "--input-type=module",
+                "-e",
+                "const {resolveCodexCliLaunchSpec} = await import(process.argv[1]);"
+                "const spec = resolveCodexCliLaunchSpec(process.env);"
+                "process.stdout.write(JSON.stringify(spec));",
+                resolver_uri,
+            ],
+            env=safe_env,
+            capture_output=True,
+            check=True,
+            timeout=8,
+        )
+        spec = json.loads(os.fsdecode(result.stdout))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        raise _Unverified("fork_codex_selection_unverified") from None
+    if not isinstance(spec, dict):
+        raise _Unverified("fork_codex_selection_unverified")
+    prefix = spec.get("prefixArgs")
+    if isinstance(prefix, list) and len(prefix) == 1 and isinstance(prefix[0], str) and prefix[0]:
+        candidate = prefix[0]
+    elif prefix == [] and isinstance(spec.get("command"), str) and spec["command"]:
+        candidate = spec["command"]
+    else:
+        raise _Unverified("fork_codex_selection_unverified")
+    try:
+        resolved_binary = _probe_binary(candidate).resolve(strict=True)
+    except _ProbeFailure:
+        raise _Unverified("fork_codex_selection_unverified") from None
+    if not resolved_binary.samefile(binary):
+        raise _Unverified("fork_codex_selection_unverified")
+    if _fork_codex_instance_facts(fork_root, binary) != facts:
+        raise _Unverified("fork_codex_runtime_files_changed")
+    return facts
+
+
+class ForkCodexBinding:
+    """Independent runtime, auth, resolver, and meter binding for fork (3102) Codex."""
+
+    def __init__(
+        self,
+        path: Path,
+        auth_file: Path,
+        executable: str,
+        *,
+        fork_root: Path | None = None,
+        official_binding: CodexBinding | None = None,
+        cloudcli_url: str = "http://127.0.0.1:3102",
+    ):
+        self.path = Path(path).expanduser()
+        self.auth_file = Path(auth_file).expanduser()
+        self.executable = executable
+        self.fork_root = Path(fork_root) if fork_root is not None else Path.home() / "services/cloudcli-antigravity"
+        self.official_binding = official_binding
+        self.cloudcli_url = cloudcli_url
+        self._transient_meta: dict | None = None
+
+    def _probe_version(self) -> tuple[Path, str, list[int]]:
+        from .codex import _ProbeFailure, _probe_binary
+
+        try:
+            binary = _probe_binary(self.executable).resolve(strict=True)
+        except _ProbeFailure:
+            raise _Unverified("binding_probe_unavailable") from None
+        return binary, str(binary), _file_version(binary)
+
+    def _read_meta(self) -> dict:
+        if self.path.exists():
+            return _private_json(self.path)
+        if self._transient_meta is not None:
+            return dict(self._transient_meta)
+        raise FileNotFoundError(str(self.path))
+
+    def _live_context(self, *, project: Path | None = None):
+        port = _port(self.cloudcli_url)
+        auth_file = self.auth_file.resolve(strict=True)
+        if auth_file.name != "auth.json":
+            raise _Unverified("binding_auth_source_changed")
+        root = auth_file.parent
+        identity = _identity(auth_file)
+        settings = _safe_config(root, project)
+        config_file = root / "config.toml"
+        config_version = _file_version(config_file) if config_file.exists() else None
+        env, generation = _fork_service(self.fork_root, port)
+        if _codex_home(env) != root:
+            raise _Unverified("binding_service_changed")
+        binary_path, binary_str, binary_version = self._probe_version()
+        facts = _fork_codex_instance_facts(self.fork_root, binary_path)
+        return {
+            "root": root,
+            "auth_file": auth_file,
+            "identity": identity,
+            "identity_ref": _identity_ref(identity),
+            "settings": settings,
+            "config_version": config_version,
+            "env": env,
+            "generation": generation,
+            "binary_path": binary_path,
+            "binary_str": binary_str,
+            "binary_version": binary_version,
+            "instance_files": facts,
+        }
+
+    def _verify(self, metadata: dict) -> tuple[tuple[str, str, str], AccountScope]:
+        if metadata.get("version") != 2 or metadata.get("origin") != self.cloudcli_url:
+            raise _Unverified("binding_configuration_changed")
+        ctx = self._live_context()
+        if str(ctx["root"]) != metadata.get("codex_home"):
+            raise _Unverified("binding_auth_source_changed")
+        if ctx["identity_ref"] != metadata.get("identity_ref"):
+            raise _Unverified("binding_identity_changed")
+        if ctx["config_version"] != metadata.get("config_version"):
+            raise _Unverified("binding_config_changed")
+        original_service = metadata.get("service")
+        if not isinstance(original_service, list) or len(original_service) < 4:
+            raise _Unverified("binding_configuration_changed")
+        if ctx["generation"][3] != original_service[3]:
+            raise _Unverified("binding_launcher_generation_changed")
+        if (
+            "codex_cli_path" not in metadata
+            or "fork_path" not in metadata
+            or ctx["env"].get("CODEX_CLI_PATH") != metadata.get("codex_cli_path")
+            or ctx["env"].get("PATH") != metadata.get("fork_path")
+        ):
+            raise _Unverified("fork_codex_runtime_files_changed")
+        if ctx["instance_files"] != metadata.get("instance_files"):
+            raise _Unverified("fork_codex_runtime_files_changed")
+        if (ctx["binary_str"], ctx["binary_version"]) != (metadata.get("binary"), metadata.get("binary_version")):
+            raise _Unverified("binding_executable_changed")
+        ref = metadata.get("account_ref")
+        bucket = metadata.get("bucket")
+        if (
+            bucket != "codex"
+            or not isinstance(ref, str)
+            or re.fullmatch(r"local-[0-9a-f]{24}", ref) is None
+        ):
+            raise _Unverified("binding_scope_invalid")
+        return ctx["identity"], AccountScope("codex", ref, "chatgpt")
+
+    def _official_matching_account_ref(self, root_str: str, identity_ref: str) -> str | None:
+        if self.official_binding is None:
+            return None
+        official_facts = self.official_binding.verified_account_facts()
+        if official_facts is not None and official_facts[:3] == (root_str, identity_ref, "codex"):
+            return official_facts[3]
+        try:
+            raw = _private_json(self.official_binding.path)
+            ref = raw.get("account_ref")
+            if (
+                raw.get("version") == 2
+                and raw.get("codex_home") == root_str
+                and raw.get("identity_ref") == identity_ref
+                and raw.get("bucket") == "codex"
+                and isinstance(ref, str)
+                and re.fullmatch(r"local-[0-9a-f]{24}", ref) is not None
+            ):
+                return ref
+        except (OSError, ValueError, TypeError):
+            pass
+        return None
+
+    def _refresh_or_bootstrap(
+        self, previous: dict | None, timeout: float, *, persist: bool = True,
+    ) -> dict:
+        from .codex import _run_probe
+
+        if self.path.resolve(strict=False).is_relative_to(Path(__file__).resolve().parents[2]):
+            raise _Unverified("binding_must_be_outside_repository")
+        ctx = self._live_context()
+        if ctx["settings"].keys() - _RECHECKABLE_CONFIG:
+            raise _Unverified("binding_config_changed")
+        if previous is not None:
+            if previous.get("version") != 2 or previous.get("origin") != self.cloudcli_url:
+                raise _Unverified("binding_configuration_changed")
+            if str(ctx["root"]) != previous.get("codex_home"):
+                raise _Unverified("binding_auth_source_changed")
+            if ctx["identity_ref"] != previous.get("identity_ref"):
+                raise _Unverified("binding_identity_changed")
+            if previous.get("bucket") != "codex":
+                raise _Unverified("binding_scope_invalid")
+        verified_files = _verify_fork_resolver(
+            ctx["env"], ctx["generation"][1], self.fork_root, ctx["binary_path"],
+        )
+        if not _quota_matches(
+            _run_probe(ctx["binary_str"], ctx["auth_file"], timeout), ctx["identity"], "codex",
+        ):
+            raise _Unverified("probe_workspace_plan_or_bucket_differs")
+        account_ref = self._official_matching_account_ref(str(ctx["root"]), ctx["identity_ref"])
+        if account_ref is None and previous is not None:
+            prev_ref = previous.get("account_ref")
+            if isinstance(prev_ref, str) and re.fullmatch(r"local-[0-9a-f]{24}", prev_ref):
+                account_ref = prev_ref
+        if account_ref is None:
+            account_ref = "local-" + secrets.token_hex(12)
+        now = time.time()
+        config_changed = previous is None or ctx["config_version"] != previous.get("config_version")
+        captured_at = now if config_changed else previous.get("captured_at", now)
+        updated = {
+            "version": 2,
+            "origin": self.cloudcli_url,
+            "bucket": "codex",
+            "codex_home": str(ctx["root"]),
+            "service": ctx["generation"],
+            "codex_cli_path": ctx["env"].get("CODEX_CLI_PATH"),
+            "fork_path": ctx["env"].get("PATH"),
+            "binary": ctx["binary_str"],
+            "binary_version": ctx["binary_version"],
+            "instance_files": verified_files,
+            "config_version": ctx["config_version"],
+            "identity_ref": ctx["identity_ref"],
+            "account_ref": account_ref,
+            "captured_at": captured_at,
+            "refreshed_at": now,
+        }
+        self._verify(updated)
+        if persist:
+            _save(
+                self.path,
+                updated,
+                replace_existing=True,
+                previous=previous if (previous is not None and self.path.exists()) else None,
+            )
+            self._transient_meta = None
+        else:
+            self._transient_meta = dict(updated)
+        return updated
+
+    def instance_status(self) -> str:
+        return self.check_instance()[0]
+
+    def check_instance(
+        self, *, refresh_timeout: float | None = None, persist: bool = True,
+    ) -> tuple[str, float | None]:
+        from .codex import _ProbeFailure
+
+        previous = None
+        try:
+            try:
+                previous = self._read_meta()
+            except FileNotFoundError:
+                if refresh_timeout is None:
+                    # Still surface deterministic structural errors (like legacy 2.29.1) immediately.
+                    self._live_context()
+                    return "fork_codex_binding_pending_refresh", None
+                updated = self._refresh_or_bootstrap(None, refresh_timeout, persist=persist)
+                return "verified", updated.get("refreshed_at")
+            try:
+                self._verify(previous)
+                return "verified", previous.get("refreshed_at")
+            except _Unverified as error:
+                if refresh_timeout is None or str(error) not in {
+                    "binding_config_changed",
+                    "fork_codex_runtime_files_changed",
+                    "binding_launcher_generation_changed",
+                    "binding_executable_changed",
+                }:
+                    raise
+                updated = self._refresh_or_bootstrap(previous, refresh_timeout, persist=persist)
+                return "verified", updated.get("refreshed_at")
+        except _Unverified as error:
+            return str(error), None
+        except _ProbeFailure as error:
+            return error.reason, None
+        except FileNotFoundError:
+            return "fork_codex_service_missing", None
+        except (OSError, ValueError, KeyError, IndexError, TypeError, RecursionError):
+            return "local_runtime_evidence_unavailable", None
+
+    def instance_scope(self) -> AccountScope | None:
+        try:
+            meta = self._read_meta()
+            return self._verify(meta)[1]
+        except (OSError, ValueError, KeyError, IndexError, TypeError, RecursionError):
+            return None
+
+    def verified_account_facts(self) -> tuple[str, str, str, str] | None:
+        try:
+            meta = self._read_meta()
+            identity, scope = self._verify(meta)
+            return meta["codex_home"], _identity_ref(identity), meta["bucket"], scope.account_ref
+        except (OSError, ValueError, KeyError, IndexError, TypeError, RecursionError):
+            return None
+
+    def same_verified_account(self, other) -> bool:
+        if other is None or not hasattr(other, "verified_account_facts"):
+            return False
+        mine = self.verified_account_facts()
+        theirs = other.verified_account_facts()
+        return bool(mine and theirs and mine[:3] == theirs[:3])
+
+    def check(
+        self,
+        model: str | None,
+        *,
+        project_path: str,
+        creator_matches: Callable[[str, str], bool] | None = None,
+        turn_started_at: float | None = None,
+        reported_bucket: str | None = None,
+        reported_plan: str | None = None,
+    ) -> AccountScope | None:
+        try:
+            meta = self._read_meta()
+            project = Path(project_path).resolve(strict=True)
+            if (
+                not project.is_dir()
+                or not _CODEX_CLI.fullmatch(model or "")
+                or creator_matches is None
+                or turn_started_at is None
+                or turn_started_at < meta["captured_at"]
+            ):
+                return None
+            identity, scope = self._verify(meta)
+            if reported_bucket != meta["bucket"] or reported_plan != identity[2]:
+                return None
+            _safe_config(self.auth_file.resolve(strict=True).parent, project)
+            if creator_matches(identity[0], identity[1]):
+                return scope
+        except (OSError, ValueError, KeyError, IndexError, TypeError, RecursionError):
+            pass
+        return None
+
+    def check_quota(self, response: dict) -> AccountScope | None:
+        try:
+            meta = self._read_meta()
             identity, scope = self._verify(meta)
             if _quota_matches(response, identity, meta["bucket"]):
                 return scope
