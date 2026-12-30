@@ -8,6 +8,7 @@
 cloudcli_autoresume/
   __main__.py   # login / run / check / status / cancel / mark-antigravity-quota
   antigravity.py # fork 双 Provider（Antigravity + Codex）观察、落盘核验与三场景诊断
+  autoresearch_wake.py # Colab 登记发现、原会话核验、单次派发与接续通知
   auth.py       # 交互登录和 CloudCLI 私有 JWT 文件
   cloudcli.py   # HTTP、WS、跨入口会话定位与短轮次按 runId 重放
   scheduler.py # 排队、跨入口共享线程单次派发锁、到期复查和核对
@@ -23,6 +24,10 @@ cloudcli_autoresume/
 ```
 
 默认 JWT 在 `~/.config/cloudcli-autoresume/cloudcli.jwt`，模式为 `0600`。使用 CloudCLI 登录与官方刷新响应头。状态位于 `~/.local/state/cloudcli-autoresume/state.json`，用 `flock` 和同目录原子替换保护。保留事件游标、未结任务、额度摘要、发送意图和通知状态。记录 app ID、Provider ID、项目路径及已确认的失败回合，省略凭据、对话正文和原始错误载荷。
+
+## Colab 科研接续
+
+`WakePoll` 在现有侧车中只读查询 AutoResearch 的 `colab-wake.v1` 登记。AutoResearch 判断整项任务或组是否就绪，侧车按前台运行、原生轮次和原设置核对接续目标。科研接续以正常结束的原轮为前提，独立于下文的额度中断判断。发送意图和回执按请求号保存在主状态的 `wakes` 中，结果未知时只对账。详见 [登记与回退](README.md#autoresearch-colab-任务完成后的原会话接续)。
 
 ## 观察与额度
 

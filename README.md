@@ -72,7 +72,11 @@ python -m cloudcli_autoresume check --auto-ready
 
 ## AutoResearch Colab 任务完成后的原会话接续
 
-默认关闭，未启用生产。官方 3001 Codex（1.37.15）、新版 3102 Codex 和 Antigravity（fork 2.37.1，agy 1.6.6）已分别通过隔离 TEST 原生接续，使用模拟训练完成事件、真实本地只读接口和原生新轮次。科研侧版本为 `colab-wake.v1`。只有主对话在新建后台任务的同一轮完成显式登记才会产生请求。按原根、课题和任务类型选择一个登记命令，保留返回的请求号。
+本机已于 2026-12-30 在现有 PM2 单实例 `cloudcli-autoresume` 中启用三个入口的科研接续。新安装仍默认关闭。官方 3001 Codex（1.37.15）、新版 3102 Codex 和 Antigravity（fork 2.37.1，agy 1.6.6）均通过模拟训练完成事件和真实隔离会话接续验收。生产轮询已验证，真实 GPU 多轮闭环和科研接续微信送达留待正式任务验证。
+
+**发起长任务。** 从侧车已经观察的新轮次开始，在原主对话中直接提交。运行根须可写，执行环境须允许后台接管。在 AutoResearch 项目目录用 `./bin/researchctl external-colab-watcher-service status` 检查。实测 Codex 普通工作区沙箱能写正式根，但隔离的 PID 命名空间会阻止后台接管。Antigravity 普通沙箱使用可写临时根完成了验收，正式根写入和后台接管仍待实测。
+
+确认 Watcher 或组协调器已接管后，由主 Agent 在提交的同一用户轮次按 `colab-wake.v1` 登记单卡任务或整组。核对 `REGISTERED` 和目标，保留请求号并正常结束本轮，之后可以关闭网页。登记失败时在原对话手动继续，切勿为补登记重提训练。
 
 ```bash
 ctl=/home/research/workspace/projects/AutoResearch/bin/researchctl
@@ -82,13 +86,13 @@ root=/home/research/workspace/projects/AutoResearch/.autoresearch
 "$ctl" --root "$root" external-colab-wake-status PROJECT --request-id REQUEST_ID
 ```
 
-主侧车的 `wake_entries` 为空数组时关闭。获准后可按入口填入 `production_codex`、`fork_codex`、`fork_antigravity`。需要 `antigravity_enabled=true`。Codex 接续需要双端网页认证，Antigravity 接续只在 3102 核对会话。科研接续不核对底层 Codex 或 Google 账号、计量绑定或剩余额度，不切换账号。同线程若有额度恢复任务则先等它结清。原有额度恢复仍独立检查绑定与窗口。若原生模型当前无法执行，请核对原会话后手动处理。`wake_roots` 仅填可信的绝对运行根，默认如上。主循环约每 45 秒在同一进程中读取各根的 `external-colab-wake-pending`，只读调用最长 5 秒。仅有新登记才需要对应的前台运行证据。请在发起轮次前启动观察。只开 fork 子命令不执行科研派发。
+本机私有配置的 `wake_entries` 已包含 `production_codex`、`fork_codex`、`fork_antigravity`，且 `antigravity_enabled=true`。Codex 接续需要双端网页认证，Antigravity 接续只在 3102 核对会话。科研接续不核对底层 Codex 或 Google 账号、计量绑定或剩余额度，不切换账号。同线程若有额度恢复任务则先等它结清。原有额度恢复仍独立检查绑定与窗口。若原生模型当前无法执行，请核对原会话后手动处理。`wake_roots` 仅填可信的绝对运行根，默认如上。主循环约每 45 秒在同一进程中读取各根的 `external-colab-wake-pending`，只读调用最长 5 秒。仅有新登记才需要对应的前台运行证据。请在发起轮次前启动观察。只开 fork 子命令不执行科研派发。
 
 - `observe` 与 `dry-run` 只记录预览。`resume` 只允许 `resume_session_ids` 内的隔离会话，需先在同一临时状态目录观察原始轮次。科研隔离消息只要求回复 TEST 标记，不触发科研接续通知。`auto` 才用于正式派发。隔离验收应关闭测试配置的微信，禁止使用生产科研会话。
 - `fork_antigravity` 由主对话在同一用户轮直接运行提交和登记命令，使用该轮可写的获准运行根。AutoResearch 从真实命令环境和原生 transcript 取得对话 ID 和用户步（含 0）。侧车匹配前台 run、网页会话、项目、登记时间及原生用户步，核验正常结束、模型、思考等级及实际权限，通过 `strictAntigravityResume` 派发。每轮新实验都需重新登记。若运行根只读、登记返回 `UNBOUND` 或无法确认原轮，不会猜测会话，请在原对话核对后手动继续。
 - 三个入口都要求 AutoResearch 再次确认整项任务或实验组仍为 `REGISTERED`、`COMPLETE` 和 `ready=true`。用户先行继续、取消或改变设置后，旧等待失效。
 - Codex 要求前台运行、网页项目与会话、原生轮次、设置一致，原轮正常结束。官方简化的 `complete` 事件需同时核对完整前台事件流、原生同轮工作和正常结束记录。缺失运行、镜像或权限证据时暂停。两端人工接管或设置变化会终止原等待。原生发送前复查和服务器接纳之间仍存在竞争窗口。
-- 主入口 `status --json` 的 `wake_poll` 显示读取状态和预览，`wakes` 按请求号显示 `waiting / ready / intent / confirmed / cancelled / unknown`。发送前持久化意图，断线或重启后只按固定消息和紧邻后继轮次对账。`confirmed` 表示新一轮已开始。若结果未知，先核对原会话与科研记录，禁止重复提交训练。同一原生轮次最多派发一次。
+- 主入口 `.venv/bin/python -B -m cloudcli_autoresume status --json` 的 `wake_poll` 显示上次轮询的模式、入口、运行根读取状态和预览。`scenarios.*.auto_ready` 只表示额度恢复就绪程度。`wake_poll.roots` 中对应根为 `ok` 且没有待办时属于正常空闲。`wakes` 按请求号显示 `waiting / ready / intent / confirmed / cancelled / unknown`。发送前持久化意图，断线或重启后只按固定消息和紧邻后继轮次对账。`confirmed` 表示新一轮已开始。若结果未知，先核对原会话与科研记录，禁止重复提交训练。同一原生轮次最多派发一次。
 - 正式 `auto` 模式下启用 `wechat_enabled` 时，侧车通过现有 Go-WXPush 单独通知科研接续结果。确认开始时通知一次，超过 `confirmation_timeout` 仍未确认时提醒人工核对，后续确认可再通知成功。通知送达不明时不重发。观察、预演和隔离验收均不发科研微信。原有训练完成、额度和 Hooks 通知保持原规则。
 - `cancel wake-…` 只取消侧车已发现且尚未派发的等待。也可用 `"$ctl" --root "$root" external-colab-wake-cancel PROJECT --request-id REQUEST_ID` 撤销科研登记。两种操作均不停止训练。科研侧不记录侧车派发结果。
 - **单独回退**。将私有配置中的 `wake_entries` 改回 `[]`，在获准的维护窗口按原模式重启现有 `cloudcli-autoresume` 单实例。保留状态文件、额度恢复和通知配置。关闭后仍需手动核对在途请求。
