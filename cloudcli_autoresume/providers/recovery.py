@@ -59,7 +59,11 @@ class CodexRecovery:
         return session
 
     def _session_with_turn(self, session, turn):
-        scope = self._scope(session, turn)
+        return self.turn_settings(session, turn, scope=self._scope(session, turn))
+
+    @staticmethod
+    def turn_settings(session, turn, *, scope=None):
+        """Map native execution settings without consulting subscription data."""
         policy = turn.sandbox_policy
         observed_mode = next((
             mode for mode, proof in _RESUME_PERMISSIONS.items()
@@ -217,6 +221,14 @@ class CodexRecovery:
         return replace(batch, events=events)
 
     def confirm(self, session, sent_after, message):
+        return self._confirm(session, sent_after, message, require_meter=True)
+
+    def confirm_wake(self, session, sent_after, message):
+        if session.latest_status != "completed":
+            return "wake_predecessor_unverified"
+        return self._confirm(session, sent_after, message, require_meter=False)
+
+    def _confirm(self, session, sent_after, message, *, require_meter):
         try:
             current = self.client.session_state(session.app_id)
         except CloudCLIError:
@@ -253,7 +265,8 @@ class CodexRecovery:
             return f"resume_turn_{turn.status}"
         if not turn.work_started:
             return None
-        scope = self._scope(current, turn)
-        if scope is None or scope != session.scope:
-            return "resume_account_scope_unverified" if turn.status == "completed" else None
+        if require_meter:
+            scope = self._scope(current, turn)
+            if scope is None or scope != session.scope:
+                return "resume_account_scope_unverified" if turn.status == "completed" else None
         return turn.started_at

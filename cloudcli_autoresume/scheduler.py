@@ -71,7 +71,16 @@ def _record_wake_run(state, event, peer):
         if row.get(name) is not None and row[name] != value:
             row["valid"] = False
         row[name] = value
-    if not event.coverage_complete or session.archived is not False or session.background_active:
+    if session.archived is not False or session.background_active:
+        row["valid"] = False
+    if not event.coverage_complete:
+        if event.kind == "observed" and row["valid"]:
+            if event.codex_turn_complete and row["kind"] == "started":
+                row.update(kind="turn_complete", ended=event.observed_at)
+                return
+            # The registry drops this run on the next idle snapshot.
+            if row["kind"] == "turn_complete" and session.running is False:
+                return
         row["valid"] = False
     if not event.coverage_complete or event.kind in ("failed", "cancelled", "completed"):
         row.update(kind=event.kind, ended=event.observed_at)
@@ -886,7 +895,6 @@ class Scheduler:
             key = scope_key(original.provider, original.scope)
             if needs_cross_lock:
                 peer_state = self.peer_store.read()
-                peer_wake = peer_state.get("wake_last_dispatch")
                 for peer_task in peer_state["tasks"].values():
                     if not self._same_native_codex_thread(peer_task, original):
                         continue
@@ -916,12 +924,6 @@ class Scheduler:
             with self.store.edit() as state:
                 saved = state["tasks"].get(task["task_id"])
                 quota = state["snapshots"].get(key)
-                if needs_cross_lock and quota:
-                    for recent in (state.get("wake_last_dispatch"), peer_wake):
-                        if (recent and recent["scope"] == task["session"]["scope"]
-                                and (recent["at"] > now - self.config.launch_interval
-                                     or recent["at"] >= quota["observed_at"])):
-                            return None
                 if (saved != task or now >= task["next_check_at"] or not quota
                         or quota.get("recheck_after_dispatch")
                         or saved.get("dispatch") is not None

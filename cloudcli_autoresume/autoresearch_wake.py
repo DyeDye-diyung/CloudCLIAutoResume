@@ -9,12 +9,13 @@ import time
 from uuid import UUID
 
 from .antigravity import (
-    build_codex_adapter, build_fork_codex_binding, build_official_codex_binding,
     fork_client, fork_store, reconcile_peer_codex_session_with_baseline,
 )
 from .auth import user_credential
 from .cloudcli import CloudCLIClient
+from .notify import NoticeDeliveryUnknown, send_wechat
 from .providers.antigravity import ForkRuntime
+from .providers.codex import CodexAdapter
 from .providers.recovery import CodexRecovery
 from .providers.rollout import FORK_CODEX_ORIGIN, OFFICIAL_CODEX_ORIGIN
 from .scheduler import COMPATIBLE_SETTINGS, Scheduler, session_from_record
@@ -86,7 +87,10 @@ def ready(view):
             and view["reason"]["code"] == "RESEARCH_READY")
 
 
-def message(reg):
+def message(reg, *, isolated=False):
+    if isolated:
+        return ("AutoResearch Colab 隔离 TEST，仅验证原会话接续。请只回复 WAKE_TEST_OK，"
+                f"不要使用任何工具或输出任务状态标记。\nrequest_id={reg['request_id']}")
     return (
         "AutoResearch 已登记的 Colab 任务已完成。请按原运行根、课题、任务或实验组和请求编号核对最新状态，"
         "读取 workflow、research-handoff 及正式结果记录。在原有授权范围内继续此前未完成的科研工作。"
@@ -113,17 +117,13 @@ def _connections(config):
                               timeout=config.cloudcli_timeout, research_wake=True)
     fork = fork_client(config, authenticated=True,
                        exclude_session=lambda app: runtime.is_orchestrated_worker(app, on_unknown=True))
-    binding = build_official_codex_binding(config, research_wake=True)
-    other = build_fork_codex_binding(config, official_binding=binding)
+    # Only the rollout directory is needed. No subscription binding, no quota probe.
     auth = Path(config.codex_auth_file).expanduser()
     return {
-        entry: (CodexRecovery(client, auth, own, allowed_origins=(origin,),
-                              peer_origins_provider=lambda p=peer_origin: (
-                                  (p,) if binding.same_verified_account(other) else ())),
-                build_codex_adapter(config, own))
-        for entry, client, own, origin, peer_origin in (
-            (OFFICIAL, official, binding, OFFICIAL_CODEX_ORIGIN, FORK_CODEX_ORIGIN),
-            (FORK, fork, other, FORK_CODEX_ORIGIN, OFFICIAL_CODEX_ORIGIN),
+        entry: (CodexRecovery(client, auth, None, allowed_origins=(origin,)), CodexAdapter())
+        for entry, client, origin in (
+            (OFFICIAL, official, OFFICIAL_CODEX_ORIGIN),
+            (FORK, fork, FORK_CODEX_ORIGIN),
         )
     }
 
@@ -228,16 +228,19 @@ class WakePoll:
             raise Hold("run_time_mismatch")
         if turn.status in ("failed", "cancelled"):
             raise Hold("native_turn_" + turn.status, "cancelled")
-        if turn.status != "completed" or row["kind"] != "completed":
+        supplement = job["entry"] == OFFICIAL and row["kind"] == "turn_complete"
+        if turn.status != "completed" or not (row["kind"] == "completed" or supplement):
             raise Hold("waiting_for_turn_end")
         turn = recovery.rollout.terminal_for_run(current, row["started"], row["ended"])
         if (not turn or turn.turn_id != reg["turn"] or turn.status != "completed"
-                or turn.finished_at < reg["registered"]):
+                or turn.finished_at < reg["registered"] or (supplement and not turn.work_started)):
             raise Hold("native_terminal_unverified")
         if current.running or current.background_active:
             raise Hold("web_session_active", "cancelled")
         if current.running is not False or current.background_active is not False or current.archived is not False:
             raise Hold("web_idle_unverified")
+        if recovery.rollout.thread_origin(current) not in (OFFICIAL_CODEX_ORIGIN, FORK_CODEX_ORIGIN):
+            raise Hold("native_origin_unverified")
         captured = job.get("peer") or row.get("peer")
         if captured and captured.get("blocked_reason"):
             raise Hold("peer_active_at_start", "cancelled")
@@ -250,41 +253,33 @@ class WakePoll:
                 raise Hold(action, "cancelled")
             raise Hold(action)
         job["peer"] = baseline
-        original = recovery._session_with_turn(replace(current, title="", project_name=""), turn)
-        if not original.scope or recovery.binding.instance_status() != "verified":
-            raise Hold("meter_binding_unverified")
+        original = recovery.turn_settings(replace(current, title="", project_name=""), turn)
         decision = adapter.validate_resume(original)
         if decision.status != "ready":
             raise Hold(decision.reason)
         if "session" in job:
-            old = session_from_record(job["session"])
+            old = replace(session_from_record(job["session"]), scope=None)
             if any(getattr(old, k) != getattr(original, k) for k in COMPATIBLE_SETTINGS):
                 raise Hold("baseline_changed", "cancelled")
         job["session"] = asdict(original)
         return original
 
-    def _conflicts(self, job, snapshot=None):
-        now = self.clock()
+    def _conflicts(self, job):
+        reg = job["registration"]
         for store in self.stores.values():
             state = store.read()
             for task in state["tasks"].values():
                 session = task["session"]
-                if session["provider"] != "codex":
-                    continue
-                if (session["provider_id"] == job["registration"]["thread"]
+                if (session["provider"] == "codex" and session["provider_id"] == reg["thread"]
                         and task["status"] in ("waiting_quota", "ready", "accepted", "dispatching")):
                     raise Hold("quota_recovery_pending")
-                if session["scope"] == job["session"]["scope"] and not task.get("simulation"):
-                    self._cooldown((task.get("dispatch") or {}).get("claimed_at"), now, snapshot)
-            last = state.get("wake_last_dispatch")
-            if last and last["scope"] == job["session"]["scope"]:
-                self._cooldown(last["at"], now, snapshot)
+            for prior in state.get("wakes", {}).values():
+                previous = prior["registration"]
+                if (prior["status"] in SENT | {"confirmed"} and previous["thread"] == reg["thread"]
+                        and previous["turn"] == reg["turn"]):
+                    raise Hold("turn_already_dispatched", "cancelled")
 
-    def _cooldown(self, sent, now, snapshot):
-        if sent and (now - sent < self.config.launch_interval or snapshot and snapshot.observed_at <= sent):
-            raise Hold("quota_recheck_after_send")
-
-    def _claim(self, job, snapshot, original):
+    def _claim(self, job, original):
         # Called by send_resume on its dedicated socket, immediately before ws.send.
         # Fetch fresh inputs outside the quota lock. Fence the reads with the
         # exact durable run and revalidate all decisions in one short claim.
@@ -293,7 +288,7 @@ class WakePoll:
         start = time.monotonic()
         view = self._status(reg)
         current = self._session(job)
-        recovery, adapter, peer = self._clients(job["entry"])
+        recovery, _, peer = self._clients(job["entry"])
         peer_app = job["peer"].get("app_id")
         peer_idle = not peer_app or peer.idle_without_approvals(peer_app)
         idle = recovery.client.idle_without_approvals(job["app"])
@@ -304,10 +299,7 @@ class WakePoll:
                 raise Hold("preflight_stale")
             if not idle or not peer_idle:
                 raise Hold("approval_or_activity_pending")
-            self._conflicts(job, snapshot)
-            decision = adapter.quota_readiness(snapshot, current, self.clock())
-            if decision.status != "ready":
-                raise Hold(decision.reason)
+            self._conflicts(job)
             if current != original or self.stop.is_set():
                 raise Hold("preflight_changed")
             if self.preview:
@@ -318,8 +310,9 @@ class WakePoll:
                 if jobs[rid]["status"] != "ready" or jobs[rid]["registration"] != reg:
                     raise Hold("claim_superseded")
                 job.update(status="intent", reason="awaiting_native_turn", sent_at=self.clock())
+                job["isolated"] = self.mode == "resume"
+                job["notify"] = self.mode == "auto" and self.config.wechat_enabled
                 jobs[rid] = job
-                state["wake_last_dispatch"] = dict(at=job["sent_at"], scope=job["session"]["scope"])
             return True
 
     def _confirm(self, job):
@@ -327,7 +320,8 @@ class WakePoll:
                 or job["registration"]["root"] not in self.config.wake_roots):
             return
         recovery = self._clients(job["entry"])[0]
-        outcome = recovery.confirm(session_from_record(job["session"]), job["sent_at"], message(job["registration"]))
+        outcome = recovery.confirm_wake(session_from_record(job["session"]), job["sent_at"],
+                                        message(job["registration"], isolated=job.get("isolated", False)))
         if type(outcome) in (int, float):
             job["confirmed_at"] = outcome
             self._save(job, "confirmed", "native_run_confirmed")
@@ -352,21 +346,17 @@ class WakePoll:
                     raise Hold("research_manual_required", "cancelled")
                 raise Hold("research_waiting" if code == "WAITING" else "research_not_ready")
             self._conflicts(job)
-            recovery, adapter, _ = self._clients(job["entry"])
-            snapshot = adapter.read_quota(original.scope)
-            decision = adapter.quota_readiness(snapshot, original, self.clock())
-            if decision.status != "ready":
-                raise Hold(decision.reason)
+            recovery, _, _ = self._clients(job["entry"])
             self._save(job, "ready", "research_ready")
             if self.preview:
                 issue = recovery.client.resume_catalog_issue(original)
                 if issue:
                     raise Hold(issue.reason)
-                self._claim(job, snapshot, original)
+                self._claim(job, original)
                 self._save(job, "ready", self.mode)
                 return
             receipt = recovery.client.send_resume(
-                original, message(reg), verify_turn=lambda session: self._claim(job, snapshot, session),
+                original, message(reg, isolated=self.mode == "resume"), verify_turn=lambda session: self._claim(job, session),
             )
             if "sent_at" not in job:
                 changed = receipt.status == "conflict" or receipt.reason == "cloudcli_resume_target_changed"
@@ -383,6 +373,38 @@ class WakePoll:
                 self._save(job, "unknown", "reconcile_unavailable")
             else:
                 self._save(job, "waiting", "read_unavailable")
+
+    def _notify_results(self):
+        """Claim each wake outcome once, independently of quota notices and chat delivery."""
+        if self.mode != "auto" or not self.config.wechat_enabled:
+            return
+        for rid, job in self.store.read().get("wakes", {}).items():
+            reg = job["registration"]
+            status = job["status"]
+            if (not job.get("notify") or status not in ("confirmed", "unknown")
+                    or job.get("entry") not in self.config.wake_entries
+                    or reg["root"] not in self.config.wake_roots
+                    or status in job.get("notices", {})
+                    or (status == "unknown" and self.clock() - job["sent_at"] < self.config.confirmation_timeout)):
+                continue
+            with self.store.edit() as state:
+                saved = state["wakes"][rid]
+                notices = saved.setdefault("notices", {})
+                if saved["status"] != status or status in notices:
+                    continue
+                notices[status] = "unconfirmed"
+            port = "3001" if job["entry"] == OFFICIAL else "3102"
+            kind = "任务" if reg["target_kind"] == "task" else "实验组"
+            result = ("已确认原科研对话开始接续。" if status == "confirmed"
+                      else "未确认原科研对话开始接续。请检查原会话，侧车不会重发。")
+            content = (f"课题 {reg['project_id']} 的 Colab {kind} {reg['target_id']} 已完成。\n"
+                       f"CloudCLI {port} Codex · {result}\n请求 {rid}")
+            try:
+                delivered = send_wechat("AutoResearch 科研接续", content)
+            except NoticeDeliveryUnknown:
+                continue
+            with self.store.edit() as state:
+                state["wakes"][rid]["notices"][status] = "sent" if delivered else "disabled"
 
     def run(self):
         try:
@@ -422,6 +444,7 @@ class WakePoll:
                         self._process(job, views.get(rid))
             with self.store.edit() as state:
                 state["wake_poll"] = self.report
+            self._notify_results()
         except Exception:
             # Isolate unavailable control/state files from quota scheduling and notices.
             return

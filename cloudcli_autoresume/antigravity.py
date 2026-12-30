@@ -57,13 +57,13 @@ def fork_codex_binding_path(config) -> Path:
     return base.with_name("fork-codex-binding.json")
 
 
-def build_official_codex_binding(config, *, instance_only: bool = True, research_wake=False) -> CodexBinding:
+def build_official_codex_binding(config, *, instance_only: bool = True) -> CodexBinding:
     return CodexBinding(
         Path(config.codex_binding_file).expanduser(),
         Path(config.codex_auth_file).expanduser(),
         config.codex_executable,
         cloudcli_url=config.cloudcli_url,
-        instance_only=instance_only, research_wake=research_wake,
+        instance_only=instance_only,
     )
 
 

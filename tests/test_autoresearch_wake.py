@@ -14,7 +14,6 @@ import test_fork_codex_e2e as fixtures
 from cloudcli_autoresume import autoresearch_wake as wake
 from cloudcli_autoresume.antigravity import capture_peer_codex_baseline
 from cloudcli_autoresume.config import Config
-from cloudcli_autoresume.providers.base import AccountScope, QuotaSnapshot, QuotaWindow
 from cloudcli_autoresume.providers.codex import CodexAdapter
 from cloudcli_autoresume.providers.recovery import CodexRecovery
 from cloudcli_autoresume.scheduler import Scheduler
@@ -33,10 +32,11 @@ class WakeTest(unittest.TestCase):
         self.config = Config(wake_entries=[wake.OFFICIAL, wake.FORK], wake_roots=[tmp.name],
                              wechat_enabled=False, antigravity_enabled=True)
         self.gateways, self.clients, self.pairs = {}, {}, {}
-        self.scope = AccountScope("codex", "fixture", "chatgpt")
+        self.wx = self.enterContext(patch.object(wake, "send_wechat", return_value=True))
+        self.quota = self.enterContext(patch.object(CodexAdapter, "read_quota", side_effect=AssertionError))
+        self.binding = self.enterContext(patch.object(CodexRecovery, "_scope", side_effect=AssertionError))
         self.now = time.time()
         self.thread = fixtures._uuid7_for_unix_ms(int(self.now * 1000), 1)
-        self.blocked = False
         self.rows = []
         for entry, version, origin in ((wake.OFFICIAL, "1.37.15", wake.OFFICIAL_CODEX_ORIGIN),
                                        (wake.FORK, "2.37.1", wake.FORK_CODEX_ORIGIN)):
@@ -49,10 +49,8 @@ class WakeTest(unittest.TestCase):
             )
             client._ws_url = gw.ws_url
             self.addCleanup(client.close)
-            binding = fixtures._FakeBinding(self.scope)
-            binding.instance_status = lambda: "verified"
-            recovery = CodexRecovery(client, self.root / "auth.json", binding, allowed_origins=(origin,))
-            self.pairs[entry] = recovery, CodexAdapter(probe=self.quota)
+            recovery = CodexRecovery(client, self.root / "auth.json", None, allowed_origins=(origin,))
+            self.pairs[entry] = recovery, CodexAdapter()
         self.enterContext(patch.object(wake, "_connections", return_value=self.pairs))
         self.control = self.enterContext(patch.object(wake, "read_control", side_effect=self.read))
 
@@ -61,13 +59,8 @@ class WakeTest(unittest.TestCase):
             return dict(requests=self.rows, unavailable_projects=[])
         return next(row for row in self.rows if row["request_id"] == args[-1])
 
-    def quota(self, scope):
-        windows = (QuotaWindow("codex", "primary", "five_hour", 300, 100 if self.blocked else 10,
-                               resets_at=self.now + 18000),
-                   QuotaWindow("codex", "secondary", "weekly", 10080, 25, resets_at=self.now + 360000))
-        return QuotaSnapshot("codex", scope, self.now, "available", windows)
-
-    def setup_run(self, entry=wake.FORK, *, external=False, status="completed", view=None, shared=False):
+    def setup_run(self, entry=wake.FORK, *, external=False, status="completed", view=None, shared=False,
+                  terminal=None):
         self.entry = entry
         self.peer = wake.OFFICIAL if entry == wake.FORK else wake.FORK
         self.app = "test-" + entry
@@ -77,7 +70,6 @@ class WakeTest(unittest.TestCase):
         self.origin = wake.OFFICIAL_CODEX_ORIGIN if entry == wake.OFFICIAL else wake.FORK_CODEX_ORIGIN
         if shared:
             self.origin = wake.FORK_CODEX_ORIGIN if entry == wake.OFFICIAL else wake.OFFICIAL_CODEX_ORIGIN
-            self.pairs[entry][0].peer_origins_provider = lambda: (self.origin,)
         if view:
             self.thread = view["origin"]["native_thread_id"]
             self.now = datetime.fromisoformat(view["registered_at"]).timestamp() + 1
@@ -97,7 +89,8 @@ class WakeTest(unittest.TestCase):
                                          lastSeq=1, runId="test-" + turn_id, canInterrupt=not external)
         self.gw.ws_frames_by_session[self.app] = [
             dict(sessionId=self.app, seq=1, provider="codex", kind="complete", actualSessionId=self.app,
-                 aborted=False, success=True, exitCode=0, streamEpoch=self.gw.stream_epoch)]
+                 streamEpoch=self.gw.stream_epoch,
+                 **(dict(aborted=False, success=True, exitCode=0) if terminal is None else terminal))]
         store = self.store if entry == wake.OFFICIAL else wake.fork_store(self.store)
         client = self.clients[entry]
         cursors = dict(version=1, baseline_ms=stamp - 1000, runs={}, origin=client._base_url, user_id=1)
@@ -107,6 +100,10 @@ class WakeTest(unittest.TestCase):
         Scheduler(store, self.config, {}, None, peer_baseline_capture=lambda session:
                   capture_peer_codex_baseline(lambda: self.clients[self.peer], session)).record_observations(batch)
         self.gw.running.clear()
+        if terminal is not None:
+            self.assertEqual(batch.events[-1].kind, "observed")
+            self.assertFalse(batch.events[-1].coverage_complete)
+            Scheduler(store, self.config, {}, None).record_observations(client.poll(batch.cursors))
         self.rows = [view or dict(
             request_id="wake-" + "1" * 32, purpose="continue_research", schema_version=wake.SCHEMA,
             runtime_root=str(self.root), target_id="one", project_id="topic", target_kind="task",
@@ -130,6 +127,8 @@ class WakeTest(unittest.TestCase):
 
     def poll(self, mode="auto"):
         wake.WakePoll(self.config, self.store, mode, Event(), clock=lambda: self.now).run()
+        self.quota.assert_not_called()
+        self.binding.assert_not_called()
         state = self.store.read()
         self.assertFalse(state["notification_outbox"])
         self.assertFalse(wake.fork_store(self.store).read()["notification_outbox"])
@@ -138,23 +137,61 @@ class WakeTest(unittest.TestCase):
             return state["wake_poll"]["preview"][self.rid]
         return state.get("wakes", {}).get(self.rid)
 
-    def test_official_dry_run_quota_restart_and_confirm(self):
+    def test_official_unmetered_dry_run_restart_and_confirm(self):
+        self.config = replace(self.config, wechat_enabled=True)
         self.setup_run(wake.OFFICIAL)
         for mode in ("observe", "dry-run"):
             self.assertEqual(self.poll(mode)["status"], "ready")
             self.assertNotIn("wakes", self.store.read())
-        self.blocked = True
-        self.assertEqual(self.poll()["reason"], "quota_window_blocked")
+        self.wx.assert_not_called()
         self.assertFalse(self.gw.received_sends)
-        self.blocked = False
         self.gw.on_chat_send = self.receipt
         self.assertEqual(self.poll()["status"], "confirmed")
         self.assertEqual(self.poll()["status"], "confirmed")
         self.assertEqual(len(self.gw.received_sends), 1)
+        self.wx.assert_called_once()
+        self.assertIn(self.rid, self.wx.call_args.args[1])
+        self.assertNotIn("额度", self.wx.call_args.args[1])
         msg = self.gw.received_sends[0]
         self.assertEqual(msg["options"], dict(model="gpt-6.3-astra", effort="high", permissionMode=self.permission))
         self.assertIn(self.rid, msg["content"])
         self.assertNotIn("额度", msg["content"])
+        self.assertFalse(self.mirror.received_sends)
+
+    def test_official_compact_complete_requires_exact_native_work(self):
+        self.setup_run(wake.OFFICIAL, terminal={})
+        self.assertEqual(self.poll()["reason"], "native_terminal_unverified")
+        self.assertFalse(self.gw.received_sends)
+        self.turn.update(user_message="TEST", work_started=True)
+        self.write(self.turn)
+        self.gw.on_chat_send = self.receipt
+        self.assertEqual(self.poll()["status"], "confirmed")
+        self.assertEqual(len(self.gw.received_sends), 1)
+
+    def test_partial_abort_is_not_compact_completion(self):
+        self.setup_run(wake.OFFICIAL, terminal=dict(aborted=True))
+        self.write(dict(self.turn, user_message="TEST", work_started=True))
+        self.assertEqual(self.poll()["reason"], "foreground_coverage_incomplete")
+        self.assertFalse(self.gw.received_sends)
+
+    def test_compact_completion_then_local_takeover_before_native_start(self):
+        self.setup_run(wake.OFFICIAL, terminal={})
+        self.write(dict(self.turn, user_message="TEST", work_started=True))
+        self.gw.running[self.app] = dict(sessionId=self.app, provider="codex",
+                                          startedAt=int(self.now * 1000), lastSeq=0)
+        self.assertEqual(self.poll()["reason"], "web_session_active")
+        self.gw.running.clear()
+        self.assertEqual(self.poll()["status"], "cancelled")
+        self.assertFalse(self.gw.received_sends)
+
+    def test_passive_mirror_becomes_active_before_dispatch(self):
+        self.setup_run(wake.OFFICIAL, terminal={})
+        self.write(dict(self.turn, user_message="TEST", work_started=True))
+        self.assertEqual(self.poll("dry-run")["status"], "ready")
+        self.mirror.running[self.thread] = dict(sessionId=self.thread, provider="codex",
+                                               startedAt=int(self.now * 1000), lastSeq=0, runId="takeover")
+        self.assertEqual(self.poll()["reason"], "superseded")
+        self.assertFalse(self.gw.received_sends)
         self.assertFalse(self.mirror.received_sends)
 
     def test_fork_receipt_lost_restart_reconcile(self):
@@ -173,6 +210,34 @@ class WakeTest(unittest.TestCase):
         self.assertEqual(self.poll()["status"], "confirmed")
         self.assertEqual(len(self.gw.received_sends), 1)
         self.assertFalse(self.mirror.received_sends)
+
+    def test_isolated_resume_silent_and_same_turn_duplicate(self):
+        self.setup_run()
+        self.config = replace(self.config, wechat_enabled=True, resume_session_ids=[self.app])
+        self.gw.on_chat_send = self.receipt
+        self.assertEqual(self.poll("resume")["status"], "confirmed")
+        self.rows[0]["request_id"] = self.rid = "wake-" + "a" * 32
+        self.write(self.turn)
+        self.assertEqual(self.poll()["reason"], "turn_already_dispatched")
+        self.wx.assert_not_called()
+        self.assertEqual(len(self.gw.received_sends), 1)
+
+    def test_unknown_receipt_notice_once_then_late_success(self):
+        self.setup_run()
+        self.config = replace(self.config, wechat_enabled=True)
+        self.assertEqual(self.poll()["status"], "intent")
+        self.wx.assert_not_called()
+        self.now += 121
+        self.wx.side_effect = wake.NoticeDeliveryUnknown("uncertain")
+        self.assertEqual(self.poll()["status"], "unknown")
+        self.poll()
+        self.wx.assert_called_once()
+        self.assertIn("未确认", self.wx.call_args.args[1])
+        self.receipt(self.gw.received_sends[0])
+        self.wx.side_effect = None
+        self.assertEqual(self.poll()["status"], "confirmed")
+        self.assertEqual(self.wx.call_count, 2)
+        self.assertEqual(len(self.gw.received_sends), 1)
 
     def test_training_first_then_cancel(self):
         self.setup_run(status="running")

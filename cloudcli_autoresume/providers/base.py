@@ -90,6 +90,7 @@ class RunEvent:
     confirmed: bool = False
     native_step: int | None = None
     started_at: float | None = None
+    codex_turn_complete: bool = False
 
 
 @dataclass(frozen=True)

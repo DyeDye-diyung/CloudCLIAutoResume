@@ -902,6 +902,7 @@ class CloudCLIClient:
         error_code: str | None = None,
         native_step: int | None = None,
         observed_at: float | None = None,
+        codex_turn_complete: bool = False,
     ) -> None:
         cached_session = poll.sessions.get(app_id)
         if (
@@ -927,16 +928,17 @@ class CloudCLIClient:
                 error_code=error_code,
                 native_step=native_step,
                 started_at=cursor.started_ms / 1000.0,
+                codex_turn_complete=codex_turn_complete,
             )
         )
 
-    def _gap(self, poll: _Poll, app_id: str) -> None:
+    def _gap(self, poll: _Poll, app_id: str, *, codex_turn_complete: bool = False) -> None:
         cursor = poll.cursors[app_id]
         cursor.coverage = False
         gap_key = (app_id, cursor.run_id)
         if gap_key not in poll.gaps:
             poll.gaps.add(gap_key)
-            self._event(poll, app_id, "observed", cursor)
+            self._event(poll, app_id, "observed", cursor, codex_turn_complete=codex_turn_complete)
 
     def _subscribe(self, poll: _Poll) -> None:
         if self._ws is None:
@@ -1118,7 +1120,13 @@ class CloudCLIClient:
                 or type(exit_code) is not int
                 or success != (not aborted and exit_code == 0)
             ):
-                self._gap(poll, app_id)
+                # Official 1.37.15 forwards Codex turn.completed before the
+                # process result and suppresses the latter as a duplicate.
+                # Keep the gap for quota recovery. Only an otherwise intact
+                # stream can supply this hint for a separate native check.
+                compact = (not self._antigravity_fork and cursor.provider == "codex"
+                           and cursor.coverage and not {"aborted", "success", "exitCode"}.intersection(frame))
+                self._gap(poll, app_id, codex_turn_complete=compact)
                 return
             cursor.terminal = True
             if sub.allow_completed:
