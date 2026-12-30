@@ -54,7 +54,7 @@ def cancel_task(store: StateStore, task_id: str, now: float) -> bool:
 def _record_wake_run(state, event, peer):
     """Retain only the most recent observed foreground run per web session."""
     session = event.session
-    if session.provider != "codex" or not event.started_at or not event.run_id:
+    if session.provider not in ("codex", "antigravity") or not event.started_at or not event.run_id:
         return
     runs = state.setdefault("wake_runs", {})
     key = session.app_id
@@ -65,7 +65,7 @@ def _record_wake_run(state, event, peer):
         if len(runs) >= 256 and key not in runs:
             del runs[min(runs, key=lambda k: runs[k]["started"])]
         row = runs[key] = dict(run_id=event.run_id, started=event.started_at,
-                               valid=event.kind == "started", kind="started", peer=peer)
+                               provider=session.provider, valid=event.kind == "started", kind="started", peer=peer)
     for name in ("project_id", "project_path", "provider_id", "model", "effort", "permission_mode"):
         value = getattr(session, name)
         if row.get(name) is not None and row[name] != value:
@@ -268,13 +268,18 @@ class Scheduler:
             self.peer_store is not None
             and any(event.session.provider == "codex" for event in batch.events)
         )
-        lock_ctx = self._cross_store_lock() if has_codex_events else nullcontext()
+        has_wake_events = "fork_antigravity" in self.config.wake_entries and any(
+            event.session.provider == "antigravity" for event in batch.events
+        )
+        lock_ctx = self._cross_store_lock() if has_codex_events or has_wake_events else nullcontext()
         with lock_ctx:
             # Read peer_store BEFORE self.store.edit() so two state.lock descriptors are never nested.
             peer_state = self.peer_store.read() if has_codex_events else None
             with self.store.edit() as state:
                 for event in batch.events:
-                    if self.config.wake_entries:
+                    if self.config.wake_entries and (
+                        event.session.provider == "codex" or "fork_antigravity" in self.config.wake_entries
+                    ):
                         _record_wake_run(state, event, wake_peers.get(event.session.app_id))
                     self._record_event(
                         state, event, peer_state=peer_state, peer_baselines=peer_baselines,

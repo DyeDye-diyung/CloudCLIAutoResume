@@ -14,14 +14,16 @@ from .antigravity import (
 from .auth import user_credential
 from .cloudcli import CloudCLIClient
 from .notify import NoticeDeliveryUnknown, send_wechat
+from .providers import antigravity as agy
 from .providers.antigravity import ForkRuntime
 from .providers.codex import CodexAdapter
 from .providers.recovery import CodexRecovery
 from .providers.rollout import FORK_CODEX_ORIGIN, OFFICIAL_CODEX_ORIGIN
-from .scheduler import COMPATIBLE_SETTINGS, Scheduler, session_from_record
+from .scheduler import COMPATIBLE_SETTINGS, Scheduler, resume_message, session_from_record
 
 CONTROL = Path("/home/research/workspace/projects/AutoResearch/bin/researchctl")
 OFFICIAL, FORK = "production_codex", "fork_codex"
+AGY = "fork_antigravity"
 SCHEMA = "colab-wake.v1"
 REQUEST = re.compile(r"wake-[0-9a-f]{32}")
 IDENTIFIER = re.compile(r"[a-z][a-z0-9_-]{0,63}")
@@ -52,8 +54,17 @@ def read_control(root, *args):
 
 def identity(root, view):
     origin = view["origin"]
-    if origin.get("provider") == "antigravity":
-        raise Hold("antigravity_native_origin_unavailable")
+    provider = origin.get("provider")
+    thread, turn = origin["native_thread_id"], origin["turn_id"]
+    if str(UUID(thread)) != thread or UUID(thread).int == 0:
+        raise Hold("native_origin_unverified")
+    if provider == "antigravity":
+        if (origin["source"] != "ANTIGRAVITY_SOURCE_METADATA+transcript"
+                or not re.fullmatch(rf"agy:{thread}:(0|[1-9][0-9]*)", turn)):
+            raise Hold("antigravity_native_origin_unverified")
+    elif (provider != "codex" or origin["source"] != "CODEX_THREAD_ID+rollout"
+          or UUID(thread).version != 7 or str(UUID(turn)) != turn or UUID(turn).int == 0):
+        raise Hold("native_origin_unverified")
     if (view["schema_version"] != SCHEMA or view["runtime_root"] != root
             or view["purpose"] != "continue_research" or view["dispatch_status"] != "UNKNOWN"
             or view["target_kind"] not in ("task", "group")
@@ -64,16 +75,14 @@ def identity(root, view):
             or not 0 < view["created_seq"] < view["registered_seq"]
             or view["launch"] not in ("RUNNING_SYSTEMD_USER", "RUNNING_DETACHED",
                                       "ALREADY_RUNNING", "COMPLETED_QUICKLY")
-            or origin["provider"] != "codex" or origin["source"] != "CODEX_THREAD_ID+rollout"
             or origin["verification"] != "SIDECAR_REQUIRED"
             or any(origin[k] is not None for k in ("entry", "web_project_id", "web_session_id", "run_id"))):
         raise Hold("registration_unverified")
     registered = datetime.fromisoformat(view["registered_at"])
-    thread, turn = origin["native_thread_id"], origin["turn_id"]
-    if (not registered.tzinfo or str(UUID(thread)) != thread or UUID(thread).version != 7
-            or str(UUID(turn)) != turn or UUID(turn).int == 0):
+    if not registered.tzinfo:
         raise Hold("native_origin_unverified")
     return dict(root=root, thread=thread, turn=turn, registered=registered.timestamp(),
+                **({"provider": provider} if provider == "antigravity" else {}),
                 **{k: view[k] for k in ("request_id", "project_id", "target_kind", "target_id",
                                         "created_event_id", "created_seq", "registered_seq", "launch")})
 
@@ -88,6 +97,13 @@ def ready(view):
 
 
 def message(reg, *, isolated=False):
+    body = _body(reg, isolated)
+    if reg.get("provider") == "antigravity":
+        return resume_message(body, reg["request_id"].removeprefix("wake-"))
+    return body
+
+
+def _body(reg, isolated):
     if isolated:
         return ("AutoResearch Colab 隔离 TEST，仅验证原会话接续。请只回复 WAKE_TEST_OK，"
                 f"不要使用任何工具或输出任务状态标记。\nrequest_id={reg['request_id']}")
@@ -135,9 +151,20 @@ class WakePoll:
         self.stores = {OFFICIAL: store, FORK: fork_store(store)}
         self.scheduler = Scheduler(store, config, {}, None, peer_store=self.stores[FORK])
         self.connections = None
+        self.agy_client = None
+        self.runtime = ForkRuntime()
         self.preview = mode in ("observe", "dry-run")
-        self.report = {"mode": mode, "entries": config.wake_entries, "roots": {},
-                       "fork_antigravity": "manual_only_no_v1_origin", "preview": {}}
+        self.report = {"mode": mode, "entries": config.wake_entries, "roots": {}, "preview": {}}
+
+    def _antigravity(self):
+        if not self.config.antigravity_enabled:
+            raise Hold("fork_disabled")
+        if not self.agy_client:
+            self.agy_client = fork_client(
+                self.config, authenticated=True,
+                exclude_session=lambda app: self.runtime.is_orchestrated_worker(app, on_unknown=True),
+            )
+        return self.agy_client
 
     def _clients(self, entry):
         if not self.config.antigravity_enabled or self.config.cloudcli_url != "http://127.0.0.1:3001":
@@ -173,13 +200,15 @@ class WakePoll:
     def _locate(self, job):
         reg = job["registration"]
         candidates = []
-        for entry, store in self.stores.items():
+        provider = reg.get("provider", "codex")
+        stores = {AGY: self.stores[FORK]} if provider == "antigravity" else self.stores
+        for entry, store in stores.items():
             runs = store.read().get("wake_runs", {})
             if entry == job.get("entry") and job["app"] in runs:
                 if runs[job["app"]]["run_id"] != job["run_id"]:
                     raise Hold("web_run_replaced", "cancelled")
             for app, row in runs.items():
-                if row["provider_id"] != reg["thread"]:
+                if row.get("provider", "codex") != provider or row["provider_id"] != reg["thread"]:
                     continue
                 if row["started"] > reg["registered"]:
                     raise Hold("newer_web_run", "cancelled")
@@ -206,8 +235,51 @@ class WakePoll:
             raise Hold("foreground_coverage_incomplete")
         return row
 
+    def _agy_session(self, job, row):
+        if row["kind"] != "completed":
+            raise Hold("waiting_for_turn_end")
+        client = self._antigravity()
+        if client.is_orchestrated_worker(job["app"]):
+            raise Hold("worker_or_identity_unverified")
+        current = agy.resume_target(client, self.runtime, job["app"], research_wake=True)
+        if current is None:
+            raise Hold("antigravity_session_unavailable")
+        if current.archived or any(getattr(current, k) != row[k] for k in (
+            "project_id", "project_path", "provider_id"
+        )):
+            raise Hold("web_session_changed", "cancelled")
+        reg = job["registration"]
+        if current.latest_turn_id and current.latest_turn_id != reg["turn"]:
+            # The summary can still point at the preceding input just after completion.
+            if int(current.latest_turn_id.rsplit(":", 1)[1]) < int(reg["turn"].rsplit(":", 1)[1]):
+                raise Hold("waiting_for_native_summary")
+            raise Hold("newer_native_turn", "cancelled")
+        if current.running or current.settings_reason == "antigravity_native_session_killed":
+            raise Hold("web_session_active_or_killed", "cancelled")
+        if not current.settings_verified:
+            reason = current.settings_reason or "antigravity_settings_unverified"
+            changed = reason.endswith("_mismatch") or reason in {
+                "antigravity_bypass_provenance_unverified", "antigravity_native_turn_failed", "newer_native_turn",
+            }
+            raise Hold(reason, "cancelled" if changed else "waiting")
+        if current.running is not False or current.background_active is not False or current.archived is not False:
+            raise Hold("web_idle_unverified")
+        user_time = current.effective_options["native_user_time"]
+        if user_time is None or not row["started"] - 1 <= user_time <= reg["registered"]:
+            raise Hold("run_time_mismatch")
+        return replace(current, title="", project_name="")
+
     def _session(self, job):
         row = self._locate(job)
+        original = self._agy_session(job, row) if job["entry"] == AGY else self._codex_session(job, row)
+        if "session" in job:
+            old = replace(session_from_record(job["session"]), scope=None)
+            if any(getattr(old, k) != getattr(original, k) for k in COMPATIBLE_SETTINGS):
+                raise Hold("baseline_changed", "cancelled")
+        job["session"] = asdict(original)
+        return original
+
+    def _codex_session(self, job, row):
         reg, app = job["registration"], job["app"]
         recovery, adapter, peer = self._clients(job["entry"])
         client = recovery.client
@@ -257,11 +329,6 @@ class WakePoll:
         decision = adapter.validate_resume(original)
         if decision.status != "ready":
             raise Hold(decision.reason)
-        if "session" in job:
-            old = replace(session_from_record(job["session"]), scope=None)
-            if any(getattr(old, k) != getattr(original, k) for k in COMPATIBLE_SETTINGS):
-                raise Hold("baseline_changed", "cancelled")
-        job["session"] = asdict(original)
         return original
 
     def _conflicts(self, job):
@@ -270,7 +337,7 @@ class WakePoll:
             state = store.read()
             for task in state["tasks"].values():
                 session = task["session"]
-                if (session["provider"] == "codex" and session["provider_id"] == reg["thread"]
+                if (session["provider"] == reg.get("provider", "codex") and session["provider_id"] == reg["thread"]
                         and task["status"] in ("waiting_quota", "ready", "accepted", "dispatching")):
                     raise Hold("quota_recovery_pending")
             for prior in state.get("wakes", {}).values():
@@ -288,10 +355,14 @@ class WakePoll:
         start = time.monotonic()
         view = self._status(reg)
         current = self._session(job)
-        recovery, _, peer = self._clients(job["entry"])
-        peer_app = job["peer"].get("app_id")
-        peer_idle = not peer_app or peer.idle_without_approvals(peer_app)
-        idle = recovery.client.idle_without_approvals(job["app"])
+        if job["entry"] == AGY:
+            client, peer_idle = self._antigravity(), True
+        else:
+            recovery, _, peer = self._clients(job["entry"])
+            client = recovery.client
+            peer_app = job["peer"].get("app_id")
+            peer_idle = not peer_app or peer.idle_without_approvals(peer_app)
+        idle = client.idle_without_approvals(job["app"])
         with self.scheduler._cross_store_lock():
             if identity(reg["root"], view) != reg or not ready(view):
                 raise Hold("research_not_ready")
@@ -319,9 +390,12 @@ class WakePoll:
         if (job["entry"] not in self.config.wake_entries
                 or job["registration"]["root"] not in self.config.wake_roots):
             return
-        recovery = self._clients(job["entry"])[0]
-        outcome = recovery.confirm_wake(session_from_record(job["session"]), job["sent_at"],
-                                        message(job["registration"], isolated=job.get("isolated", False)))
+        original = session_from_record(job["session"])
+        body = message(job["registration"], isolated=job.get("isolated", False))
+        if job["entry"] == AGY:
+            outcome = agy.confirm_resume(self._antigravity(), self.runtime, original, job["sent_at"], body)
+        else:
+            outcome = self._clients(job["entry"])[0].confirm_wake(original, job["sent_at"], body)
         if type(outcome) in (int, float):
             job["confirmed_at"] = outcome
             self._save(job, "confirmed", "native_run_confirmed")
@@ -346,18 +420,34 @@ class WakePoll:
                     raise Hold("research_manual_required", "cancelled")
                 raise Hold("research_waiting" if code == "WAITING" else "research_not_ready")
             self._conflicts(job)
-            recovery, _, _ = self._clients(job["entry"])
             self._save(job, "ready", "research_ready")
+            body = message(reg, isolated=self.mode == "resume")
+            if job["entry"] == AGY:
+                client = self._antigravity()
+                facts = self.runtime.inspect(client)
+                if self.preview:
+                    if (facts["status"] != "verified" or not facts.get("strict_resume")
+                            or (original.permission_mode == "bypassPermissions"
+                                and not facts.get("strict_unrestricted_resume"))
+                            or not agy.supported_model(client, original)):
+                        raise Hold("antigravity_strict_resume_unavailable")
+                else:
+                    receipt = agy.send_resume(
+                        client, self.runtime, client, facts, original, body, self.config.cloudcli_timeout,
+                        verify_wake=lambda session: self._claim(job, session),
+                    )
+            else:
+                client = self._clients(job["entry"])[0].client
+                if self.preview:
+                    issue = client.resume_catalog_issue(original)
+                    if issue:
+                        raise Hold(issue.reason)
+                else:
+                    receipt = client.send_resume(original, body, verify_turn=lambda session: self._claim(job, session))
             if self.preview:
-                issue = recovery.client.resume_catalog_issue(original)
-                if issue:
-                    raise Hold(issue.reason)
                 self._claim(job, original)
                 self._save(job, "ready", self.mode)
                 return
-            receipt = recovery.client.send_resume(
-                original, message(reg, isolated=self.mode == "resume"), verify_turn=lambda session: self._claim(job, session),
-            )
             if "sent_at" not in job:
                 changed = receipt.status == "conflict" or receipt.reason == "cloudcli_resume_target_changed"
                 raise Hold(receipt.reason, "cancelled" if changed else "waiting")
@@ -394,11 +484,12 @@ class WakePoll:
                     continue
                 notices[status] = "unconfirmed"
             port = "3001" if job["entry"] == OFFICIAL else "3102"
+            provider = "Antigravity" if job["entry"] == AGY else "Codex"
             kind = "任务" if reg["target_kind"] == "task" else "实验组"
             result = ("已确认原科研对话开始接续。" if status == "confirmed"
                       else "未确认原科研对话开始接续。请检查原会话，侧车不会重发。")
             content = (f"课题 {reg['project_id']} 的 Colab {kind} {reg['target_id']} 已完成。\n"
-                       f"CloudCLI {port} Codex · {result}\n请求 {rid}")
+                       f"CloudCLI {port} {provider} · {result}\n请求 {rid}")
             try:
                 delivered = send_wechat("AutoResearch 科研接续", content)
             except NoticeDeliveryUnknown:
@@ -449,5 +540,7 @@ class WakePoll:
             # Isolate unavailable control/state files from quota scheduling and notices.
             return
         finally:
+            if self.agy_client:
+                self.agy_client.close()
             for recovery, _ in (self.connections or {}).values():
                 recovery.client.close()

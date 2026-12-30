@@ -290,13 +290,13 @@ class WakeTest(unittest.TestCase):
         self.assertEqual(self.poll()["reason"], "foreground_run_unverified")
         self.assertFalse(self.gw.received_sends)
 
-    def test_invalid_identity_and_antigravity_are_manual(self):
+    def test_invalid_identity_and_mixed_provider_are_rejected(self):
         self.setup_run()
         self.rows[0]["target_id"] = "../arbitrary"
         self.assertIsNone(self.poll())
         self.rows[0]["origin"]["provider"] = "antigravity"
         self.assertIsNone(self.poll())
-        self.assertIn("antigravity_native_origin_unavailable", self.store.read()["wake_poll"]["roots"].values())
+        self.assertIn("antigravity_native_origin_unverified", self.store.read()["wake_poll"]["roots"].values())
         self.assertFalse(self.gw.received_sends)
 
     def test_official_origin_fork_created_with_stale_peer_run(self):

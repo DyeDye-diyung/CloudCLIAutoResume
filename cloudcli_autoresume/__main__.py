@@ -234,7 +234,6 @@ def _status(store, config, machine):
     if config.wake_entries or state.get("wakes"):
         poll = state.get("wake_poll", {})
         print("科研唤醒", ",".join(config.wake_entries) or "关闭", poll.get("roots", {}))
-        print("  fork_antigravity  手动继续（v1 无可核验登记来源）")
         for label, jobs in (("科研", state.get("wakes", {})), ("预览", poll.get("preview", {}))):
             for rid, job in jobs.items():
                 print(label, rid, job.get("entry") or "-", job["status"], job["reason"])

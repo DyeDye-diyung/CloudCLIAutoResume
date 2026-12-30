@@ -612,9 +612,10 @@ def _native_entries(root, provider_id):
         return None
 
 
-def _native_model(root, provider_id, user_step):
+def _native_turn(root, provider_id, user_step):
     last_input = None
     models = set()
+    created_at = None
     try:
         for row in _native_entries(root, provider_id) or ():
             kind = row.get("type")
@@ -622,18 +623,19 @@ def _native_model(root, provider_id, user_step):
             if kind == "USER_INPUT":
                 last_input = step if type(step) is int and step >= 0 else None
                 models.clear()
+                created_at = row.get("created_at")
             elif kind == "PLANNER_RESPONSE" and last_input == user_step:
                 model = row.get("model")
                 if type(step) is not int or step <= user_step or not isinstance(model, str):
-                    return None
+                    return None, None
                 if not _MODEL_ID.fullmatch(model):
-                    return None
+                    return None, None
                 models.add(model)
         if last_input == user_step and len(models) == 1:
-            return models.pop()
+            return models.pop(), created_at
     except AttributeError:
         pass
-    return None
+    return None, None
 
 
 def _timestamp(value):
@@ -1025,7 +1027,7 @@ class AntigravityAdapter:
         return Decision("retry", "antigravity_quota_reset_unconfirmed", blocking_windows=blocked)
 
 
-def _session_evidence(client, runtime, session):
+def _session_evidence(client, runtime, session, *, research_wake=False):
     result = {
         "app_id": session.app_id, "provider_id": session.provider_id, "project_path": session.project_path,
         "running": session.running, "background": session.background_active, "archived": session.archived,
@@ -1048,7 +1050,9 @@ def _session_evidence(client, runtime, session):
             result["turn_provenance"] = provenance
     step = result["native_user_step"]
     if step is not None and result["native_active"] is False:
-        result["native_model"] = _native_model(runtime.native_root, session.provider_id, step)
+        result["native_model"], created_at = _native_turn(runtime.native_root, session.provider_id, step)
+        if research_wake:
+            result["native_user_time"] = _timestamp(created_at) if created_at else None
         result["native_turn_error"] = classify_native_turn_error(
             runtime.native_root, session.provider_id, step,
         )
@@ -1062,12 +1066,12 @@ def inspect_session(client, runtime, app_id):
     return _session_evidence(client, runtime, session)
 
 
-def resume_target(client, runtime, app_id):
+def resume_target(client, runtime, app_id, *, research_wake=False):
     try:
         session = client.session_state(app_id)
         if session is None or session.provider != "antigravity":
             return None
-        evidence = _session_evidence(client, runtime, session)
+        evidence = _session_evidence(client, runtime, session, research_wake=research_wake)
     except CloudCLIError:
         return None
     step = evidence.get("native_user_step")
@@ -1076,12 +1080,13 @@ def resume_target(client, runtime, app_id):
         return replace(session, settings_reason=reason)
     options = evidence.get("stored_options", {})
     model, effort, mode = (options.get(field) for field in ("model", "effort", "permissionMode"))
-    meter = _meter_for_model(model) if model else None
+    meter = _meter_for_model(model) if model and not research_wake else None
+    valid_model = bool(model) if research_wake else bool(meter)
     current = replace(
         session,
         latest_turn_id=f"agy:{session.provider_id}:{step}",
         background_active=session.background_active or evidence["native_active"],
-        model=model if meter else session.model,
+        model=model if valid_model else session.model,
         effort=effort if effort in _EFFORTS else session.effort,
         permission_mode=mode if mode in _PERMISSION_MODES else session.permission_mode,
         scope=MeterScope("antigravity", meter) if meter else session.scope,
@@ -1090,12 +1095,28 @@ def resume_target(client, runtime, app_id):
         return replace(current, settings_reason="antigravity_native_session_killed")
     if evidence["native_active"] is not False:
         return replace(current, settings_reason="antigravity_native_session_active")
-    if not meter or effort not in _EFFORTS or mode not in _PERMISSION_MODES:
+    if research_wake:
+        # A successful web terminal cannot override a native terminal error.
+        # The reader ignores earlier errors once a later planner step succeeds.
+        error = evidence["native_turn_error"]
+        if error == "superseded_by_newer_turn":
+            return replace(current, settings_reason="newer_native_turn")
+        if error in {"turn_user_step_missing", "turn_error_step_unverified"}:
+            return replace(current, settings_reason="antigravity_native_terminal_unverified")
+        if error not in {"turn_error_step_missing", "native_conversation_db_unavailable"}:
+            return replace(current, settings_reason="antigravity_native_turn_failed")
+    if not valid_model or effort not in _EFFORTS or mode not in _PERMISSION_MODES:
         return replace(current, settings_reason=EVIDENCE_GAPS[2])
     native_model = f"{model}-{effort}"
     if evidence.get("native_model") not in {None, native_model}:
         return replace(current, settings_reason="antigravity_native_model_mismatch")
     provenance = evidence.get("turn_provenance")
+    if research_wake and (
+        not provenance or provenance["nativeId"] != session.provider_id
+        or provenance["projectPath"] != session.project_path or provenance["nativeStep"] != step
+        or evidence.get("native_model") != native_model
+    ):
+        return replace(current, settings_reason="antigravity_wake_turn_unverified")
     if mode == "bypassPermissions":
         if (
             provenance is None
@@ -1120,9 +1141,12 @@ def resume_target(client, runtime, app_id):
             if provenance["permissionMode"] != mode or provenance["skipPermissions"] is not False:
                 return replace(current, settings_reason="antigravity_permission_provenance_mismatch")
         effective_options = {"native_model": native_model, "native_step": step}
+    if research_wake:
+        effective_options["native_user_time"] = evidence["native_user_time"]
     return replace(
-        current, model=model, effort=effort, permission_mode=mode, latest_status="failed",
-        scope=MeterScope("antigravity", meter), settings_verified=True,
+        current, model=model, effort=effort, permission_mode=mode,
+        latest_status="completed" if research_wake else "failed",
+        scope=None if research_wake else MeterScope("antigravity", meter), settings_verified=True,
         effective_options=effective_options,
     )
 
@@ -1212,12 +1236,12 @@ def confirm_resume(client, runtime, original, sent_after, message):
                 ):
                     return "antigravity_native_permission_changed"
                 return started_at
-            if original.permission_mode == "bypassPermissions":
+            if original.latest_status == "completed" or original.permission_mode == "bypassPermissions":
                 return None
             if has_provenance_field and (not candidates or max(candidates) < successor_step):
                 return None
             return started_at
-        if original.permission_mode == "bypassPermissions":
+        if original.latest_status == "completed" or original.permission_mode == "bypassPermissions":
             return None
         return started_at
     except (CloudCLIError, AttributeError, KeyError, TypeError, ValueError, OverflowError):
@@ -1225,7 +1249,7 @@ def confirm_resume(client, runtime, original, sent_after, message):
     return None
 
 
-def send_resume(client, runtime, public, installation, original, message, timeout):
+def send_resume(client, runtime, public, installation, original, message, timeout, *, verify_wake=None):
     """Send on the fork's explicitly supported strict path after the local claim."""
     request = re.search(r"\[CloudCLIAutoResume:([0-9a-f]{32})\]$", message)
     facts = runtime.inspect(public)
@@ -1245,7 +1269,12 @@ def send_resume(client, runtime, public, installation, original, message, timeou
     except (CloudCLIError, OSError, TimeoutError, WebSocketException, ValueError):
         return ResumeReceipt("not_sent", "antigravity_transport_unavailable")
     try:
-        if resume_target(client, runtime, original.app_id) != original:
+        if verify_wake is not None:
+            # The wake callback checks the normal terminal and persists intent
+            # on this open socket. Quota dispatch retains its own failed target.
+            if not verify_wake(original):
+                return ResumeReceipt("not_sent", "antigravity_wake_changed")
+        elif resume_target(client, runtime, original.app_id) != original:
             return ResumeReceipt("not_sent", "antigravity_original_turn_changed")
         options = original.effective_options
         request_id = request[1]
