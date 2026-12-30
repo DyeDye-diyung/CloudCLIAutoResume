@@ -57,13 +57,13 @@ def fork_codex_binding_path(config) -> Path:
     return base.with_name("fork-codex-binding.json")
 
 
-def build_official_codex_binding(config, *, instance_only: bool = True) -> CodexBinding:
+def build_official_codex_binding(config, *, instance_only: bool = True, research_wake=False) -> CodexBinding:
     return CodexBinding(
         Path(config.codex_binding_file).expanduser(),
         Path(config.codex_auth_file).expanduser(),
         config.codex_executable,
         cloudcli_url=config.cloudcli_url,
-        instance_only=instance_only,
+        instance_only=instance_only, research_wake=research_wake,
     )
 
 
@@ -199,7 +199,8 @@ def capture_peer_codex_baseline(get_peer_client, session) -> dict | None:
             "reason": "peer_client_unavailable",
         }
     try:
-        peer = peer_client.find_session_by_provider_id("codex", session.provider_id, session.project_path)
+        options = {"canonical_only": True} if session.latest_status == "started" else {}
+        peer = peer_client.find_session_by_provider_id("codex", session.provider_id, session.project_path, **options)
     except (CloudCLIError, ConfigError, OSError):
         return {
             "state": PEER_STATE_UNVERIFIED,
@@ -243,6 +244,7 @@ def reconcile_peer_codex_session_with_baseline(
     peer_has_history: bool = False,
     created_on_peer: bool = False,
     origin_verified_self: bool = False,
+    canonical_only: bool = False,
 ) -> tuple[str, dict | None]:
     if original.provider != "codex":
         return "match", baseline
@@ -270,6 +272,7 @@ def reconcile_peer_codex_session_with_baseline(
     try:
         peer = peer_client.find_session_by_provider_id(
             "codex", original.provider_id, original.project_path, known_app_id=expected_peer_app_id,
+            **({"canonical_only": True} if canonical_only else {}),
         )
     except (CloudCLIError, ConfigError, OSError):
         return "peer_session_state_unverified", None

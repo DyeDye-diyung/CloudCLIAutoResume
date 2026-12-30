@@ -30,6 +30,9 @@ _PROVIDERS = frozenset({"claude", "codex", "cursor", "opencode"})
 _FORK_OBSERVED_PROVIDERS = frozenset({"antigravity", "codex"})
 _RESUME_SERVER_VERSION = "1.37.11"
 _RESUME_SERVER_VERSIONS = frozenset({"1.37.11", "1.37.13"})
+# The normal-turn path also supports the 1.37.15 registry, catalog and SDK
+# selection contract. Keep quota-interruption version eligibility unchanged.
+_WAKE_SERVER_VERSIONS = _RESUME_SERVER_VERSIONS | {"1.37.15"}
 _MIN_FORK_CODEX_VERSION = (2, 32, 0)
 _MAX_FORK_MAJOR_VERSION = 3
 _RESUME_PERMISSIONS = {
@@ -206,6 +209,7 @@ class CloudCLIClient:
         on_renewal=None,
         *,
         antigravity_fork: bool = False,
+        research_wake: bool = False,
         exclude_session=None,
     ):
         try:
@@ -236,6 +240,7 @@ class CloudCLIClient:
         self._agent_headers = {"X-API-Key": agent_key} if agent_key else {}
         self._timeout = timeout
         self._antigravity_fork = antigravity_fork
+        self._server_versions = _WAKE_SERVER_VERSIONS if research_wake else _RESUME_SERVER_VERSIONS
         self._exclude_session = exclude_session
         self._observed_providers = _FORK_OBSERVED_PROVIDERS if antigravity_fork else _PROVIDERS
         self._discovery_interval = discovery_interval
@@ -453,6 +458,7 @@ class CloudCLIClient:
         project_path: str | None = None,
         *,
         known_app_id: str | None = None,
+        canonical_only: bool = False,
     ) -> Session | None:
         """Locate the peer session row for a shared native thread ID without mutating state."""
         if not provider or not provider_id:
@@ -481,9 +487,16 @@ class CloudCLIClient:
                 raise
             canonical_app_id = _text(detail.get("sessionId"))
             tried.add(canonical_app_id)
-            return _probe_exact(canonical_app_id)
+            match = _probe_exact(canonical_app_id)
+            if canonical_only and (not match or match.project_path != project_path):
+                raise CloudCLIError("Canonical peer session mismatch")
+            return match
 
         tried: set[str] = set()
+        if canonical_only:
+            # Both supported servers resolve GET details by app ID or native ID.
+            # Never run paginated discovery inside a wake dispatch transaction.
+            return _probe_by_native_id()
         known_missed = False
         for first_id in (known_app_id, self._provider_id_index.get((provider, provider_id))):
             if isinstance(first_id, str) and first_id and first_id not in tried:
@@ -554,6 +567,25 @@ class CloudCLIClient:
                     return matched
         return None
 
+    def idle_without_approvals(self, app_id: str) -> bool:
+        """Read a fresh subscription ack without replaying conversation history."""
+        with self._open_socket() as ws:
+            ws.send(json.dumps({"type": "chat.subscribe", "sessions": [
+                {"sessionId": app_id, "lastSeq": _MAX_SEQ},
+            ]}))
+            deadline = time.monotonic() + self._timeout
+            for _ in range(_WS_FRAME_LIMIT):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                frame = _object(json.loads(ws.recv(timeout=remaining)))
+                if frame.get("sessionId") == app_id and frame.get("kind") == "chat_subscribed":
+                    return (frame.get("isProcessing") is False and frame.get("pendingPermissions") == []
+                            and (not self._antigravity_fork or (
+                                frame.get("backgroundTasks") == []
+                                and frame.get("backgroundWorkPending") is False)))
+        return False
+
     def send_resume(self, session: Session, content: str, *, verify_turn=None) -> ResumeReceipt:
         """Send once on a dedicated socket after rechecking the exact session.
 
@@ -604,13 +636,31 @@ class CloudCLIClient:
             if not valid_profile:
                 return ResumeReceipt("not_sent", "cloudcli_resume_permission_unverified")
 
+        issue = self.resume_catalog_issue(session)
+        if issue:
+            return issue
+        try:
+            ws = self._open_socket()
+        except (CloudCLIError, OSError, TimeoutError, WebSocketException, ValueError):
+            return ResumeReceipt("not_sent", "cloudcli_resume_preflight_unavailable")
+
+        try:
+            return self._send_resume(ws, session, content, verify_turn)
+        finally:
+            try:
+                ws.close()
+            except (OSError, WebSocketException):
+                pass
+
+    def resume_catalog_issue(self, session: Session) -> ResumeReceipt | None:
+        """Use the same server, model and effort checks for previews and native sends."""
         try:
             health = _object(self._get("/health"))
             version = health.get("version")
             version_ok = (
                 health.get("status") == "ok" and _fork_codex_version_supported(version)
                 if self._antigravity_fork
-                else version in _RESUME_SERVER_VERSIONS
+                else version in self._server_versions
             )
             if not version_ok:
                 return ResumeReceipt("not_sent", "cloudcli_resume_version_unverified")
@@ -628,17 +678,9 @@ class CloudCLIClient:
                 or not any(_object(option).get("value") == session.effort for option in efforts)
             ):
                 return ResumeReceipt("not_sent", "cloudcli_resume_effort_unverified")
-            ws = self._open_socket()
+            return None
         except (CloudCLIError, OSError, TimeoutError, WebSocketException, ValueError):
             return ResumeReceipt("not_sent", "cloudcli_resume_preflight_unavailable")
-
-        try:
-            return self._send_resume(ws, session, content, verify_turn)
-        finally:
-            try:
-                ws.close()
-            except (OSError, WebSocketException):
-                pass
 
     def _send_resume(self, ws: ClientConnection, session: Session, content: str, verify_turn) -> ResumeReceipt:
         try:

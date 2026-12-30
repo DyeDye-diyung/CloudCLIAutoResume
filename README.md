@@ -70,6 +70,29 @@ python -m cloudcli_autoresume check --auto-ready
 
 `auto` 和 `resume` 可通过 `wechat_enabled` 复用现有 Go-WXPush Hook。单条验证命令为 `python -m cloudcli_autoresume notify-test`。常规查询和普通会话结束无通知。
 
+## AutoResearch Colab 任务完成后的原会话接续
+
+默认关闭，尚未实测真实原生唤醒或启用生产。科研侧版本为 `colab-wake.v1`。只有主对话在新建后台任务的同一轮完成显式登记才会产生请求。按原根、课题和任务类型选择一个登记命令，保留返回的请求号。
+
+```bash
+ctl=/home/research/workspace/projects/AutoResearch/bin/researchctl
+root=/home/research/workspace/projects/AutoResearch/.autoresearch
+"$ctl" --root "$root" external-colab-wake-register PROJECT --task-id TASK
+"$ctl" --root "$root" external-colab-wake-register PROJECT --group-id GROUP
+"$ctl" --root "$root" external-colab-wake-status PROJECT --request-id REQUEST_ID
+```
+
+主侧车的 `wake_entries` 为空数组时关闭。已验收且获准后，可按入口填入 `production_codex` 或 `fork_codex`。双端核验要求 `antigravity_enabled=true`、两端已有登录、原入口实例计量绑定有效及完整可用额度窗口。官方 1.37.15 仅在科研唤醒客户端及其只读绑定校验中增加兼容。旧绑定如有账号或安装代际变化仍需先处理，不能用该开关换绑。`wake_roots` 仅填可信的绝对运行根，默认如上。主循环约每 45 秒在同一进程中读取各根的 `external-colab-wake-pending`，只读调用最长 5 秒。仅有新登记才需要对应的前台运行证据。请在发起轮次前启动观察。只开 fork 子命令不执行科研派发。
+
+- `observe` 与 `dry-run` 只记录预览。`resume` 只允许 `resume_session_ids` 内的隔离会话，需先在同一临时状态目录观察原始轮次。`auto` 才用于正式派发。隔离验收应关闭测试配置的微信，禁止使用生产科研会话。
+- `fork_antigravity` 仅能诊断。当前科研侧只接受 Codex 原生线程与轮次，Antigravity 无可靠发起用户步，返回 `UNBOUND` 时请手动继续。不得用最近的 agy 步号、额度中断人工标记或镜像代替。
+- Codex 要求前台运行、网页项目与会话、原生轮次、设置一致，原轮正常结束，且 AutoResearch 确认整个目标仍为 `REGISTERED`、`COMPLETE` 和 `ready=true`。缺失运行、镜像、权限或计量证据时暂停。两端人工接管或设置变化会终止原等待。原生发送前复查和服务器接纳之间仍存在竞争窗口。
+- 主入口 `status --json` 的 `wake_poll` 显示读取状态和预览，`wakes` 按请求号显示 `waiting / ready / intent / confirmed / cancelled / unknown`。发送前持久化意图，断线或重启后只按固定消息和紧邻后继轮次对账。`confirmed` 表示新一轮已开始。若结果未知，先核对原会话与科研记录，禁止重复提交训练。科研唤醒本身无额外微信。
+- `cancel wake-…` 只取消侧车已发现且尚未派发的等待。也可用 `"$ctl" --root "$root" external-colab-wake-cancel PROJECT --request-id REQUEST_ID` 撤销科研登记。两种操作均不停止训练。科研侧不记录侧车派发结果。
+- **单独回退**。将私有配置中的 `wake_entries` 改回 `[]`，在获准的维护窗口按原模式重启现有 `cloudcli-autoresume` 单实例。保留状态文件、额度恢复和通知配置。关闭后仍需手动核对在途请求。
+
+使用 `.venv/bin/python -B -m unittest discover -s tests -p test_autoresearch_wake.py -v` 复现隔离测试。相邻 AutoResearch 可用时会用其测试夹具、临时根和真实只读 CLI，模拟训练与原生回执，不占用 CU。两端 Codex 网关模拟不能代替所在版本、账号和隔离 TEST 会话的实机验收。
+
 ## PM2 管理
 
 在 `research` 的 SSH 会话内，完成实例绑定和上述检查后，可启动单实例侧车。

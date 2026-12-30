@@ -617,6 +617,10 @@ class CodexAdapter:
         if temporary and now < interruption.retry_at:
             return Decision("wait", "rate_limit_retry_pending", interruption.retry_at)
 
+        return self.quota_readiness(snapshot, session, now, retry_at=interruption.retry_at if temporary else None)
+
+    def quota_readiness(self, snapshot, session, now, *, retry_at=None) -> Decision:
+        """Evaluate the shared meter independently of any interruption."""
         if (session.scope is None or not session.scope.account_ref or session.scope.meter != "chatgpt"
                 or session.provider != "codex" or session.scope.provider != "codex"
                 or snapshot.provider != "codex" or snapshot.scope != session.scope):
@@ -627,7 +631,7 @@ class CodexAdapter:
             return Decision("unknown", "quota_snapshot_unavailable")
         if not -1 <= now - snapshot.observed_at <= self.freshness:
             return Decision("unknown", "quota_snapshot_stale")
-        if temporary and snapshot.observed_at < interruption.retry_at:
+        if retry_at is not None and snapshot.observed_at < retry_at:
             return Decision("unknown", "quota_snapshot_precedes_retry")
 
         # A distinct server-reported meter has no verified relationship to this

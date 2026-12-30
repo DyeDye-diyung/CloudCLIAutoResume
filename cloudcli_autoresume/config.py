@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 import json
 import math
 import os
+import re
 import stat
 
 
@@ -37,6 +38,10 @@ class Config:
     codex_auth_file: str = "~/.codex/auth.json"
     codex_binding_file: str = "~/.config/cloudcli-autoresume/codex-binding.json"
     resume_session_ids: list[str] = field(default_factory=list)
+    wake_entries: list[str] = field(default_factory=list)
+    wake_roots: list[str] = field(default_factory=lambda: [
+        "/home/research/workspace/projects/AutoResearch/.autoresearch",
+    ])
     resume_prompt: str = DEFAULT_RESUME_PROMPT
     launch_interval: float = 30
     confirmation_timeout: float = 120
@@ -100,6 +105,16 @@ def load(path: Path, *, required: bool = False) -> Config:
             for item in config.resume_session_ids
     )):
         raise ConfigError("config_invalid_resume_session_ids")
+    if not isinstance(config.wake_entries, list) or any(
+        item not in ("production_codex", "fork_codex", "fork_antigravity")
+        for item in config.wake_entries
+    ):
+        raise ConfigError("config_invalid_wake_entries")
+    if not isinstance(config.wake_roots, list) or not config.wake_roots or any(
+        not isinstance(root, str) or not re.fullmatch(r"/[a-zA-Z0-9_./-]+", root)
+        or str(Path(root).resolve()) != root for root in config.wake_roots
+    ):
+        raise ConfigError("config_invalid_wake_roots")
     if len(config.resume_prompt) > 8000:
         raise ConfigError("config_invalid_resume_prompt")
     if config.retry_max < config.retry_base:

@@ -51,6 +51,32 @@ def cancel_task(store: StateStore, task_id: str, now: float) -> bool:
         return True
 
 
+def _record_wake_run(state, event, peer):
+    """Retain only the most recent observed foreground run per web session."""
+    session = event.session
+    if session.provider != "codex" or not event.started_at or not event.run_id:
+        return
+    runs = state.setdefault("wake_runs", {})
+    key = session.app_id
+    row = runs.get(key)
+    if row and row["started"] > event.started_at:
+        return
+    if not row or row["run_id"] != event.run_id:
+        if len(runs) >= 256 and key not in runs:
+            del runs[min(runs, key=lambda k: runs[k]["started"])]
+        row = runs[key] = dict(run_id=event.run_id, started=event.started_at,
+                               valid=event.kind == "started", kind="started", peer=peer)
+    for name in ("project_id", "project_path", "provider_id", "model", "effort", "permission_mode"):
+        value = getattr(session, name)
+        if row.get(name) is not None and row[name] != value:
+            row["valid"] = False
+        row[name] = value
+    if not event.coverage_complete or session.archived is not False or session.background_active:
+        row["valid"] = False
+    if not event.coverage_complete or event.kind in ("failed", "cancelled", "completed"):
+        row.update(kind=event.kind, ended=event.observed_at)
+
+
 class Scheduler:
     def __init__(
         self,
@@ -195,9 +221,13 @@ class Scheduler:
         # Capture peer baselines BEFORE acquiring any file locks so cross-entry HTTP I/O
         # never blocks state.lock or codex_dispatch.lock.
         peer_baselines: dict[tuple[str, str], dict | None] = {}
+        wake_peers = {}
         if self._peer_coordination_enabled:
             for event in batch.events:
                 sess = event.session
+                if (self.config.wake_entries and event.kind == "started" and event.coverage_complete
+                        and sess.provider == "codex" and sess.provider_id and self.peer_baseline_capture):
+                    wake_peers[sess.app_id] = self.peer_baseline_capture(replace(sess, latest_status="started"))
                 if (
                     sess.provider == "codex"
                     and event.kind in {"failed", "observed"}
@@ -235,6 +265,8 @@ class Scheduler:
             peer_state = self.peer_store.read() if has_codex_events else None
             with self.store.edit() as state:
                 for event in batch.events:
+                    if self.config.wake_entries:
+                        _record_wake_run(state, event, wake_peers.get(event.session.app_id))
                     self._record_event(
                         state, event, peer_state=peer_state, peer_baselines=peer_baselines,
                     )
@@ -854,6 +886,7 @@ class Scheduler:
             key = scope_key(original.provider, original.scope)
             if needs_cross_lock:
                 peer_state = self.peer_store.read()
+                peer_wake = peer_state.get("wake_last_dispatch")
                 for peer_task in peer_state["tasks"].values():
                     if not self._same_native_codex_thread(peer_task, original):
                         continue
@@ -883,6 +916,12 @@ class Scheduler:
             with self.store.edit() as state:
                 saved = state["tasks"].get(task["task_id"])
                 quota = state["snapshots"].get(key)
+                if needs_cross_lock and quota:
+                    for recent in (state.get("wake_last_dispatch"), peer_wake):
+                        if (recent and recent["scope"] == task["session"]["scope"]
+                                and (recent["at"] > now - self.config.launch_interval
+                                     or recent["at"] >= quota["observed_at"])):
+                            return None
                 if (saved != task or now >= task["next_check_at"] or not quota
                         or quota.get("recheck_after_dispatch")
                         or saved.get("dispatch") is not None

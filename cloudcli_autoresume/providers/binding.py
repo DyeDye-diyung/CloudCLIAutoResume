@@ -277,8 +277,10 @@ def _safe_config(root: Path, project: Path | None) -> dict:
 _RESOLVER = Path("dist-server/server/modules/providers/list/codex/codex-cli.js")
 
 
-def _instance_environment(env: dict[str, str]) -> Path:
-    from ..cloudcli import _RESUME_SERVER_VERSIONS
+def _instance_environment(env: dict[str, str], *, research_wake=False) -> Path:
+    from ..cloudcli import _RESUME_SERVER_VERSIONS, _WAKE_SERVER_VERSIONS
+
+    versions = _WAKE_SERVER_VERSIONS if research_wake else _RESUME_SERVER_VERSIONS
 
     entry = shutil.which("cloudcli", path=env.get("PATH", ""))
     if not entry:
@@ -289,17 +291,17 @@ def _instance_environment(env: dict[str, str]) -> Path:
     package = launcher.parents[4]
     with (package / "package.json").open(encoding="utf-8") as stream:
         manifest = json.load(stream)
-    if manifest.get("name") != "@cloudcli-ai/cloudcli" or manifest.get("version") not in _RESUME_SERVER_VERSIONS:
+    if manifest.get("name") != "@cloudcli-ai/cloudcli" or manifest.get("version") not in versions:
         raise _Unverified("cloudcli_instance_version_unverified")
     if os.path.lexists(package / ".env"):
         raise _Unverified("cloudcli_environment_layer_unverified")
     return package
 
 
-def _instance_facts(env: dict[str, str]) -> list:
+def _instance_facts(env: dict[str, str], *, research_wake=False) -> list:
     from .codex import _ProbeFailure, _probe_binary
 
-    package = _instance_environment(env)
+    package = _instance_environment(env, research_wake=research_wake)
     bundled = package / "node_modules/@openai/codex/bin/codex.js"
     search = os.pathsep.join(item for item in env.get("PATH", "").split(os.pathsep)
                              if item and Path(item).parts[-2:] != ("node_modules", ".bin"))
@@ -406,13 +408,14 @@ def _quota_matches(response: dict, identity: tuple[str, str, str], bucket: str) 
 class CodexBinding:
     def __init__(
         self, path: Path, auth_file: Path, executable: str,
-        cloudcli_url: str = "http://127.0.0.1:3001", *, instance_only: bool = False,
+        cloudcli_url: str = "http://127.0.0.1:3001", *, instance_only: bool = False, research_wake=False,
     ):
         self.path = Path(path).expanduser()
         self.auth_file = Path(auth_file).expanduser()
         self.executable = executable
         self.cloudcli_url = cloudcli_url
         self.instance_only = instance_only
+        self.research_wake = research_wake
 
     def _bound_service(self, metadata: dict, version: int) -> tuple[dict, list]:
         original = metadata["service"]
@@ -503,7 +506,9 @@ class CodexBinding:
         identity, scope, service, _ = self._bound_context(metadata)
         if expected_service is not None and service != expected_service:
             raise _Unverified("binding_service_changed")
-        if metadata["version"] == 2 and _instance_facts(service[0]) != metadata["instance_files"]:
+        if metadata["version"] == 2 and _instance_facts(
+            service[0], research_wake=self.research_wake,
+        ) != metadata["instance_files"]:
             raise _Unverified("cloudcli_runtime_files_changed")
         if self._probe_version() != (metadata["binary"], metadata["binary_version"]):
             raise _Unverified("binding_executable_changed")

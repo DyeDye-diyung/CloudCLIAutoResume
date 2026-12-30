@@ -5,6 +5,8 @@
   "cloudcli_timeout": 5,
   "antigravity_enabled": false,
   "antigravity_interruption_policy": "operator_attested",
+  "wake_entries": [],
+  "wake_roots": ["/home/research/workspace/projects/AutoResearch/.autoresearch"],
   "poll_interval": 5,
   "discovery_interval": 45,
   "codex_executable": "codex",

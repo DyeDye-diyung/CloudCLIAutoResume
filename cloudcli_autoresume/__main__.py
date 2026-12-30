@@ -29,6 +29,7 @@ from .antigravity import (
     reconcile_peer_codex_session_with_baseline,
 )
 from .auth import ANTIGRAVITY_TOKEN_FILE, interactive_login, save_token, user_credential
+from .autoresearch_wake import WakePoll, cancel_wake
 from .cloudcli import CloudCLIClient, CloudCLIError, _RESUME_SERVER_VERSIONS
 from .config import CONFIG_PATH, ConfigError, credential, load
 from .notify import (
@@ -164,6 +165,8 @@ def _print_scenarios_text(scenarios: dict) -> None:
 
 def _status(store, config, machine):
     state = store.read()
+    state.pop("wake_runs", None)
+    state["wake_entries"] = config.wake_entries
     scenarios = build_three_scenarios_summary(config, store, fork_store(store))
     providers = {
         "codex", "claude", "opencode", "cursor", "antigravity", "gemini",
@@ -228,6 +231,13 @@ def _status(store, config, machine):
     print(f"项目 {discovery.get('projects', 0)}  会话 {discovery.get('sessions', 0)}  "
           f"运行 {discovery.get('running', 0)}")
     _print_scenarios_text(scenarios)
+    if config.wake_entries or state.get("wakes"):
+        poll = state.get("wake_poll", {})
+        print("科研唤醒", ",".join(config.wake_entries) or "关闭", poll.get("roots", {}))
+        print("  fork_antigravity  手动继续（v1 无可核验登记来源）")
+        for label, jobs in (("科研", state.get("wakes", {})), ("预览", poll.get("preview", {}))):
+            for rid, job in jobs.items():
+                print(label, rid, job.get("entry") or "-", job["status"], job["reason"])
     for item in capabilities:
         row = summary[item["provider"]]
         binding_display = row["binding_category"] if item["provider"] == "codex" else row["binding"]
@@ -360,7 +370,8 @@ def _observe(config, store, once, mode, *, service_log=False):
     next_binding_check = 0.0
     binding_status = "unchecked"
     log_handler = None
-    fork_thread = None
+    fork_thread = wake_thread = None
+    next_wake = 0.0
     try:
         with store.daemon_lock():
             if service_log:
@@ -457,6 +468,15 @@ def _observe(config, store, once, mode, *, service_log=False):
                 deliver_due(store, send_notice if live_notice else log_notice, time.time(),
                             config.notification_attempts, config.notification_retry,
                             config.timezone, live=live_notice)
+                if (config.wake_entries and time.monotonic() >= next_wake
+                        and (wake_thread is None or not wake_thread.is_alive())):
+                    poll = WakePoll(config, store, mode, stop)
+                    if once:
+                        poll.run()
+                    else:
+                        wake_thread = Thread(target=poll.run, name="colab-wake-poll", daemon=True)
+                        wake_thread.start()
+                    next_wake = time.monotonic() + 45
                 if once:
                     break
                 next_check = scheduler.next_quota_check("codex")
@@ -473,6 +493,8 @@ def _observe(config, store, once, mode, *, service_log=False):
         raise
     finally:
         stop.set()
+        if wake_thread is not None:
+            wake_thread.join(timeout=1)
         if fork_thread is not None:
             fork_thread.join(timeout=1)
         codex.watch_quota(False)
@@ -632,6 +654,7 @@ def main(argv=None):
                 state = store.read()
                 # Internal installation metadata is only used for generation comparison.
                 state.pop("fork_runtime", None)
+                state.pop("wake_runs", None)
                 state.pop("fork_last_change", None)
                 discovery = state["discovery"]
                 discovery.pop("account_scope", None)
@@ -753,7 +776,11 @@ def main(argv=None):
             else:
                 _status(store, config, args.json)
         elif args.command == "cancel":
-            if not cancel_task(store, args.task_id, time.time()):
+            if args.task_id.startswith("wake-"):
+                cancelled = cancel_wake(StateStore(Path(config.state_dir).expanduser()), args.task_id)
+            else:
+                cancelled = cancel_task(store, args.task_id, time.time())
+            if not cancelled:
                 print("找不到可取消的本地任务。", file=sys.stderr)
                 return 1
             print("已取消本地等待任务。")
