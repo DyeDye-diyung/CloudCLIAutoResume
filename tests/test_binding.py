@@ -596,9 +596,21 @@ class CodexBindingTest(unittest.TestCase):
                 self.binding.instance_scope(),
             )
 
-            # Fork upgrade (v2.36.0 -> v2.37.0) triggers runtime re-verification and renews cleanly.
+            # Fork upgrade (v2.36.0 -> v2.37.0 -> v2.42.0 @azrael/cloudcli) triggers re-verification and renews cleanly.
             (app_dir / "package.json").write_text(json.dumps({"name": "cloudcli", "version": "2.37.0"}))
             self.assertEqual(fork_binding.instance_status(), "fork_codex_runtime_files_changed")
+            self.assertEqual(fork_binding.check_instance(refresh_timeout=8, persist=True)[0], "verified")
+
+            (app_dir / "package.json").write_text(json.dumps({"name": "@azrael/cloudcli", "version": "2.42.0"}))
+            self.assertEqual(fork_binding.instance_status(), "fork_codex_runtime_files_changed")
+            self.assertEqual(fork_binding.check_instance(refresh_timeout=8, persist=True)[0], "verified")
+
+            (app_dir / "package.json").write_text(json.dumps({"name": "other-cli", "version": "2.42.0"}))
+            self.assertEqual(
+                fork_binding.check_instance(refresh_timeout=8, persist=True)[0],
+                "fork_codex_requires_upgraded_fork",
+            )
+            (app_dir / "package.json").write_text(json.dumps({"name": "@azrael/cloudcli", "version": "2.42.0"}))
             self.assertEqual(fork_binding.check_instance(refresh_timeout=8, persist=True)[0], "verified")
 
             # Changing CODEX_CLI_PATH in fork process environment across restart triggers re-verification.

@@ -22,6 +22,7 @@ from ..cloudcli import CloudCLIError, ResumeReceipt, _segment
 
 FORK_URL = "http://127.0.0.1:3102"
 FORK_VERSION = "2.29.1"
+FORK_PACKAGE_NAMES = frozenset({"cloudcli", "@azrael/cloudcli"})
 MIN_UPGRADED_FORK_VERSION = (2, 32, 0)
 MAX_MAJOR_FORK_VERSION = 3
 STRICT_RESUME_CAPABILITY = "antigravityStrictResume"
@@ -150,7 +151,7 @@ class ForkRuntime:
         try:
             manifest = _object_file(app / "package.json")
             version = manifest.get("version")
-            if (manifest.get("name") != "cloudcli" or not isinstance(version, str)
+            if (manifest.get("name") not in FORK_PACKAGE_NAMES or not isinstance(version, str)
                     or not _VERSION.fullmatch(version)):
                 return {"status": "fork_installation_unverified"}
             tracked_modules = _tracked_fork_modules(version)

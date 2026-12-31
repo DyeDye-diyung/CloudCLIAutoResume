@@ -914,6 +914,17 @@ class AntigravityInstanceTest(unittest.TestCase):
             self.assertEqual(future_minor["status"], "fork_process_unavailable")
             self.assertEqual(future_minor["fork_version"], "2.33.0")
 
+            # Upstream v2.42.0+ renamed package.json name to @azrael/cloudcli; accept both
+            # legacy "cloudcli" and scoped "@azrael/cloudcli" while rejecting unrelated names.
+            (app / "package.json").write_text(json.dumps({"name": "@azrael/cloudcli", "version": "2.42.0"}))
+            pub._get.return_value = {**pub._get.return_value, "version": "2.42.0"}
+            scoped_pkg = rt.inspect(pub, startup_wait=0)
+            self.assertEqual(scoped_pkg["status"], "fork_process_unavailable")
+            self.assertEqual(scoped_pkg["fork_version"], "2.42.0")
+
+            (app / "package.json").write_text(json.dumps({"name": "other-cli", "version": "2.42.0"}))
+            self.assertEqual(rt.inspect(pub, startup_wait=0)["status"], "fork_installation_unverified")
+
             # Restore 2.29.1 fixture for remainder of test.
             (app / "package.json").write_text(json.dumps({"name": "cloudcli", "version": "2.29.1"}))
 

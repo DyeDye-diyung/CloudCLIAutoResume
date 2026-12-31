@@ -739,7 +739,7 @@ def _fork_codex_instance_facts(fork_root: Path, binary: Path) -> list:
     with manifest_path.open(encoding="utf-8") as stream:
         manifest = json.load(stream)
     version = manifest.get("version")
-    if manifest.get("name") != "cloudcli" or not _fork_codex_version_supported(version):
+    if manifest.get("name") not in {"cloudcli", "@azrael/cloudcli"} or not _fork_codex_version_supported(version):
         raise _Unverified("fork_codex_requires_upgraded_fork")
     app_server_client = app_dir / (_FORK_CODEX_DIR / "codex-app-server.client.js")
     if not app_server_client.is_file():
