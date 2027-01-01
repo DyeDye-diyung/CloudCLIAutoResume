@@ -1164,6 +1164,21 @@ def supported_model(client, session):
         return False
 
 
+def _matches_wake_input(text, message):
+    # agy can wrap USER_INPUT in a USER_REQUEST block. Never search inside quoted text.
+    if text == message or text == f"<USER_REQUEST>{message}</USER_REQUEST>":
+        return True
+    wrapped = f"<USER_REQUEST>\n{message}\n</USER_REQUEST>"
+    if text == wrapped:
+        return True
+    # The fork's antigravity.test.js also records one trailing metadata block.
+    prefix, suffix = wrapped + "\n<ADDITIONAL_METADATA>\n", "\n</ADDITIONAL_METADATA>"
+    if not text.startswith(prefix) or not text.endswith(suffix):
+        return False
+    metadata = text[len(prefix):-len(suffix)]
+    return bool(metadata) and not re.search(r"</?(?:USER_REQUEST|ADDITIONAL_METADATA)>", metadata)
+
+
 def confirm_resume(client, runtime, original, sent_after, message):
     """Confirm the immediate successor by exact input, native model, and executed permission."""
     try:
@@ -1172,6 +1187,7 @@ def confirm_resume(client, runtime, original, sent_after, message):
                 or current.project_id != original.project_id or current.project_path != original.project_path
                 or inspect_native(runtime.native_root, current)["mapping"] != "matched"):
             return None
+        research_wake = original.latest_status == "completed"  # quota recovery always starts from a failed turn
         original_step = original.effective_options["native_step"]
         expected = original.effective_options["native_model"]
         anchored = False
@@ -1181,7 +1197,11 @@ def confirm_resume(client, runtime, original, sent_after, message):
         for row in _native_entries(runtime.native_root, original.provider_id) or ():
             kind, step = row.get("type"), row.get("step_index")
             if type(step) is not int:
+                if research_wake and anchored and kind == "USER_INPUT":
+                    return None
                 continue
+            if research_wake and anchored and kind == "USER_INPUT" and step <= original_step:
+                return None
             if kind == "USER_INPUT" and step == original_step:
                 anchored = True
             elif kind == "USER_INPUT" and step > original_step:
@@ -1189,7 +1209,12 @@ def confirm_resume(client, runtime, original, sent_after, message):
                     return None
                 if started_at is None:
                     text = row.get("content")
-                    if not isinstance(text, str) or message not in text:
+                    if not isinstance(text, str):
+                        return None
+                    if research_wake:
+                        if not _matches_wake_input(text, message):
+                            return None
+                    elif message not in text:
                         return None
                     started_at = _timestamp(row["created_at"])
                     if started_at < sent_after - 1:
@@ -1230,6 +1255,8 @@ def confirm_resume(client, runtime, original, sent_after, message):
                     candidates[item["nativeStep"]] = item
             if successor_step in candidates:
                 step_prov = candidates[successor_step]
+                if research_wake and step_prov["nativeModel"] not in (None, expected):
+                    return "antigravity_native_model_changed"
                 expected_skip = original.permission_mode == "bypassPermissions"
                 if (
                     (original.permission_mode is not None and step_prov["permissionMode"] != original.permission_mode)

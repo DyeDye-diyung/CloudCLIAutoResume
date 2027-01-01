@@ -388,6 +388,24 @@ class CodexRollout:
             return None
         return None
 
+    def match_wake_with_issue(
+        self, session: Session, previous_turn_id: str, sent_after: float, message: str,
+    ) -> tuple[TurnEvidence | None, str | None]:
+        """A later input cannot displace the immediate successor of a saved wake."""
+        if not message or not previous_turn_id:
+            return None, None
+        turns, meta = self._read_with_meta(session, message, min_turns=2, anchor=previous_turn_id)
+        for index, (previous, _) in enumerate(turns):
+            if previous.turn_id != previous_turn_id:
+                continue
+            if index + 1 < len(turns):
+                turn, matches = turns[index + 1]
+                if (matches and previous.status == "completed" and previous.finished_at is not None
+                        and previous.started_at <= previous.finished_at <= sent_after <= turn.started_at):
+                    return turn, None
+            return None, None
+        return None, "resume_rollout_exceeds_scan_limit" if meta.get("at_ceiling") else None
+
     def match_resume(
         self, session: Session, previous_turn_id: str, sent_after: float, message: str,
     ) -> TurnEvidence | None:
@@ -469,6 +487,7 @@ class CodexRollout:
         *,
         min_turns: int = 1,
         cover_since: float | None = None,
+        anchor: str | None = None,
     ) -> tuple[list[tuple[TurnEvidence, bool]], dict]:
         try:
             with self._open(session) as stream:
@@ -498,7 +517,9 @@ class CodexRollout:
                         return [], meta
                     need_more = False
                     if truncated and not meta["rolled_back"]:
-                        if len(turns) < min_turns:
+                        if anchor is not None:
+                            need_more = not any(turn.turn_id == anchor for turn, _ in turns)
+                        elif len(turns) < min_turns:
                             need_more = True
                         elif cover_since is not None:
                             first_ts = meta["first_ts"]

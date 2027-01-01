@@ -38,6 +38,7 @@ class Config:
     codex_auth_file: str = "~/.codex/auth.json"
     codex_binding_file: str = "~/.config/cloudcli-autoresume/codex-binding.json"
     resume_session_ids: list[str] = field(default_factory=list)
+    wake_diagnosis_enabled: bool = False
     wake_entries: list[str] = field(default_factory=list)
     wake_roots: list[str] = field(default_factory=lambda: [
         "/home/research/workspace/projects/AutoResearch/.autoresearch",

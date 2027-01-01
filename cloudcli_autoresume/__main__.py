@@ -29,9 +29,9 @@ from .antigravity import (
     reconcile_peer_codex_session_with_baseline,
 )
 from .auth import ANTIGRAVITY_TOKEN_FILE, interactive_login, save_token, user_credential
-from .autoresearch_wake import WakePoll, cancel_wake
+from .autoresearch_wake import DEV_CONTROL, WakePoll, cancel_wake
 from .cloudcli import CloudCLIClient, CloudCLIError, _RESUME_SERVER_VERSIONS
-from .config import CONFIG_PATH, ConfigError, credential, load
+from .config import CONFIG_PATH, Config, ConfigError, credential, load
 from .notify import (
     NoticeDeliveryUnknown,
     deliver_due,
@@ -60,6 +60,7 @@ def _parser():
     login = commands.add_parser("login", help="交互登录本机 CloudCLI，将 JWT 保存在私有文件")
     run = commands.add_parser("run", help="观察会话和额度")
     run.add_argument("--mode", choices=("observe", "dry-run", "auto", "resume"))
+    run.add_argument("--dev-wake", action="store_true", help="隔离验收使用相邻 AutoResearch-dev，关闭额度派发")
     run.add_argument("--once", action="store_true", help="只运行一次观察循环")
     run.add_argument("--service-log", action="store_true", help="在私有状态目录保留滚动服务日志")
     status = commands.add_parser("status", help="读取本地状态")
@@ -273,7 +274,7 @@ def _label(value):
     return "".join(char for char in value if char.isprintable())[:120]
 
 
-def _observe(config, store, once, mode, *, service_log=False):
+def _observe(config, store, once, mode, *, service_log=False, dev_wake=False):
     allowed = frozenset(config.resume_session_ids)
     if mode == "resume" and not allowed:
         raise ConfigError("resume_requires_explicit_session_ids")
@@ -413,9 +414,10 @@ def _observe(config, store, once, mode, *, service_log=False):
                     elif mode == "auto" and binding_status != "verified" and previous != binding_status:
                         LOG.info("Codex 实例绑定待复核 [%s]", binding_status)
                     next_binding_check = time.monotonic() + min(config.idle_quota_interval, 60)
-                if fork_thread is None and config.antigravity_enabled and not once and mode != "resume":
+                if fork_thread is None and config.antigravity_enabled and not once and (mode != "resume" or dev_wake):
+                    # Isolated wake dispatch still needs continuous 3102 foreground evidence.
                     fork_thread = Thread(target=fork_worker, name="antigravity-observer", daemon=True,
-                                         args=(config, fork_store(store), False, mode, stop))
+                                         args=(config, fork_store(store), False, "observe" if dev_wake else mode, stop))
                     fork_thread.start()
                 observed = False
                 try:
@@ -445,7 +447,7 @@ def _observe(config, store, once, mode, *, service_log=False):
                 scheduler.tick(stop.is_set, quota_changed="codex" if quota_changed else None)
                 dispatched = None
                 live_resume = mode == "resume" or (mode == "auto" and binding_status == "verified")
-                if live_resume and observed and not stop.is_set():
+                if live_resume and not dev_wake and observed and not stop.is_set():
                     dispatched = scheduler.dispatch_next(
                         eligible,
                         lambda session, content: client.send_resume(
@@ -469,7 +471,7 @@ def _observe(config, store, once, mode, *, service_log=False):
                             config.timezone, live=live_notice)
                 if (config.wake_entries and time.monotonic() >= next_wake
                         and (wake_thread is None or not wake_thread.is_alive())):
-                    poll = WakePoll(config, store, mode, stop)
+                    poll = WakePoll(config, store, mode, stop, dev_wake=dev_wake)
                     if once:
                         poll.run()
                     else:
@@ -788,6 +790,18 @@ def main(argv=None):
             mode = args.mode or managed_mode or config.mode
             if mode not in {"observe", "dry-run", "auto", "resume"}:
                 raise ConfigError("config_invalid_mode")
+            if args.dev_wake:
+                defaults = Config()
+                if (mode not in ("observe", "dry-run", "resume") or fork or args.service_log
+                        or not args.config or config.wechat_enabled or not config.wake_entries
+                        or not config.antigravity_enabled or not config.resume_session_ids
+                        or store.directory.resolve() == Path(defaults.state_dir).expanduser().resolve()
+                        or set(config.wake_roots).intersection(defaults.wake_roots)):
+                    raise ConfigError("dev_wake_requires_isolated_config_and_test_sessions")
+                if (not DEV_CONTROL.is_file() or DEV_CONTROL.resolve() != DEV_CONTROL
+                        or not os.access(DEV_CONTROL, os.X_OK)):
+                    raise ConfigError(f"dev_wake_cli_unavailable: {DEV_CONTROL}")
+                LOG.info("隔离科研接续 CLI [%s]", DEV_CONTROL)
             if fork:
                 stop = Event()
                 handlers = {sig: signal.signal(sig, lambda *_: stop.set()) for sig in (signal.SIGINT, signal.SIGTERM)}
@@ -797,7 +811,7 @@ def main(argv=None):
                     for sig, handler in handlers.items():
                         signal.signal(sig, handler)
             else:
-                _observe(config, store, args.once, mode, service_log=args.service_log)
+                _observe(config, store, args.once, mode, service_log=args.service_log, dev_wake=args.dev_wake)
     except (CloudCLIError, ConfigError, NoticeDeliveryUnknown, StateError) as error:
         LOG.error("操作暂停 [%s]", error)
         return 2

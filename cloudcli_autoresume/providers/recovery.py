@@ -238,7 +238,9 @@ class CodexRecovery:
         for name in ("app_id", "provider_id", "provider", "project_id", "project_path"):
             if getattr(current, name) != getattr(session, name):
                 return "resume_session_identity_mismatch"
-        if hasattr(self.rollout, "match_resume_with_issue"):
+        if not require_meter:
+            turn, scan_issue = self.rollout.match_wake_with_issue(session, session.latest_turn_id, sent_after, message)
+        elif hasattr(self.rollout, "match_resume_with_issue"):
             turn, scan_issue = self.rollout.match_resume_with_issue(session, session.latest_turn_id, sent_after, message)
         else:
             turn, scan_issue = self.rollout.match_resume(session, session.latest_turn_id, sent_after, message), None

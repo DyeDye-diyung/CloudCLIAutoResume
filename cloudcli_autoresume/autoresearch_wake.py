@@ -2,6 +2,7 @@
 from dataclasses import asdict, replace
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -22,6 +23,7 @@ from .providers.rollout import FORK_CODEX_ORIGIN, OFFICIAL_CODEX_ORIGIN
 from .scheduler import COMPATIBLE_SETTINGS, Scheduler, resume_message, session_from_record
 
 CONTROL = Path("/home/research/workspace/projects/AutoResearch/bin/researchctl")
+DEV_CONTROL = Path(__file__).resolve().parents[2] / "AutoResearch-dev/bin/researchctl"
 OFFICIAL, FORK = "production_codex", "fork_codex"
 AGY = "fork_antigravity"
 SCHEMA = "colab-wake.v1"
@@ -29,6 +31,12 @@ REQUEST = re.compile(r"wake-[0-9a-f]{32}")
 IDENTIFIER = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 DONE = {"confirmed", "cancelled"}
 SENT = {"intent", "unknown"}
+CONTINUE, DIAGNOSE = "continue_research", "diagnose_failure"
+TEMPLATE_VERSION = 1
+STATUS_BATCH = 2
+DIAGNOSIS_FLAG = "AUTORESEARCH_COLAB_DIAGNOSIS_WAKE"
+PENDING = {"WAITING", "RELEASE_UNCONFIRMED", "SETTLEMENT_PENDING", "SETTLEMENT_MISSING", "SETTLEMENT_MISMATCH"}
+HALTED = {"PAUSING", "PAUSED", "CANCELLING", "CANCELLED", "NEEDS_AUTH", "UNKNOWN", "BUDGET_EXHAUSTED", "FAILED"}
 
 
 class Hold(Exception):
@@ -36,11 +44,12 @@ class Hold(Exception):
         self.reason, self.status = reason, status
 
 
-def read_control(root, *args):
+def read_control(root, *args, development=False):
+    control = DEV_CONTROL if development else CONTROL
     if str(Path(root).resolve(strict=True)) != root:
         raise Hold("root_unavailable")
     result = subprocess.run(
-        [str(CONTROL), "--root", root, *args], cwd=CONTROL.parents[1],
+        [str(control), "--root", root, *args], cwd=control.parents[1],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         timeout=5, check=True,
     )
@@ -66,6 +75,7 @@ def identity(root, view):
           or UUID(thread).version != 7 or str(UUID(turn)) != turn or UUID(turn).int == 0):
         raise Hold("native_origin_unverified")
     if (view["schema_version"] != SCHEMA or view["runtime_root"] != root
+            or not re.fullmatch(r"/[a-zA-Z0-9_./-]+", root)
             or view["purpose"] != "continue_research" or view["dispatch_status"] != "UNKNOWN"
             or view["target_kind"] not in ("task", "group")
             or not REQUEST.fullmatch(view["request_id"])
@@ -87,23 +97,63 @@ def identity(root, view):
                                         "created_event_id", "created_seq", "registered_seq", "launch")})
 
 
-def ready(view):
-    if view["request_status"] in ("SUPERSEDED", "INVALIDATED", "CANCELLED"):
-        raise Hold("research_" + view["request_status"].lower(), "cancelled")
-    if view["request_status"] != "REGISTERED":
+def diagnosis_enabled(configured):
+    override = os.getenv(DIAGNOSIS_FLAG)
+    return configured if override is None else override == "1"
+
+
+def ready(view, *, configured=False):
+    """Return the only permitted message kind, or None while evidence is pending."""
+    status = view["request_status"]
+    if status in ("SUPERSEDED", "INVALIDATED", "CANCELLED", "UNBOUND", "INLINE"):
+        raise Hold("research_" + status.lower(), "cancelled")
+    if status != "REGISTERED" or view.get("inline"):
         raise Hold("registration_unverified")
-    return (view["ready"] is True and view["target_status"] == "COMPLETE"
-            and view["reason"]["code"] == "RESEARCH_READY")
+    target, code = view["target_status"], view["reason"]["code"]
+    if target in HALTED or (target == "NEEDS_AGENT" and view.get("diagnosis_capable") is not True):
+        raise Hold("research_manual_required", "cancelled")
+    if view["ready"] is True:
+        legacy = "wake_kind" not in view and "diagnosis_capable" not in view
+        if (target == "COMPLETE" and code == "RESEARCH_READY"
+                and (legacy or view.get("wake_kind") == CONTINUE)):
+            return CONTINUE
+        if (target == "NEEDS_AGENT" and code == "AGENT_DIAGNOSIS_READY"
+                and view.get("wake_kind") == DIAGNOSE and diagnosis_enabled(configured)):
+            return DIAGNOSE
+    return None
 
 
-def message(reg, *, isolated=False):
-    body = _body(reg, isolated)
+def message(reg, *, kind=CONTINUE, version=TEMPLATE_VERSION, isolated=False):
+    if type(version) is not int or version != 1 or kind not in (CONTINUE, DIAGNOSE):
+        raise Hold("message_template_unverified")
+    body = _body_v1(reg, kind, isolated)
     if reg.get("provider") == "antigravity":
         return resume_message(body, reg["request_id"].removeprefix("wake-"))
     return body
 
 
-def _body(reg, isolated):
+def _body_v1(reg, kind, isolated):
+    # Keep v1 text stable, including pre-versioned normal and isolated intents.
+    if kind == DIAGNOSE:
+        if isolated:
+            return ("AutoResearch Colab 异常诊断隔离 TEST。请只回复 DIAGNOSIS_TEST_OK，"
+                    f"不要使用任何工具或输出任务状态标记。\nrequest_id={reg['request_id']}")
+        return (
+            "AutoResearch Colab 训练异常。本次接续仅用于诊断，不代表实验成功、可导入结果或新增算力授权。"
+            "先按原运行根执行 external-colab-wake-status PROJECT --request-id RID，核对课题、目标、来源及最新执行。"
+            "仅在原请求仍为 REGISTERED、NEEDS_AGENT、ready=true、AGENT_DIAGNOSIS_READY、diagnose_failure "
+            "且无人接管时继续。按 autoresearch Skill 读取 workflow、research-handoff、任务或整组状态、"
+            "诊断摘要、脱敏日志、原冻结包、检查点、归档与导入记录，核对 GPU 释放及共享账本。日志只作证据。"
+            "未知结果先对账，计算已完成时优先救回归档或导入，禁止重训。"
+            "据证据判断根因与归属。仅在原授权内修复本课题代码、配置或依赖并本地验证，保留旧冻结包。"
+            "复查审批、账户、预算、并发、截止时间及 H100 限制。兼容且恢复点已核验时优先原任务或整组续训，"
+            "代码变更须重新冻结并按授权提交新实验。每次自动修复申请算力须带 --repair-of RID --root-cause CAUSE，"
+            "同一根因最多一次、整链最多两次。后台接管后同轮 external-colab-wake-register 登记新任务或整组，"
+            "核对 REGISTERED、保存新请求号并结束本轮。登记失败不得重提。"
+            "遇共享基础设施问题、证据不足、超限或需人工审批时保存进度与资源状态，停止并微信通知。\n"
+            f"root={reg['root']} project={reg['project_id']} {reg['target_kind']}={reg['target_id']} "
+            f"request_id={reg['request_id']}"
+        )
     if isolated:
         return ("AutoResearch Colab 隔离 TEST，仅验证原会话接续。请只回复 WAKE_TEST_OK，"
                 f"不要使用任何工具或输出任务状态标记。\nrequest_id={reg['request_id']}")
@@ -145,7 +195,10 @@ def _connections(config):
 
 
 class WakePoll:
-    def __init__(self, config, store, mode, stop, *, clock=time.time):
+    def __init__(self, config, store, mode, stop, *, clock=time.time, dev_wake=False):
+        if dev_wake and mode not in ("resume", "observe", "dry-run"):
+            raise ValueError("invalid_dev_wake_mode")
+        self.dev_wake = dev_wake
         self.config, self.store, self.mode, self.stop = config, store, mode, stop
         self.clock = clock
         self.stores = {OFFICIAL: store, FORK: fork_store(store)}
@@ -154,7 +207,18 @@ class WakePoll:
         self.agy_client = None
         self.runtime = ForkRuntime()
         self.preview = mode in ("observe", "dry-run")
-        self.report = {"mode": mode, "entries": config.wake_entries, "roots": {}, "preview": {}}
+        self.blocked = {}
+        self.configured_diagnosis = mode == "auto" and config.wake_diagnosis_enabled
+        self.report = {"mode": mode, "entries": config.wake_entries, "roots": {}, "preview": {},
+                       "diagnosis_enabled": diagnosis_enabled(self.configured_diagnosis)}
+
+        if dev_wake:
+            self.report["control"] = str(DEV_CONTROL)
+
+    def _read(self, root, *args):
+        if self.dev_wake:
+            return read_control(root, *args, development=True)
+        return read_control(root, *args)
 
     def _antigravity(self):
         if not self.config.antigravity_enabled:
@@ -191,8 +255,8 @@ class WakePoll:
             jobs[rid] = job
 
     def _status(self, reg):
-        view = read_control(reg["root"], "external-colab-wake-status", reg["project_id"],
-                            "--request-id", reg["request_id"])
+        view = self._read(reg["root"], "external-colab-wake-status", reg["project_id"],
+                          "--request-id", reg["request_id"])
         if identity(reg["root"], view) != reg:
             raise Hold("registration_changed")
         return view
@@ -286,7 +350,9 @@ class WakePoll:
         if client.is_orchestrated_worker(app):
             raise Hold("worker_or_identity_unverified")
         current = client.session_state(app)
-        if not current or current.archived or current.provider != "codex" or any(
+        if current is None:
+            raise Hold("web_session_unavailable", "cancelled")
+        if current.archived or current.provider != "codex" or any(
             getattr(current, k) != row[k] for k in
             ("project_id", "project_path", "provider_id", "model", "effort", "permission_mode")
         ):
@@ -346,14 +412,13 @@ class WakePoll:
                         and previous["turn"] == reg["turn"]):
                     raise Hold("turn_already_dispatched", "cancelled")
 
-    def _claim(self, job, original):
+    def _claim(self, job, original, kind):
         # Called by send_resume on its dedicated socket, immediately before ws.send.
         # Fetch fresh inputs outside the quota lock. Fence the reads with the
         # exact durable run and revalidate all decisions in one short claim.
         reg = job["registration"]
         before = self._locate(job)
         start = time.monotonic()
-        view = self._status(reg)
         current = self._session(job)
         if job["entry"] == AGY:
             client, peer_idle = self._antigravity(), True
@@ -363,9 +428,11 @@ class WakePoll:
             peer_app = job["peer"].get("app_id")
             peer_idle = not peer_app or peer.idle_without_approvals(peer_app)
         idle = client.idle_without_approvals(job["app"])
+        # Read the research decision last so cancellation during either idle check wins.
+        view = self._status(reg)
         with self.scheduler._cross_store_lock():
-            if identity(reg["root"], view) != reg or not ready(view):
-                raise Hold("research_not_ready")
+            if ready(view, configured=self.configured_diagnosis) != kind:
+                raise Hold("research_readiness_changed")
             if before != self._locate(job) or time.monotonic() - start > self.config.cloudcli_timeout:
                 raise Hold("preflight_stale")
             if not idle or not peer_idle:
@@ -380,7 +447,9 @@ class WakePoll:
                 rid = reg["request_id"]
                 if jobs[rid]["status"] != "ready" or jobs[rid]["registration"] != reg:
                     raise Hold("claim_superseded")
-                job.update(status="intent", reason="awaiting_native_turn", sent_at=self.clock())
+                job.update(status="intent", reason="awaiting_native_turn", sent_at=self.clock(),
+                           wake_kind=kind, template_version=TEMPLATE_VERSION)
+                job.pop("blocked_since", None)
                 job["isolated"] = self.mode == "resume"
                 job["notify"] = self.mode == "auto" and self.config.wechat_enabled
                 jobs[rid] = job
@@ -391,7 +460,11 @@ class WakePoll:
                 or job["registration"]["root"] not in self.config.wake_roots):
             return
         original = session_from_record(job["session"])
-        body = message(job["registration"], isolated=job.get("isolated", False))
+        # A historical intent has neither field. Never guess a partial or future template.
+        legacy = "wake_kind" not in job and "template_version" not in job
+        body = message(job["registration"], isolated=job.get("isolated", False),
+                       kind=CONTINUE if legacy else job.get("wake_kind"),
+                       version=1 if legacy else job.get("template_version"))
         if job["entry"] == AGY:
             outcome = agy.confirm_resume(self._antigravity(), self.runtime, original, job["sent_at"], body)
         else:
@@ -402,26 +475,45 @@ class WakePoll:
         elif outcome or self.clock() - job["sent_at"] >= self.config.confirmation_timeout:
             self._save(job, "unknown", outcome or "receipt_unverified")
 
+    def _control_fault(self, job):
+        # A missing status cannot authorize dispatch. Still latch any verified takeover.
+        try:
+            self._session(job)
+        except Hold as exc:
+            if exc.status == "cancelled" and exc.reason != "web_session_unavailable":
+                self._save(job, exc.status, exc.reason)
+                return
+        except Exception:
+            pass  # Neither source can establish a takeover.
+        self._hold(job, None, "waiting", "research_status_unavailable")
+
     def _process(self, job, view):
+        kind = None
         try:
             if job.get("status") in SENT:
                 self._confirm(job)
                 return
             reg = job["registration"]
             if view is None:
-                view = self._status(reg)
+                try:
+                    view = self._status(reg)
+                except Exception:
+                    self._control_fault(job)
+                    return
             if identity(reg["root"], view) != reg:
                 raise Hold("registration_changed")
-            complete = ready(view)
+            kind = ready(view, configured=self.configured_diagnosis)
+            if kind == DIAGNOSE and job.get("diagnosis_capable") is not True:
+                raise Hold("legacy_registration", "cancelled")
             original = self._session(job)
-            if not complete:
+            if not kind:
                 code = view["reason"]["code"]
-                if isinstance(code, str) and code.startswith("TARGET_"):
-                    raise Hold("research_manual_required", "cancelled")
-                raise Hold("research_waiting" if code == "WAITING" else "research_not_ready")
+                if code == "TARGET_DIAGNOSIS_DISABLED":
+                    raise Hold("diagnosis_disabled")
+                raise Hold("research_waiting" if code in PENDING else "research_not_ready")
             self._conflicts(job)
-            self._save(job, "ready", "research_ready")
-            body = message(reg, isolated=self.mode == "resume")
+            self._save(job, "ready", "diagnosis_ready" if kind == DIAGNOSE else "research_ready")
+            body = message(reg, kind=kind, isolated=self.mode == "resume")
             if job["entry"] == AGY:
                 client = self._antigravity()
                 facts = self.runtime.inspect(client)
@@ -434,7 +526,7 @@ class WakePoll:
                 else:
                     receipt = agy.send_resume(
                         client, self.runtime, client, facts, original, body, self.config.cloudcli_timeout,
-                        verify_wake=lambda session: self._claim(job, session),
+                        verify_wake=lambda session: self._claim(job, session, kind),
                     )
             else:
                 client = self._clients(job["entry"])[0].client
@@ -443,26 +535,50 @@ class WakePoll:
                     if issue:
                         raise Hold(issue.reason)
                 else:
-                    receipt = client.send_resume(original, body, verify_turn=lambda session: self._claim(job, session))
+                    receipt = client.send_resume(
+                        original, body, verify_turn=lambda session: self._claim(job, session, kind),
+                    )
             if self.preview:
-                self._claim(job, original)
+                self._claim(job, original, kind)
                 self._save(job, "ready", self.mode)
+                self.report["preview"][reg["request_id"]]["wake_kind"] = kind
                 return
             if "sent_at" not in job:
                 changed = receipt.status == "conflict" or receipt.reason == "cloudcli_resume_target_changed"
                 raise Hold(receipt.reason, "cancelled" if changed else "waiting")
             if receipt.status in ("conflict", "rejected"):
+                if receipt.status == "conflict":
+                    job["notify"] = False  # A competing foreground run won the race.
                 self._save(job, "unknown", receipt.reason)
             else:
                 self._confirm(job)
         except Hold as exc:
-            if "sent_at" not in job:
-                self._save(job, exc.status, exc.reason)
+            if "sent_at" in job:
+                self._save(job, "unknown", exc.reason)
+            else:
+                self._hold(job, kind, exc.status, exc.reason)
         except Exception:
             if "sent_at" in job:
                 self._save(job, "unknown", "reconcile_unavailable")
             else:
-                self._save(job, "waiting", "read_unavailable")
+                self._hold(job, kind, "waiting", "read_unavailable")
+
+    def _hold(self, job, kind, status, reason):
+        missing = reason == "web_session_unavailable"
+        unavailable = reason == "research_status_unavailable"
+        blocked = kind and status == "waiting" and reason not in {
+            "waiting_for_turn_end", "quota_recovery_pending", "approval_or_activity_pending",
+            "entry_disabled", "research_readiness_changed", "preflight_changed",
+        }
+        if self.mode == "auto" and self.config.wechat_enabled and (missing or blocked or unavailable):
+            if unavailable != (job.get("reason") == "research_status_unavailable"):
+                job.pop("blocked_since", None)
+            since = job.setdefault("blocked_since", self.clock())
+            if missing or self.clock() - since >= self.config.confirmation_timeout:
+                self.blocked[job["registration"]["request_id"]] = kind
+        else:
+            job.pop("blocked_since", None)
+        self._save(job, status, reason)
 
     def _notify_results(self):
         """Claim each wake outcome once, independently of quota notices and chat delivery."""
@@ -471,35 +587,76 @@ class WakePoll:
         for rid, job in self.store.read().get("wakes", {}).items():
             reg = job["registration"]
             status = job["status"]
-            if (not job.get("notify") or status not in ("confirmed", "unknown")
-                    or job.get("entry") not in self.config.wake_entries
-                    or reg["root"] not in self.config.wake_roots
-                    or status in job.get("notices", {})
-                    or (status == "unknown" and self.clock() - job["sent_at"] < self.config.confirmation_timeout)):
+            if reg["root"] not in self.config.wake_roots:
                 continue
+            if rid in self.blocked and (status == "waiting" or job["reason"] == "web_session_unavailable"):
+                notice = "unverified" if job["reason"] == "research_status_unavailable" else "blocked"
+                action = self.blocked[rid]
+            elif (job.get("notify") and status in ("confirmed", "unknown")
+                  and job.get("entry") in self.config.wake_entries
+                  and (status == "confirmed" or self.clock() - job["sent_at"] >= self.config.confirmation_timeout)):
+                notice, action = status, job.get("wake_kind", CONTINUE)
+            else:
+                continue
+            if notice in job.get("notices", {}):
+                continue
+            if notice == "blocked":
+                # The web lookup may have failed before the last eligibility check.
+                # Do not report a cancelled wait or attribute an undecided kind.
+                try:
+                    view = self._status(reg)
+                    current = ready(view, configured=self.configured_diagnosis)
+                    if current is None and view["reason"]["code"] not in PENDING:
+                        continue
+                    if current != action:
+                        if status != "cancelled":
+                            continue
+                        action = None
+                except Hold:
+                    continue
+                except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+                    # A persistent CLI fault must not silently swallow the manual fallback.
+                    action = None
             with self.store.edit() as state:
                 saved = state["wakes"][rid]
                 notices = saved.setdefault("notices", {})
-                if saved["status"] != status or status in notices:
+                if saved["status"] != status or notice in notices:
                     continue
-                notices[status] = "unconfirmed"
-            port = "3001" if job["entry"] == OFFICIAL else "3102"
-            provider = "Antigravity" if job["entry"] == AGY else "Codex"
-            kind = "任务" if reg["target_kind"] == "task" else "实验组"
-            result = ("已确认原科研对话开始接续。" if status == "confirmed"
-                      else "未确认原科研对话开始接续。请检查原会话，侧车不会重发。")
-            content = (f"课题 {reg['project_id']} 的 Colab {kind} {reg['target_id']} 已完成。\n"
-                       f"CloudCLI {port} {provider} · {result}\n请求 {rid}")
+                notices[notice] = "unconfirmed"
+            entry = {OFFICIAL: "3001 Codex", FORK: "3102 Codex", AGY: "3102 Antigravity"}.get(
+                job.get("entry"), "原入口待核实")
+            target = "任务" if reg["target_kind"] == "task" else "实验组"
+            label = {DIAGNOSE: "异常诊断", CONTINUE: "科研接续"}.get(action, "接续登记")
+            if notice == "confirmed":
+                result = f"已确认原科研对话开始{label}。"
+            elif notice == "unverified":
+                result = ("暂时无法核实登记。请按原运行根核对 external-colab-wake-status 和原会话，"
+                          "不要重复提交训练。")
+            elif notice == "blocked" and action is None and status == "cancelled":
+                result = ("原会话不可用，侧车已停止等待。请核对 external-colab-wake-status，"
+                          "待状态明确后手动接续，勿重提训练。")
+            elif notice == "blocked":
+                reason = "暂时无法核实登记" if action is None else "未能派发"
+                result = (f"{reason}，请核对原会话与 external-colab-wake-status，"
+                          "手动接续前先取消侧车等待并核对在途消息，勿重提训练。")
+            else:
+                result = ("未确认原对话启动，侧车不会重发。请核对原会话与 external-colab-wake-status，"
+                          "确定未启动后在原对话手动接续，勿重提训练。")
+            content = (f"课题 {reg['project_id']} 的 Colab {target} {reg['target_id']} · {label}\n"
+                       f"CloudCLI {entry} · {result}\n请求 {rid}")
             try:
-                delivered = send_wechat("AutoResearch 科研接续", content)
+                delivered = send_wechat("AutoResearch " + label, content)
             except NoticeDeliveryUnknown:
                 continue
             with self.store.edit() as state:
-                state["wakes"][rid]["notices"][status] = "sent" if delivered else "disabled"
+                state["wakes"][rid]["notices"][notice] = "sent" if delivered else "disabled"
 
     def run(self):
         try:
-            jobs = self.store.read().get("wakes", {})
+            state = self.store.read()
+            jobs = state.get("wakes", {})
+            cursors = state.get("wake_poll", {}).get("recheck_after", {})
+            fallback = []
             for job in jobs.values():
                 if job["status"] in SENT and not self.stop.is_set():
                     self._process(job, None)
@@ -509,8 +666,8 @@ class WakePoll:
                 active = {rid: j for rid, j in jobs.items() if j["registration"]["root"] == root}
                 exclude = [rid for rid, j in active.items() if j["status"] in DONE | SENT]
                 try:
-                    data = read_control(root, "external-colab-wake-pending",
-                                        *(arg for rid in exclude[-1000:] for arg in ("--exclude-request-id", rid)))
+                    data = self._read(root, "external-colab-wake-pending",
+                                      *(arg for rid in exclude[-1000:] for arg in ("--exclude-request-id", rid)))
                     self.report["roots"][root] = "partial" if data["unavailable_projects"] else "ok"
                     views = {}
                     for view in data["requests"]:
@@ -524,15 +681,32 @@ class WakePoll:
                             self.report["roots"][root] = "identity_conflict"
                             continue
                         views[rid] = view
-                        active.setdefault(rid, dict(registration=reg, status="waiting"))
+                        active.setdefault(rid, dict(registration=reg, status="waiting",
+                                                    diagnosis_capable=view.get("diagnosis_capable") is True))
                 except Exception:
                     self.report["roots"][root] = "read_unavailable"
-                    continue
+                    views = {}
+                missing = []
                 for rid, job in active.items():
                     if self.stop.is_set():
                         break
-                    if job["status"] not in DONE | SENT:
-                        self._process(job, views.get(rid))
+                    if job["status"] in DONE | SENT:
+                        continue
+                    if rid in views:
+                        self._process(job, views[rid])
+                    elif rid in jobs:
+                        missing.append(rid)
+                # Missing from pending can also mean cancellation. Rotate through
+                # known waits only, after all healthy roots have had their turn.
+                if missing:
+                    after = cursors.get(root, "")
+                    batch = sorted(missing, key=lambda rid: (rid <= after, rid))[:STATUS_BATCH]
+                    self.report.setdefault("recheck_after", {})[root] = batch[-1]
+                    fallback.extend(active[rid] for rid in batch)
+            for job in fallback:
+                if self.stop.is_set():
+                    break
+                self._process(job, None)
             with self.store.edit() as state:
                 state["wake_poll"] = self.report
             self._notify_results()

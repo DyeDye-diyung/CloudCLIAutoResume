@@ -2,8 +2,10 @@
 from dataclasses import replace
 from datetime import datetime, UTC
 import json
+import os
 from pathlib import Path
 import sys
+import subprocess
 from tempfile import TemporaryDirectory
 from threading import Event
 import time
@@ -21,6 +23,11 @@ from cloudcli_autoresume.state import StateStore
 
 
 real_control = wake.read_control
+DEFAULT_CLI = wake.DEV_CONTROL if wake.DEV_CONTROL.is_file() else wake.CONTROL
+AR = Path(os.environ.get("AUTORESEARCH_TEST_DIR", DEFAULT_CLI.parents[1])).resolve()
+CONTROL = AR / "bin/researchctl"
+DIAGNOSIS = dict(diagnosis_capable=True, target_status="NEEDS_AGENT", ready=True,
+                 reason=dict(code="AGENT_DIAGNOSIS_READY"), wake_kind="diagnose_failure")
 
 
 class WakeTest(unittest.TestCase):
@@ -52,7 +59,9 @@ class WakeTest(unittest.TestCase):
             recovery = CodexRecovery(client, self.root / "auth.json", None, allowed_origins=(origin,))
             self.pairs[entry] = recovery, CodexAdapter()
         self.enterContext(patch.object(wake, "_connections", return_value=self.pairs))
-        self.control = self.enterContext(patch.object(wake, "read_control", side_effect=self.read))
+        self.reader_patch = patch.object(wake, "read_control", side_effect=self.read)
+        self.control = self.reader_patch.start()
+        self.addCleanup(self.reader_patch.stop)
 
     def read(self, root, *args):
         if args[0].endswith("pending"):
@@ -60,7 +69,7 @@ class WakeTest(unittest.TestCase):
         return next(row for row in self.rows if row["request_id"] == args[-1])
 
     def setup_run(self, entry=wake.FORK, *, external=False, status="completed", view=None, shared=False,
-                  terminal=None):
+                  terminal=None, successor=None):
         self.entry = entry
         self.peer = wake.OFFICIAL if entry == wake.FORK else wake.FORK
         self.app = "test-" + entry
@@ -77,6 +86,10 @@ class WakeTest(unittest.TestCase):
         turn_id = view["origin"]["turn_id"] if view else fixtures._uuid7_for_unix_ms(stamp, 2)
         self.turn = dict(turn_id=turn_id, started_at=stamp / 1000 + .1, status=status,
                          permission_mode=self.permission, finished_at=self.now - .2, five_hour_pct=10)
+        if successor:
+            self.assertEqual(turn_id, successor["turn_id"])
+            stamp = int((successor["started_at"] - .1) * 1000)
+            self.turn = dict(successor, finished_at=self.now - .2)
         self.write(self.turn)
         self.gw.add_session(self.app, provider_id=self.thread, source="session", model="gpt-6.3-astra",
                             permission_mode=self.permission, effort="high")
@@ -123,6 +136,7 @@ class WakeTest(unittest.TestCase):
         successor = dict(self.turn, turn_id=fixtures._uuid7_for_unix_ms(int(self.now * 1000), 8),
                          started_at=self.now + .2, finished_at=self.now + 2,
                          user_message=msg["content"], work_started=True)
+        self.successor = successor
         self.write(self.turn, successor)
 
     def poll(self, mode="auto"):
@@ -132,7 +146,8 @@ class WakeTest(unittest.TestCase):
         state = self.store.read()
         self.assertFalse(state["notification_outbox"])
         self.assertFalse(wake.fork_store(self.store).read()["notification_outbox"])
-        self.assertNotIn("请按原运行根", json.dumps(state, ensure_ascii=False))
+        for private in ("请按原运行根", "本次接续仅用于诊断", "PRIVATE_TEST"):
+            self.assertNotIn(private, json.dumps(state, ensure_ascii=False))
         if mode in ("dry-run", "observe"):
             return state["wake_poll"]["preview"][self.rid]
         return state.get("wakes", {}).get(self.rid)
@@ -345,7 +360,277 @@ class WakeTest(unittest.TestCase):
         self.assertTrue(checked)
         self.assertFalse(self.gw.received_sends)
 
-    @unittest.skipUnless(wake.CONTROL.is_file(), "requires adjacent AutoResearch fixture")
+    @patch.dict(os.environ)
+    def test_local_auto_diagnosis_option(self):
+        from cloudcli_autoresume.config import load
+        os.environ.pop(wake.DIAGNOSIS_FLAG, None)
+        self.setup_run()
+        self.rows[0].update(DIAGNOSIS)
+        self.assertEqual(self.poll()["status"], "waiting")
+        path = self.root / "settings.json"
+        path.write_text('{"wake_diagnosis_enabled":true}')
+        self.config = replace(self.config, wake_diagnosis_enabled=load(path).wake_diagnosis_enabled)
+        self.assertFalse(wake.WakePoll(self.config, self.store, "resume", Event()).report["diagnosis_enabled"])
+        with patch.dict(os.environ, AUTORESEARCH_COLAB_DIAGNOSIS_WAKE="0"):
+            self.assertEqual(self.poll()["status"], "waiting")
+        self.assertFalse(self.gw.received_sends)
+        self.gw.on_chat_send = self.receipt
+        self.assertEqual(self.poll()["status"], "confirmed")
+        self.assertTrue(self.store.read()["wake_poll"]["diagnosis_enabled"])
+        self.assertEqual(len(self.gw.received_sends), 1)
+
+    @patch.dict(os.environ, AUTORESEARCH_COLAB_DIAGNOSIS_WAKE="1")
+    def test_strict_combinations_and_old_wait(self):
+        self.setup_run()
+        view = dict(self.rows[0], **DIAGNOSIS)
+        self.assertEqual(wake.ready(view), wake.DIAGNOSE)
+        for changes in (dict(ready=1), dict(wake_kind=None), dict(wake_kind=wake.CONTINUE),
+                        dict(target_status="COMPLETE"), dict(reason=dict(code="RESEARCH_READY"))):
+            self.assertIsNone(wake.ready(dict(view, **changes)))
+        view.pop("wake_kind")
+        self.assertIsNone(wake.ready(view))
+        for status in ("INVALIDATED", "CANCELLED", "SUPERSEDED", "INLINE", "UNBOUND"):
+            with self.assertRaises(wake.Hold):
+                wake.ready(dict(view, request_status=status))
+        self.assertIsNone(wake.ready(dict(self.rows[0], wake_kind=wake.DIAGNOSE)))
+        self.assertIsNone(wake.ready(dict(self.rows[0], diagnosis_capable=True)))
+        self.rows[0].update(ready=False, target_status="SUBMITTED", reason=dict(code="WAITING"))
+        self.assertEqual(self.poll()["status"], "waiting")
+        self.rows[0].update(DIAGNOSIS)
+        self.assertEqual(self.poll()["reason"], "legacy_registration")
+        self.assertFalse(self.gw.received_sends)
+
+    @patch.dict(os.environ, AUTORESEARCH_COLAB_DIAGNOSIS_WAKE="1")
+    def test_official_diagnosis_after_settlement_and_unknown_receipt(self):
+        self.setup_run(wake.OFFICIAL)
+        self.config = replace(self.config, wechat_enabled=True)
+        row = self.rows[0]
+        row.update(diagnosis_capable=True, target_status="NEEDS_AGENT", ready=False, logs="PRIVATE_TEST")
+        for code in (*wake.PENDING, "TARGET_SETTLEMENT_PENDING", "TARGET_DIAGNOSIS_UNVERIFIED"):
+            row["reason"] = dict(code=code)
+            self.assertEqual(self.poll()["status"], "waiting")
+        row.update(DIAGNOSIS)
+        with patch.dict(os.environ, AUTORESEARCH_COLAB_DIAGNOSIS_WAKE="0"):
+            self.assertEqual(self.poll()["status"], "waiting")
+        self.assertFalse(self.gw.received_sends)
+        self.assertEqual(self.poll("dry-run")["wake_kind"], wake.DIAGNOSE)
+        job = self.poll()
+        self.assertEqual((job["status"], job["wake_kind"], job["template_version"]), ("intent", wake.DIAGNOSE, 1))
+        frame = self.gw.received_sends[0]
+        self.assertEqual(frame["options"]["permissionMode"], "acceptEdits")
+        self.assertIn("--repair-of", frame["content"])
+        self.assertNotIn("PRIVATE_TEST", frame["content"])
+        self.assertNotIn("任务已完成", frame["content"])
+        self.wx.assert_not_called()
+        self.now += 121
+        row.update(request_status="SUPERSEDED", wake_kind=wake.CONTINUE)
+        with patch.dict(os.environ, AUTORESEARCH_COLAB_DIAGNOSIS_WAKE="0"):
+            self.receipt(dict(frame, content=wake.message(job["registration"])))
+            self.assertEqual(self.poll()["status"], "unknown")
+            self.poll()
+            self.wx.assert_called_once()
+            self.assertIn("未确认", self.wx.call_args.args[1])
+            self.assertIn("异常诊断", self.wx.call_args.args[1])
+            self.receipt(frame)
+            self.assertEqual(self.poll()["status"], "confirmed")
+        self.assertIn("开始异常诊断", self.wx.call_args.args[1])
+        self.assertEqual(len(self.gw.received_sends), 1)
+        self.assertFalse(self.mirror.received_sends)
+
+    @patch.dict(os.environ, AUTORESEARCH_COLAB_DIAGNOSIS_WAKE="1")
+    def test_diagnosis_peer_takeover_during_wait_is_final_and_silent(self):
+        self.setup_run()
+        self.config = replace(self.config, wechat_enabled=True)
+        self.rows[0].update(DIAGNOSIS)
+        self.rows[0].update(ready=False, reason=dict(code="RELEASE_UNCONFIRMED"))
+        self.assertEqual(self.poll()["status"], "waiting")
+        self.mirror.running[self.thread] = dict(sessionId=self.thread, provider="codex",
+                                               startedAt=int(self.now * 1000), lastSeq=0, runId="takeover")
+        self.assertEqual(self.poll()["status"], "cancelled")
+        self.mirror.running.clear()
+        self.rows[0].update(DIAGNOSIS)
+        self.now += 121
+        self.assertEqual(self.poll()["status"], "cancelled")
+        self.wx.assert_not_called()
+        self.assertFalse(self.gw.received_sends)
+
+    @patch.dict(os.environ, AUTORESEARCH_COLAB_DIAGNOSIS_WAKE="1")
+    def test_cancel_during_idle_check(self):
+        self.setup_run()
+        self.config = replace(self.config, wechat_enabled=True)
+        self.rows[0].update(DIAGNOSIS)
+
+        def cancel(app):
+            self.rows[0] = dict(self.rows[0], request_status="CANCELLED")
+            return True
+
+        with patch.object(self.clients[self.entry], "idle_without_approvals", side_effect=cancel):
+            self.assertEqual(self.poll()["status"], "cancelled")
+        self.assertFalse(self.gw.received_sends)
+        self.wx.assert_not_called()
+
+    @patch.dict(os.environ, AUTORESEARCH_COLAB_DIAGNOSIS_WAKE="1")
+    def test_missing_session_cancelled_before_notice(self):
+        self.setup_run()
+        self.config = replace(self.config, wechat_enabled=True)
+        self.rows[0].update(DIAGNOSIS)
+        self.control.side_effect = lambda root, *a: (dict(self.rows[0], request_status="CANCELLED")
+            if a[0].endswith("status") else self.read(root, *a))
+        client = self.clients[self.entry]
+        with patch.object(client, "session_state", side_effect=[client.session_state(self.app), None]):
+            self.assertEqual(self.poll()["status"], "cancelled")
+        self.wx.assert_not_called()
+        self.assertFalse(self.gw.received_sends)
+
+    @patch.dict(os.environ, AUTORESEARCH_COLAB_DIAGNOSIS_WAKE="1")
+    def test_session_lost_before_settlement(self):
+        self.setup_run()
+        self.config = replace(self.config, wechat_enabled=True)
+        self.rows[0].update(diagnosis_capable=True, target_status="NEEDS_AGENT", ready=False,
+                            reason=dict(code="SETTLEMENT_PENDING"))
+        with patch.object(self.clients[self.entry], "session_state", return_value=None):
+            self.assertEqual(self.poll()["reason"], "web_session_unavailable")
+        self.wx.assert_called_once()
+        self.assertIn("原会话不可用", self.wx.call_args.args[1])
+        self.assertNotIn("科研接续", self.wx.call_args.args[1])
+        self.assertNotIn("未能派发", self.wx.call_args.args[1])
+
+    def test_status_outage_neutral_notice(self):
+        self.setup_run()
+        self.config = replace(self.config, wechat_enabled=True)
+
+        def unavailable(root, *args):
+            if args[0].endswith("status"):
+                raise TimeoutError
+            return self.read(root, *args)
+
+        self.control.side_effect = unavailable
+        self.assertEqual(self.poll()["reason"], "read_unavailable")
+        self.now += 121
+        self.poll()
+        self.wx.assert_called_once()
+        self.assertIn("无法核实登记", self.wx.call_args.args[1])
+        self.assertFalse(self.gw.received_sends)
+
+    def test_web_session_missing_and_transport_failure(self):
+        self.setup_run()
+        self.config = replace(self.config, wechat_enabled=True)
+        with patch.object(self.clients[self.entry], "_open_socket", side_effect=TimeoutError):
+            self.assertEqual(self.poll()["reason"], "cloudcli_resume_preflight_unavailable")
+            self.now += 121
+            self.poll()
+        self.wx.assert_called_once()
+        self.assertIn("未能派发", self.wx.call_args.args[1])
+        with patch.object(self.clients[self.entry], "session_state", return_value=None):
+            self.assertEqual(self.poll()["reason"], "web_session_unavailable")
+        self.wx.assert_called_once()
+        self.assertFalse(self.gw.received_sends)
+
+    def test_unversioned_normal_intent(self):
+        self.setup_run()
+        self.assertEqual(self.poll()["status"], "intent")
+        with self.store.edit() as state:
+            job = state["wakes"][self.rid]
+            for key in ("wake_kind", "template_version", "diagnosis_capable"):
+                del job[key]
+        self.receipt(self.gw.received_sends[0])
+        self.assertEqual(self.poll()["status"], "confirmed")
+        self.assertEqual(len(self.gw.received_sends), 1)
+
+    @patch.dict(os.environ, AUTORESEARCH_COLAB_DIAGNOSIS_WAKE="1")
+    def test_diagnosis_recheck_before_intent(self):
+        self.setup_run()
+        self.rows[0].update(DIAGNOSIS)
+        for changes in (dict(target_status="COMPLETE", wake_kind=wake.CONTINUE, reason=dict(code="RESEARCH_READY")),
+                        dict(target_id="different"), dict(ready=False), dict(wake_kind=None),
+                        dict(request_status="CANCELLED")):
+            self.control.side_effect = lambda root, *a: (dict(self.rows[0], **changes)
+                if a[0].endswith("status") else self.read(root, *a))
+            self.assertNotIn("sent_at", self.poll())
+        self.assertEqual(self.poll()["status"], "cancelled")
+        self.assertFalse(self.gw.received_sends)
+
+    @patch.dict(os.environ, AUTORESEARCH_COLAB_DIAGNOSIS_WAKE="1")
+    def test_missing_foreground_and_preflight_notice(self):
+        self.setup_run(external=True)
+        self.rows[0].update(DIAGNOSIS)
+        self.config = replace(self.config, wechat_enabled=True)
+        self.assertEqual(self.poll()["reason"], "foreground_run_unverified")
+        self.wx.assert_not_called()
+        self.now += 121
+        self.poll()
+        self.poll()
+        self.wx.assert_called_once()
+        self.assertIn("未能派发", self.wx.call_args.args[1])
+        self.assertIn("external-colab-wake-status", self.wx.call_args.args[1])
+        self.assertNotIn("已完成", self.wx.call_args.args[1])
+        self.assertFalse(self.gw.received_sends)
+
+    @patch.dict(os.environ, AUTORESEARCH_COLAB_DIAGNOSIS_WAKE="1")
+    def test_diagnosis_isolated_only(self):
+        self.setup_run()
+        self.rows[0].update(DIAGNOSIS)
+        self.config = replace(self.config, resume_session_ids=[self.app], wechat_enabled=True)
+        self.gw.on_chat_send = self.receipt
+        self.assertEqual(self.poll("resume")["status"], "confirmed")
+        body = self.gw.received_sends[0]["content"]
+        self.assertIn("DIAGNOSIS_TEST_OK", body)
+        self.assertNotIn("--repair-of", body)
+        self.poll()
+        self.wx.assert_not_called()
+
+    @unittest.skipUnless(CONTROL.is_file(), "requires AutoResearch fixture")
+    @patch.dict(os.environ, AUTORESEARCH_COLAB_DIAGNOSIS_WAKE="1")
+    @patch.object(wake, "CONTROL", CONTROL)
+    def test_local_researchctl_diagnosis_then_fresh_registration(self):
+        with patch.object(sys, "path", [str(AR / "src"), str(AR / "tests"), *sys.path]):
+            from test_colab_wake import WakeTests, ColabLongTaskWatcher
+        if not hasattr(WakeTests, "failing_package"):
+            self.skipTest("requires diagnosis-capable AutoResearch fixture")
+        fixture = WakeTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        root = str(fixture.rx.root)
+        self.config = replace(self.config, wake_roots=[root], wechat_enabled=True)
+        self.control.side_effect = real_control
+        fixture.cli("submit", "topic", "--task-id", "one", "--package-file", fixture.failing_package("one"),
+                    "--gpu", "T4")
+        view = fixture.register()
+        self.setup_run(wake.FORK, view=view)
+        self.assertEqual(self.poll()["reason"], "research_waiting")
+        ColabLongTaskWatcher(fixture.rx, "topic", "one", **fixture.opts).run()
+        self.now = max(time.time() - .5, self.now)
+        self.gw.on_chat_send = self.receipt
+        first = self.poll()
+        self.assertEqual((first["status"], first["wake_kind"]), ("confirmed", wake.DIAGNOSE))
+        self.assertEqual(self.gw.received_sends[0]["options"]["permissionMode"], "bypassPermissions")
+        parent = self.rid
+        # Feed the exact simulated successor to AutoResearch while that turn is still open.
+        predecessor, diagnosis = self.turn, self.successor
+        self.write(predecessor, dict(diagnosis, status="running"))
+        path = next((self.root / "sessions").glob("**/rollout-*.jsonl"))
+        fixture.rollout.write_bytes(path.read_bytes())
+        fixture.cli("submit", "topic", "--task-id", "fixed", "--package-file", fixture.package("fixed"),
+                    "--repair-of", parent, "--root-cause", "fixture-error")
+        fresh = fixture.register("fixed")
+        self.assertEqual(fresh["origin"]["turn_id"], diagnosis["turn_id"])
+        self.assertEqual((fresh["repair_of"], fresh["repair_count"]), (parent, 1))
+        self.assertEqual(fixture.status(parent)["request_status"], "SUPERSEDED")
+        # A registration alone cannot substitute for fresh frontend observation.
+        self.rid = fresh["request_id"]
+        self.assertEqual(self.poll()["reason"], "foreground_run_unverified")
+        self.setup_run(wake.FORK, view=fresh, successor=diagnosis)
+        self.assertEqual(self.poll()["reason"], "research_waiting")
+        ColabLongTaskWatcher(fixture.rx, "topic", "fixed", **fixture.opts).run()
+        self.assertEqual(self.poll()["wake_kind"], wake.CONTINUE)
+        self.assertEqual(self.poll()["status"], "confirmed")
+        self.assertEqual(len(self.gw.received_sends), 2)
+        self.assertEqual(self.wx.call_count, 2)
+        self.assertIn("开始科研接续", self.wx.call_args.args[1])
+        self.assertFalse(self.mirror.received_sends)
+
+    @unittest.skipUnless(CONTROL.is_file(), "requires AutoResearch fixture")
+    @patch.object(wake, "CONTROL", CONTROL)
     def test_local_researchctl_single_and_groups(self):
         ar = wake.CONTROL.parents[1]
         with patch.object(sys, "path", [str(ar / "src"), str(ar / "tests"), *sys.path]):
@@ -387,3 +672,229 @@ class WakeTest(unittest.TestCase):
                         self.assertEqual(result["status"], "confirmed", result["reason"])
                     self.assertEqual(len(self.gw.received_sends), min(i + 1, 2))
                     self.assertTrue(fixture.status(self.rid)["ready"])
+
+    def late_receipt(self, entry, diagnosis=False):
+        self.setup_run(entry)
+        if diagnosis:
+            self.rows[0].update(DIAGNOSIS)
+        original_send = self.clients[entry].send_resume
+
+        def lost(*args, **kwargs):
+            original_send(*args, **kwargs)
+            raise TimeoutError
+
+        with patch.object(self.clients[entry], "send_resume", lost):
+            self.assertEqual(self.poll()["status"], "unknown")
+        self.receipt(self.gw.received_sends[0])
+        manual = dict(self.successor, turn_id="manual", user_message="manual")
+        third = dict(manual, turn_id="third", started_at=self.now+3, finished_at=self.now+5)
+        self.now += 130
+        self.write(self.turn, manual, dict(third, user_message=self.successor["user_message"]))
+        self.assertEqual(self.poll()["status"], "unknown")
+        for changes in (dict(work_started=False), dict(effort="medium"), dict(started_at=self.now-131)):
+            self.write(self.turn, dict(self.successor, **changes), third)
+            self.assertEqual(self.poll()["status"], "unknown")
+        self.write(self.turn, self.successor, third)
+        with patch("cloudcli_autoresume.providers.rollout._MAX_TAIL", 1024):
+            self.assertEqual(self.poll()["status"], "unknown")
+        # A fresh request on the new turn must not be consumed by late reconciliation.
+        fresh = dict(self.rows[0], request_id="wake-" + "b"*32, ready=False, reason=dict(code="WAITING"),
+                     origin=dict(self.rows[0]["origin"], turn_id=self.successor["turn_id"]),
+                     registered_at=datetime.fromtimestamp(self.now-129, UTC).isoformat())
+        self.rows = [fresh]
+        with patch.dict(os.environ, AUTORESEARCH_COLAB_DIAGNOSIS_WAKE="0"), \
+                patch("cloudcli_autoresume.providers.rollout._FAST_TAIL", 4096):
+            self.assertEqual(self.poll()["status"], "confirmed")
+        self.assertEqual(self.store.read()["wakes"][fresh["request_id"]]["status"], "waiting")
+        self.assertEqual(len(self.gw.received_sends), 1)
+
+    def test_late_official_completion(self):
+        self.late_receipt(wake.OFFICIAL)
+
+    def test_late_fork_completion(self):
+        self.late_receipt(wake.FORK)
+
+    @patch.dict(os.environ, AUTORESEARCH_COLAB_DIAGNOSIS_WAKE="1")
+    def test_late_official_diagnosis(self):
+        self.late_receipt(wake.OFFICIAL, True)
+
+    @patch.dict(os.environ, AUTORESEARCH_COLAB_DIAGNOSIS_WAKE="1")
+    def test_late_fork_diagnosis(self):
+        self.late_receipt(wake.FORK, True)
+
+    def failed_pending(self):
+        self.setup_run()
+        self.config = replace(self.config, wechat_enabled=True)
+        self.rows[0].update(ready=False, reason=dict(code="SETTLEMENT_PENDING"))
+        self.assertEqual(self.poll()["status"], "waiting")
+        def offline(root, *args):
+            if args[0].endswith("pending"):
+                raise TimeoutError
+            return self.read(root, *args)
+        self.control.side_effect = offline
+
+    def test_pending_fallback_and_recovery(self):
+        self.failed_pending()
+        self.rows[0].update(ready=True, reason=dict(code="RESEARCH_READY"))
+        self.gw.on_chat_send = self.receipt
+        self.control.reset_mock()
+        self.assertEqual(self.poll()["status"], "confirmed")
+        self.assertEqual(sum(c.args[1].endswith("status") for c in self.control.call_args_list), 2)
+        self.control.side_effect = self.read
+        self.assertEqual(self.poll()["status"], "confirmed")
+        self.assertEqual(len(self.gw.received_sends), 1)
+        self.wx.assert_called_once()
+
+    def test_pending_and_status_unavailable(self):
+        self.failed_pending()
+        self.poll()
+        self.control.side_effect = TimeoutError
+        self.poll()
+        self.wx.assert_not_called()
+        self.now += 121
+        self.poll()
+        self.poll()
+        self.wx.assert_called_once()
+        text = self.wx.call_args.args[1]
+        self.assertIn("无法核实登记", text)
+        for label in ("已完成", "异常诊断", "未能派发", "已确认"):
+            self.assertNotIn(label, text)
+        self.control.side_effect = self.read
+        self.assertEqual(self.poll()["reason"], "research_waiting")
+        self.assertFalse(self.gw.received_sends)
+
+    @unittest.skipUnless(wake.DEV_CONTROL.is_file(), "requires sibling AutoResearch-dev")
+    @patch.dict(os.environ, AUTORESEARCH_COLAB_DIAGNOSIS_WAKE="1")
+    def test_dev_wake_entry(self):
+        from cloudcli_autoresume import __main__ as cli
+        ar = wake.DEV_CONTROL.parents[1]
+        with patch.object(sys, "path", [str(ar / "src"), str(ar / "tests"), *sys.path]):
+            from test_colab_wake import WakeTests, ColabLongTaskWatcher
+        fixture = WakeTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        fixture.cli("submit", "topic", "--task-id", "one", "--package-file", fixture.failing_package("one"),
+                    "--gpu", "T4")
+        self.setup_run(wake.FORK, view=fixture.register())
+        ColabLongTaskWatcher(fixture.rx, "topic", "one", **fixture.opts).run()
+        self.reader_patch.stop()
+        config = self.root / "dev.json"
+        config.write_text(json.dumps(dict(state_dir=str(self.store.directory), wechat_enabled=False,
+            wake_roots=[str(fixture.rx.root)], wake_entries=[wake.FORK], antigravity_enabled=True,
+            resume_session_ids=[self.app], codex_auth_file=str(self.root / "auth.json"))))
+        args = ["--config", str(config), "run", "--dev-wake", "--once", "--mode"]
+        with self.assertLogs(cli.LOG, level="ERROR"):
+            self.assertEqual(cli.main(args + ["auto"]), 2)
+            with patch.object(cli, "DEV_CONTROL", self.root / "missing"):
+                self.assertEqual(cli.main(args + ["resume"]), 2)
+        def accept(msg, seq=1):
+            self.now = time.time()
+            self.receipt(msg)
+        self.gw.on_chat_send = accept
+        # Only native observation and account bindings are simulated. Real CLI parser,
+        # daemon lock, wake poll and both researchctl subprocesses run unmodified.
+        with patch.object(cli, "_client", return_value=self.clients[wake.OFFICIAL]), \
+             patch.object(cli, "_binding") as binding, patch.object(cli, "build_fork_codex_binding"), \
+             patch.object(subprocess, "run", wraps=subprocess.run) as calls:
+            binding.return_value.check_instance.return_value = ("unchecked", None)
+            self.assertEqual(cli.main(args + ["resume"]), 0)
+        commands = [call.args[0] for call in calls.call_args_list if "--root" in call.args[0]]
+        self.assertEqual([(c[0], c[3]) for c in commands], [
+            (str(ar / "bin/researchctl"), "external-colab-wake-" + op) for op in ("pending", "status")])
+        state = self.store.read()
+        self.assertEqual(state["wake_poll"]["control"], str(ar / "bin/researchctl"))
+        self.assertEqual(state["wakes"][self.rid]["status"], "confirmed")
+        self.assertIn("DIAGNOSIS_TEST_OK", self.gw.received_sends[0]["content"])
+        self.assertFalse(self.store.is_daemon_running())
+        self.wx.assert_not_called()
+
+    def test_fallback_cancellation_and_supersession(self):
+        self.failed_pending()
+        second = dict(self.rows[0], request_id="wake-" + "2"*32)
+        self.rows.append(second)
+        offline = self.control.side_effect
+        self.control.side_effect = self.read
+        self.poll()
+        self.rows[0].update(request_status="CANCELLED")
+        second.update(request_status="SUPERSEDED")
+        self.control.side_effect = offline
+        self.now += 121
+        self.assertEqual(self.poll()["status"], "cancelled")
+        self.assertEqual(self.store.read()["wakes"][second["request_id"]]["reason"], "research_superseded")
+        self.wx.assert_not_called()
+        self.assertFalse(self.gw.received_sends)
+
+    def test_fallback_manual_takeover_and_transient(self):
+        self.failed_pending()
+        self.control.side_effect = TimeoutError
+        self.poll()
+        self.now += 60
+        self.control.side_effect = self.read
+        self.assertEqual(self.poll()["reason"], "research_waiting")
+        self.control.side_effect = TimeoutError
+        self.now += 90
+        self.poll()
+        self.wx.assert_not_called()
+        self.now += 121
+        self.write(self.turn, dict(self.turn, turn_id="manual", started_at=self.now, finished_at=self.now+1))
+        self.assertEqual(self.poll()["status"], "cancelled")
+        self.wx.assert_not_called()
+        self.assertFalse(self.gw.received_sends)
+
+    def test_fallback_rechecks_latest_before_claim(self):
+        self.failed_pending()
+        self.rows[0].update(ready=True, reason=dict(code="RESEARCH_READY"))
+        def cancel(app):
+            self.rows[0] = dict(self.rows[0], request_status="CANCELLED")
+            return True
+        with patch.object(self.clients[self.entry], "idle_without_approvals", side_effect=cancel):
+            self.assertEqual(self.poll()["status"], "cancelled")
+        self.assertFalse(self.gw.received_sends)
+        self.wx.assert_not_called()
+
+    def test_fallback_bounded_and_other_root_first(self):
+        self.failed_pending()
+        self.control.side_effect = self.read
+        self.rows.extend([dict(self.rows[0], request_id="wake-" + str(i)*32) for i in range(2, 5)])
+        self.poll()
+        other = str(self.root / "other")
+        self.config = replace(self.config, wake_roots=[str(self.root), other])
+        healthy = dict(self.rows[0], request_id="wake-" + "a"*32, runtime_root=other,
+                       ready=True, reason=dict(code="RESEARCH_READY"))
+        calls = []
+        def partial(root, *args):
+            if root == other:
+                return dict(requests=[healthy], unavailable_projects=[]) if args[0].endswith("pending") else healthy
+            if args[0].endswith("status"):
+                calls.append(args[-1])
+            raise TimeoutError
+        self.control.side_effect = partial
+        def accept(msg, seq=1):
+            self.assertFalse(calls)
+            self.receipt(msg)
+        self.gw.on_chat_send = accept
+        self.poll()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.store.read()["wakes"][healthy["request_id"]]["status"], "confirmed")
+        self.poll()
+        self.assertEqual(len(set(calls)), 4)
+        self.assertEqual(len(self.gw.received_sends), 1)
+
+    def test_dev_wake_continuous_fork_observer(self):
+        from cloudcli_autoresume import __main__ as cli
+        cfg = replace(self.config, state_dir=str(self.store.directory), resume_session_ids=["TEST"],
+                      wake_entries=[wake.FORK, wake.AGY])
+        observed = []
+        def observe(config, store, once, mode, stop):
+            with store.daemon_lock():
+                observed.append((store.directory, once, mode, self.store.is_daemon_running()))
+                stop.set()
+        with patch.object(cli, "_client", return_value=self.clients[wake.OFFICIAL]), \
+             patch.object(cli, "_binding") as binding, patch.object(cli, "build_fork_codex_binding"), \
+             patch.object(cli, "fork_worker", side_effect=observe), patch.object(cli, "WakePoll"), \
+             patch.object(Scheduler, "dispatch_next", side_effect=AssertionError):
+            binding.return_value.check_instance.return_value = ("unchecked", None)
+            cli._observe(cfg, self.store, False, "resume", dev_wake=True)
+        fork = wake.fork_store(self.store)
+        self.assertEqual(observed, [(fork.directory, False, "observe", True)])
+        self.assertFalse(fork.is_daemon_running() or self.store.is_daemon_running())

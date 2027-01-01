@@ -1,6 +1,7 @@
 """Isolated 3102 wake lifecycle with real native readers and strict frame construction."""
 from datetime import UTC, datetime
 import json
+import os
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
@@ -120,6 +121,44 @@ class AntigravityWakeTest(unittest.TestCase):
             self.assertEqual(self.wx.call_count, i+1)
             self.assertIn("3102 Antigravity", self.wx.call_args.args[1])
 
+    @patch.dict(os.environ, AUTORESEARCH_COLAB_DIAGNOSIS_WAKE="1")
+    def test_strict_diagnosis_and_repair_turn(self):
+        self.selection["permissionMode"] = "bypassPermissions"
+        self.register()
+        self.view.update(target_kind="group", diagnosis_capable=True, target_status="NEEDS_AGENT",
+                         reason=dict(code="AGENT_DIAGNOSIS_READY"), wake_kind="diagnose_failure")
+        self.assertEqual(self.poll()["status"], "intent")
+        frame = json.loads(self.socket.send.call_args.args[0])
+        self.assertIn("group=one", frame["content"])
+        self.assertEqual(frame["strictAntigravityResume"]["permissionMode"], "bypassPermissions")
+        self.native_turn(6, self.now+.2, frame["content"])
+        self.now += 3
+        self.assertEqual(self.poll()["status"], "confirmed")
+        self.assertIn("开始异常诊断", self.wx.call_args.args[1])
+        self.register(6)
+        self.view.update(wake_kind="continue_research", diagnosis_capable=True)
+        self.assertEqual(self.poll()["status"], "intent")
+        frame = json.loads(self.socket.send.call_args.args[0])
+        self.assertEqual(frame["strictAntigravityResume"]["nativeStep"], 6)
+        self.native_turn(12, self.now+.2, frame["content"])
+        self.assertEqual(self.poll()["status"], "confirmed")
+        self.assertEqual(self.socket.send.call_count, 2)
+
+    @patch.dict(os.environ, AUTORESEARCH_COLAB_DIAGNOSIS_WAKE="1")
+    def test_diagnosis_invalidated_at_last_idle_check(self):
+        self.register()
+        self.view.update(diagnosis_capable=True, target_status="NEEDS_AGENT",
+                         reason=dict(code="AGENT_DIAGNOSIS_READY"), wake_kind="diagnose_failure")
+
+        def invalidate(app):
+            self.view = dict(self.view, request_status="INVALIDATED")
+            return True
+
+        self.client.idle_without_approvals.side_effect = invalidate
+        self.assertEqual(self.poll()["status"], "cancelled")
+        self.socket.send.assert_not_called()
+        self.wx.assert_not_called()
+
     def test_bypass_revocation_and_pending_approval(self):
         self.selection["permissionMode"] = "bypassPermissions"
         self.register()
@@ -180,3 +219,46 @@ class AntigravityWakeTest(unittest.TestCase):
         self.selection["effort"] = "low"
         self.assertEqual(self.poll()["status"], "cancelled")
         self.socket.send.assert_not_called()
+
+    def check_exact(self, *, diagnosis=False, isolated=False, legacy=False):
+        self.register()
+        if diagnosis:
+            self.view.update(diagnosis_capable=True, target_status="NEEDS_AGENT",
+                             reason=dict(code="AGENT_DIAGNOSIS_READY"), wake_kind="diagnose_failure")
+        mode = "resume" if isolated else "auto"
+        if isolated:
+            self.cfg.resume_session_ids.append("TEST")
+        self.assertEqual(self.poll(mode)["status"], "intent")
+        if legacy:
+            with self.store.edit() as state:
+                job = state["wakes"][self.rid]
+                del job["wake_kind"], job["template_version"]
+        body = json.loads(self.socket.send.call_args.args[0])["content"]
+        initial = self.log.read_bytes()
+        for content in ("引用 " + body, body + " 请解释", '"' + body + '"', body[:-2] + "xx]",
+                        "<USER_REQUEST>\n" + body + " 引用\n</USER_REQUEST>",
+                        "<USER_REQUEST>\n" + body + "\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nmeta\n"
+                        "</ADDITIONAL_METADATA>\n引用"):
+            self.log.write_bytes(initial)
+            self.native_turn(6, self.now+.1, content)
+            self.assertEqual(self.poll(mode)["status"], "intent")
+            self.wx.assert_not_called()
+        self.log.write_bytes(initial)
+        wrapped = "<USER_REQUEST>\n" + body + "\n</USER_REQUEST>"
+        if diagnosis:
+            wrapped += "\n<ADDITIONAL_METADATA>\nmeta\n</ADDITIONAL_METADATA>"
+        self.native_turn(6, self.now+.1, wrapped)
+        self.assertEqual(self.poll(mode)["status"], "confirmed")
+        self.assertEqual(self.socket.send.call_count, 1)
+        self.assertEqual(self.wx.call_count, int(not isolated))
+
+    def test_exact_legacy(self):
+        self.check_exact(legacy=True)
+
+    @patch.dict(os.environ, AUTORESEARCH_COLAB_DIAGNOSIS_WAKE="1")
+    def test_exact_diagnosis(self):
+        self.check_exact(diagnosis=True)
+
+    @patch.dict(os.environ, AUTORESEARCH_COLAB_DIAGNOSIS_WAKE="1")
+    def test_exact_test_marker(self):
+        self.check_exact(isolated=True, diagnosis=True)
