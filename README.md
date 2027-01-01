@@ -72,11 +72,13 @@ python -m cloudcli_autoresume check --auto-ready
 
 ## AutoResearch Colab 任务完成后的原会话接续
 
-本机已于 2026-12-30 在现有 PM2 单实例 `cloudcli-autoresume` 中启用三个入口的科研接续。新安装仍默认关闭。官方 3001 Codex（1.37.15）、新版 3102 Codex 和 Antigravity（fork 2.37.1，agy 1.6.6）均通过模拟训练完成事件和真实隔离会话接续验收。生产轮询已验证，真实 GPU 多轮闭环和科研接续微信送达留待正式任务验证。
+本站在现有 PM2 单实例 `cloudcli-autoresume` 上启用三类科研接续，新安装默认关闭。3001 Codex、3102 Codex 与 3102 Antigravity 均验证了真实隔离会话的正常接续、异常诊断和暂停评估。训练与暂停由模拟平台产生，暂停验收只要求固定回复。
 
-**发起长任务。** 从侧车已经观察的新轮次开始，在原主对话中直接提交。运行根须可写，执行环境须允许后台接管。在 AutoResearch 项目目录用 `./bin/researchctl external-colab-watcher-service status` 检查。实测 Codex 普通工作区沙箱能写正式根，但隔离的 PID 命名空间会阻止后台接管。Antigravity 普通沙箱使用可写临时根完成了验收，正式根写入和后台接管仍待实测。
+2027-01-01，3102 Antigravity 在生产环境完成两次串行真实 T4 技术验收。首次遇到预设的验证末批越界，原会话收到 `diagnose_failure`，局部修复、验证后关联重训一次并重新登记。第二次完成训练、Drive 归档和唯一导入，原会话收到 `continue_research`。两次原生启动均已确认，通知记录为 `sent`。这项 `validation` 验收不证明任意故障都能修复。两路 Codex 同等生产链、真实 GPU 的 `assess_pause` 和微信手机实收仍待自然观察。
 
-确认 Watcher 或组协调器已接管后，由主 Agent 在提交的同一用户轮次按 `colab-wake.v1` 登记单卡任务或整组。核对 `REGISTERED` 和目标，保留请求号并正常结束本轮，之后可以关闭网页。登记失败时在原对话手动继续，切勿为补登记重提训练。
+**发起长任务。** 从侧车已观察的新轮次开始，在原主对话中直接提交或实际恢复整项任务。在 AutoResearch 项目目录用 `./bin/researchctl --root ROOT external-colab-watcher-service status` 检查当前执行环境。根可写和允许后台接管要分别确认。曾观察到 Codex 工作区可写但 PID 命名空间阻止接管。Antigravity 在普通沙箱用可写临时根完成隔离验收，在当次 `bypassPermissions` 下实证正式根写入和后台接管。日常按原权限核验，不要求统一提权。
+
+确认 Watcher 或组协调器接管后，主 Agent 在同一原生用户轮次按原根登记单任务或整组。核对 `REGISTERED`、来源、目标、两项能力及请求号，保存交接，正常结束本轮，不轮询。`INLINE` 在当前轮处理。来源不明、未绑定或登记失败时保留原任务，提示在原对话人工核对。旧等待不补签，禁止为登记重投。
 
 ```bash
 ctl=/home/research/workspace/projects/AutoResearch/bin/researchctl
@@ -94,7 +96,7 @@ root=/home/research/workspace/projects/AutoResearch/.autoresearch
 - Codex 要求前台运行、网页项目与会话、原生轮次、设置一致，原轮正常结束。官方简化的 `complete` 事件需同时核对完整前台事件流、原生同轮工作和正常结束记录。缺失运行、镜像或权限证据时暂停。两端人工接管或设置变化会终止原等待。原生发送前复查和服务器接纳之间仍存在竞争窗口。
 - 主入口 `.venv/bin/python -B -m cloudcli_autoresume status --json` 的 `wake_poll` 显示上次轮询的模式、入口、运行根读取状态和预览。`scenarios.*.auto_ready` 只表示额度恢复就绪程度。`wake_poll.roots` 中对应根为 `ok` 且没有待办时属于正常空闲。`wakes` 按请求号显示 `waiting / ready / intent / confirmed / cancelled / unknown`。发送前持久化意图，断线或重启后只按固定消息和紧邻后继轮次对账。`confirmed` 表示新一轮已开始。若结果未知，先核对原会话与科研记录，禁止重复提交训练。同一原生轮次最多派发一次。
 - 正式 `auto` 模式下启用 `wechat_enabled` 时，侧车通过现有 Go-WXPush 单独通知科研接续结果。确认开始时通知一次，超过 `confirmation_timeout` 仍未确认时提醒人工核对，后续确认可再通知成功。通知送达不明时不重发。观察、预演和隔离验收均不发科研微信。原有训练完成、额度和 Hooks 通知保持原规则。
-- `cancel wake-…` 只取消侧车已发现且尚未派发的等待。也可用 `"$ctl" --root "$root" external-colab-wake-cancel PROJECT --request-id REQUEST_ID` 撤销科研登记。两种操作均不停止训练。科研侧不记录侧车派发结果。
+- `cancel wake-…` 只取消侧车已发现且尚未派发的等待。也可用 `"$ctl" --root "$root" external-colab-wake-cancel PROJECT --request-id REQUEST_ID` 撤销科研登记。两种操作均不停止训练。科研侧不记录侧车派发结果。已确认的请求仍可能出现在科研端 pending，先按请求号对照 `wakes`，不为清空列表而取消。
 - **关闭全部科研接续**。将私有配置中的 `wake_entries` 改回 `[]`，在获准的维护窗口按原模式重启现有 `cloudcli-autoresume` 单实例。保留状态文件、额度恢复和通知配置。关闭后仍需手动核对在途请求。
 
 ### Colab 异常诊断和保护性暂停评估接续（新安装默认关闭）
@@ -111,7 +113,7 @@ root=/home/research/workspace/projects/AutoResearch/.autoresearch
 
 `WAITING`、`RELEASE_UNCONFIRMED`、结算待定、缺失、不匹配或未知时保留候选等待。Watcher 或组协调器负责异常、暂停和资源告警。侧车区分已开始科研接续、异常诊断和暂停评估，未确认或无法派发时提示核对。合格暂停持续缺证、派发持续受阻达 `confirmation_timeout` 时复查后按请求和通知类别提醒一次。明确缺失的 Codex 网页会话立即提示。用户主动接管、取消时静默。收到提醒后，先在原根核对 `external-colab-wake-status` 和侧车 `status --json`。手动接续前用侧车 `cancel wake-…` 停止未派发等待。已发结果未知时先核对原生轮次，不补发、不重提。
 
-原 Agent 按 autoresearch Skill 核实归属、审批、算力限制及修复次数，负责处置通知。计算已完成时先救回归档或导入。仅异常诊断的关联修复使用 `--repair-of RID --root-cause CAUSE`。暂停评估须核对首次 `finalize_decision` 和实际停止原因、恢复点、原任务上限和账本。禁止自动续训、修复、换 ID 重投或扩大授权、预算、代数、截止与协议。上限为 1 且已达时停下通知用户。无新依据不重复评估或登记。另行获准处置后按新交接替代或取消旧等待，新请求须重新取得本轮前台证据。侧车不读科研日志正文、不修改科研事件、不分配算力。
+原 Agent 按 autoresearch Skill 核实归属、审批、算力限制及修复次数，负责处置通知。计算已完成时先救回归档或导入。仅获准的课题内部问题可最小修复并验证。自动修复申请算力须带 `--repair-of RID --root-cause CAUSE`。同根因最多一次，整链最多两次，任务更严限制优先。保留已完成的成员，新接管后同轮重新登记。共享故障、责任不明、缺审批或到限时保留证据，停止新增计算并微信通知。暂停评估须核对首次 `finalize_decision` 和实际停止原因、恢复点、原任务上限和账本。禁止自动续训、修复、换 ID 重投或扩大授权、预算、代数、截止与协议。上限为 1 且已达时停下通知用户。无新依据不重复评估或登记。另行获准处置后按新交接替代或取消旧等待，新请求须重新取得本轮前台证据。侧车不读科研日志正文、不修改科研事件、不分配算力。
 
 **故障与回执**。聚合查询失败、部分不可用或未列出已知等待时，先处理各根正常返回的登记，再按上次游标每根每轮最多选两个已知等待查 status。派发前仍须再查 status，不使用缓存就绪。两条查询持续不可用达到 `confirmation_timeout` 后，在下一次轮到该请求时中性提醒一次，能确认取消、替代或人工接管则静默。未曾发现的登记需等 pending 恢复。每次只读调用仍限 5 秒。
 
