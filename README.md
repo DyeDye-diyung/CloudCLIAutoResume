@@ -97,7 +97,7 @@ root=/home/research/workspace/projects/AutoResearch/.autoresearch
 - `cancel wake-…` 只取消侧车已发现且尚未派发的等待。也可用 `"$ctl" --root "$root" external-colab-wake-cancel PROJECT --request-id REQUEST_ID` 撤销科研登记。两种操作均不停止训练。科研侧不记录侧车派发结果。
 - **关闭全部科研接续**。将私有配置中的 `wake_entries` 改回 `[]`，在获准的维护窗口按原模式重启现有 `cloudcli-autoresume` 单实例。保留状态文件、额度恢复和通知配置。关闭后仍需手动核对在途请求。
 
-### Colab 异常诊断接续（新安装默认关闭）
+### Colab 异常诊断和保护性暂停评估接续（新安装默认关闭）
 
 沿用 `colab-wake.v1` 和 `purpose=continue_research`。新登记通过 pending 发现。已持久化的等待在 pending 不可用或未列出时，可用单请求 status 取得最新决定。只有原发起轮正常结束、前台和原生证据一致，且发送前再次查询 status 核验通过，才向原入口派发。因此故障恢复路径须通过两次最新 status 核验。
 
@@ -105,12 +105,13 @@ root=/home/research/workspace/projects/AutoResearch/.autoresearch
 | --- | --- | --- | --- |
 | COMPLETE | RESEARCH_READY | continue_research（旧响应可省略） | 核对结果后继续科研 |
 | NEEDS_AGENT | AGENT_DIAGNOSIS_READY | diagnose_failure（必填） | 仅诊断，须新登记含 `diagnosis_capable=true` 且已开启诊断 |
+| PAUSED | PAUSE_ASSESSMENT_READY | assess_pause | 仅评估，须双能力、允许的系统原因和有效诊断开关 |
 
-等待期间无需指定类型。`WAITING`、`RELEASE_UNCONFIRMED` 和未结清、缺失或不匹配的结算证据继续核对。单凭 `TARGET_` 前缀不取消。暂停、取消、替代、失效、未绑定、原轮直接处理的 `INLINE` 以及未知组合均不派发。仅首次发现时已带诊断能力的登记能进入诊断，旧本地等待只接续正常完成。类型或目标变化时放弃本次发送。意图保存 `wake_kind`、`template_version` 和隔离模式，确认时使用发送时的模板。历史意图两字段都缺失时沿用旧原文。已发送后即使类型变化、开关关闭或程序重启，也只对账。
+双能力要求新交接登记和侧车首次发现时均有布尔 `diagnosis_capable=true` 和 `pause_assessment_capable=true`，派发前再次核验。旧登记不补签。09 版登记继续支持原有正常与诊断路径。等待阶段不把类型或原因绑定为登记身份。只有 AutoResearch 证实系统保护、释放和账本结清，且当前 `pause_cause` 为 `MAX_GENERATIONS`、`LIFECYCLE_FINALIZE` 或 `PLATFORM_RETRIES_EXHAUSTED` 时才可评估。用户暂停、取消、替代、失效、未绑定、`INLINE` 和未知组合均不派发。发送前原因、类型、身份或有效性变化时放弃本次发送。意图保存 `wake_kind`、`template_version` 和隔离模式，确认时使用发送时的模板。历史意图两字段都缺失时沿用旧原文。已发送后即使类型变化、开关关闭或程序重启，也只对账。
 
-Watcher 或组协调器负责异常和资源告警。侧车只通知原生对话已开始诊断或科研接续、未确认以及无法派发。找不到前台运行或发送预检持续失败达 `confirmation_timeout` 时提醒一次，明确缺失的 Codex 网页会话立即提示。提醒前复查登记，取消或替代时静默，尚未就绪时仅提示会话丢失。收到未派发提醒后，先在原根核对 `external-colab-wake-status` 和侧车 `status --json`。如要手动接续，用侧车 `cancel wake-…` 停止未派发等待，核实未启动后在原对话继续。已发结果未知时先核对原生轮次，不补发、不重提。用户主动接管、取消时不发失败提醒。
+`WAITING`、`RELEASE_UNCONFIRMED`、结算待定、缺失、不匹配或未知时保留候选等待。Watcher 或组协调器负责异常、暂停和资源告警。侧车区分已开始科研接续、异常诊断和暂停评估，未确认或无法派发时提示核对。合格暂停持续缺证、派发持续受阻达 `confirmation_timeout` 时复查后按请求和通知类别提醒一次。明确缺失的 Codex 网页会话立即提示。用户主动接管、取消时静默。收到提醒后，先在原根核对 `external-colab-wake-status` 和侧车 `status --json`。手动接续前用侧车 `cancel wake-…` 停止未派发等待。已发结果未知时先核对原生轮次，不补发、不重提。
 
-原 Agent 依据 autoresearch Skill 核实归属、审批、算力限制及修复次数，负责处置通知。计算已完成时先救回归档或导入。自动修复使用 `--repair-of RID --root-cause CAUSE`。重新执行或显式续训由后台接管后，在诊断轮次重新登记单卡或整组，由 AutoResearch 通知再次交接。新请求须重新取得本轮前台证据。侧车不读日志正文、不修改科研事件、不分配算力。
+原 Agent 按 autoresearch Skill 核实归属、审批、算力限制及修复次数，负责处置通知。计算已完成时先救回归档或导入。仅异常诊断的关联修复使用 `--repair-of RID --root-cause CAUSE`。暂停评估须核对首次 `finalize_decision` 和实际停止原因、恢复点、原任务上限和账本。禁止自动续训、修复、换 ID 重投或扩大授权、预算、代数、截止与协议。上限为 1 且已达时停下通知用户。无新依据不重复评估或登记。另行获准处置后按新交接替代或取消旧等待，新请求须重新取得本轮前台证据。侧车不读科研日志正文、不修改科研事件、不分配算力。
 
 **故障与回执**。聚合查询失败、部分不可用或未列出已知等待时，先处理各根正常返回的登记，再按上次游标每根每轮最多选两个已知等待查 status。派发前仍须再查 status，不使用缓存就绪。两条查询持续不可用达到 `confirmation_timeout` 后，在下一次轮到该请求时中性提醒一次，能确认取消、替代或人工接管则静默。未曾发现的登记需等 pending 恢复。每次只读调用仍限 5 秒。
 
@@ -119,41 +120,41 @@ Watcher 或组协调器负责异常和资源告警。侧车只通知原生对话
 **离线复现**。在开发副本根目录运行。测试使用临时根、模拟平台、模拟网关与通知。第一条经真实侧车 main、配置解析和进程锁启动一次隔离轮询，使用相邻开发版的真实 pending、status 子进程。第二条覆盖两份 wake 测试模块，`AUTORESEARCH_TEST_DIR` 只供测试夹具使用。
 
 ```bash
-PYTHONPATH=tests .venv/bin/python -B -m unittest -v test_autoresearch_wake.WakeTest.test_dev_wake_entry
+PYTHONPATH=tests .venv/bin/python -B -m unittest -v test_autoresearch_wake.WakeTest.test_dev_wake_pause
 AUTORESEARCH_TEST_DIR="$PWD/../AutoResearch-dev" .venv/bin/python -B -m unittest discover -s tests -p 'test_*wake.py' -v
 ```
 
 **另行授权后的真实 TEST 操作**。以下命令会连接原生入口，离线测试不执行。普通 `resume` 不启动内置 fork 观察线程，单独 `--instance antigravity` 只观察自身且不运行 WakePoll。使用主进程的 `--dev-wake` 连续模式，一次启动覆盖两端。它固定使用当前源码相邻的 `AutoResearch-dev/bin/researchctl`，不接收请求提供的路径。CLI 缺失、不可执行或指向别处时拒绝启动。该选项不允许 auto、服务日志模式或独立 fork 入口。正式 auto 保持生产路径。
 
-1. 另建专用 TEST 会话并核对准确网页 app ID、双端认证、模型权限及 3102 严格能力。每次验收仅列出本次允许的会话。使用新临时状态及独立可写运行根，确保生产侧车未配置此根。先在同一终端设置相应 ID 环境变量，以下示例同时覆盖两个 3102 入口。使用经核准的模拟平台，关闭其通知和 AutoResearch 测试通知，侧车微信在临时配置内关闭。
+1. 另建专用 TEST 会话并核对准确网页 app ID、双端认证、模型权限及 3102 严格能力。每次验收仅列出本次允许的会话。使用新临时状态及独立可写运行根，确保生产侧车未配置此根。先将 `TEST_WORKSPACE` 设为两个隔离开发副本的共同父目录，并在同一终端设置相应 ID 环境变量，以下示例覆盖三个入口。使用经核准的模拟平台，关闭其通知和 AutoResearch 测试通知，侧车微信在临时配置内关闭。
 
 ```bash
-cd /home/research/workspace/outputs/AutoResearch-Colab-Diagnosis-Wake/CloudCLIAutoResume-dev
-: "${FORK_CODEX_TEST_ID:?}" "${FORK_AGY_TEST_ID:?}"
-case "$FORK_CODEX_TEST_ID$FORK_AGY_TEST_ID" in *[!A-Za-z0-9_-]*) exit 1;; esac
+cd "${TEST_WORKSPACE:?}/CloudCLIAutoResume-dev"
+: "${OFFICIAL_TEST_ID:?}" "${FORK_CODEX_TEST_ID:?}" "${FORK_AGY_TEST_ID:?}"
+case "$OFFICIAL_TEST_ID$FORK_CODEX_TEST_ID$FORK_AGY_TEST_ID" in *[!A-Za-z0-9_-]*) exit 1;; esac
 work=$(mktemp -d)
 mkdir -m 700 "$work/state" "$work/rt"
 printf '临时验收目录 %s\n' "$work"
 cat > "$work/test.json" <<EOF
 {"state_dir":"$work/state","wake_roots":["$work/rt"],"antigravity_enabled":true,
- "wechat_enabled":false,"wake_entries":["fork_codex","fork_antigravity"],
- "resume_session_ids":["$FORK_CODEX_TEST_ID","$FORK_AGY_TEST_ID"]}
+ "wechat_enabled":false,"wake_entries":["production_codex","fork_codex","fork_antigravity"],
+ "resume_session_ids":["$OFFICIAL_TEST_ID","$FORK_CODEX_TEST_ID","$FORK_AGY_TEST_ID"]}
 EOF
 AUTORESEARCH_COLAB_DIAGNOSIS_WAKE=1 .venv/bin/python -B -m cloudcli_autoresume \
   --config "$work/test.json" run --mode resume --dev-wake
 ```
 
-2. 保持前台运行，不加 `--once`。主进程持有临时主锁并唯一派发 TEST，内置 fork 线程以 observe 持有同一状态根下的 antigravity 子锁，观察 3102 Codex 和 Antigravity。隔离入口关闭额度派发。不要另起观察器或指向生产状态。另一个终端用同一配置的 `status --json` 及 `status --instance antigravity --json` 确认双端已开始观察、轮询 CLI 与根正确。确认观察就绪后在两个 TEST 入口分别开始新的前台轮次，在同轮使用开发版模拟提交和登记，统一设置诊断开关并使用上述临时 rt。核对登记来源、前台 run、原生 turn 或用户步及正常结束记录。
-3. 保持观察至自动诊断轮次结束，在临时子状态的 `wake_runs` 核对相同网页 ID、新 run、正确线程、完整覆盖及结束证据。当前固定隔离模板只允许回复 TEST 标记，最多验证首轮派发、确认及后继前台观察。连续两轮真实验收另需获准的隔离测试模板与模拟执行入口，允许诊断轮在结束前调用配套开发版进行关联修复、模拟新执行并同轮登记。必须核对新登记原生 turn 或用户步正是自动诊断轮，前台时间覆盖登记，再模拟完成并确认第二次接续。不能插入人工轮次代替，也不得切换为 auto 绕开限制。
+2. 保持前台运行，不加 `--once`。主进程持有临时主锁并唯一派发 TEST，内置 fork 线程以 observe 持有同一状态根下的 antigravity 子锁，观察 3102 Codex 和 Antigravity。隔离入口关闭额度派发。不要另起观察器或指向生产状态。另一个终端用同一配置的 `status --json` 及 `status --instance antigravity --json` 确认双端已开始观察、轮询 CLI 与根正确。确认观察就绪后在三个 TEST 入口分别开始新的前台轮次，在同轮使用开发版模拟提交和登记，统一设置诊断开关并使用上述临时 rt。核对登记来源、前台 run、原生 turn 或用户步及正常结束记录。
+3. 隔离验收另获授权后，使用配套模拟平台产生符合条件的保护性暂停。核对同一请求仅向原会话派发一次、紧邻原生后继轮次及侧车 `confirmed`，并单独核对模型实际回复 `PAUSE_ASSESSMENT_TEST_OK`。隔离模板禁止调用工具和输出任务状态标记，只验证接续。不得人工插入继续消息或切为 auto。3001 查临时主状态，3102 查临时子状态的 `wake_runs`。
 4. 核对未决意图后用 Ctrl-C 退出，确认主锁和子锁均已释放。存在未知回执时保留临时状态，原配置重启只对账。确认结清后按授权清理专属临时目录，不处理生产状态或服务。
 
 **本站启用与回退**
 
-1. 保留原状态，先更新并按原模式重启现有单实例侧车，再发布兼容的 AutoResearch CLI、执行入口和 Skill。核对正常等待和在途意图。旧侧车可能把 `TARGET_DIAGNOSIS_DISABLED` 当成永久取消。
+1. 保留原状态，先更新并按原模式重启现有单实例侧车，再发布兼容的 AutoResearch CLI、执行入口和 Skill。核对正常等待和在途意图。09 旧侧车会把新 `PAUSED` 永久取消，禁止先升级科研端。09 已启用的部署沿用下述配置，无需重复写入。
 2. 在 `~/.config/cloudcli-autoresume/config.json` 设置 `"wake_diagnosis_enabled": true`，仅用于 `auto`。在维护窗口执行 `pm2 restart cloudcli-autoresume`，沿用已保存的 auto 模式，不传入当前终端环境。核对新的 `wake_poll.diagnosis_enabled`、三个入口和正式根。
 3. 再将正式根绝对路径写入 `~/.config/autoresearch/colab-diagnosis-root`，用独立的 `external-colab-wake-pending` 查看 `data.diagnosis_enabled`。仅启用后的新交接适用。两端分别读取本机配置，日常命令无需设置变量。显式 `AUTORESEARCH_COLAB_DIAGNOSIS_WAKE` 优先，只有 `1` 开启，侧车的显式环境会由 pending 和 status 子进程继承。
 
-**仅撤回诊断**。本站将侧车配置的 `wake_diagnosis_enabled` 改为 false，在安全窗口重启该实例，确认新轮询已停发诊断。保留 `wake_entries`、状态、认证和额度恢复配置。核对 `intent/unknown`，再移走科研端的 `colab-diagnosis-root` 文件。故障回退保留全部等待。仅在另获授权放弃某项等待时执行 `external-colab-wake-cancel`。重新启用前核对尚未撤销的诊断等待。保留新版事件读取及模板对账代码，避免旧版本误读新增事件或在途消息。
+**撤回扩展，保留正常科研接续**。本站将侧车配置的 `wake_diagnosis_enabled` 改为 false，在安全窗口重启该实例，排除环境覆盖并确认新轮询已停发诊断和暂停评估。保留 `wake_entries`、状态、认证和额度恢复配置。核对 `intent/unknown`，再移走科研端的 `colab-diagnosis-root` 文件。故障回退保留全部等待。仅在另获授权放弃某项等待时执行 `external-colab-wake-cancel`。重新启用前核对尚未撤销的诊断和暂停评估等待。保留新版事件读取及模板对账代码，避免旧版本误读新增事件或在途消息。两种扩展共用开关。仅停某项暂停评估可按授权取消该请求。需全局保留诊断而撤回暂停时，先停止新暂停能力签发并保留兼容读取，处理存量等待和意图后才能撤回侧车暂停分支。不可直接降级到 09 或删除侧车状态。
 
 ## PM2 管理
 

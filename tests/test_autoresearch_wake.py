@@ -30,6 +30,11 @@ DIAGNOSIS = dict(diagnosis_capable=True, target_status="NEEDS_AGENT", ready=True
                  reason=dict(code="AGENT_DIAGNOSIS_READY"), wake_kind="diagnose_failure")
 
 
+PAUSE = dict(diagnosis_capable=True, pause_assessment_capable=True, target_status="PAUSED", ready=True,
+             reason=dict(code="PAUSE_ASSESSMENT_READY"), wake_kind="assess_pause", pause_cause="MAX_GENERATIONS")
+EXAMPLES = wake.DEV_CONTROL.parents[2] / "10A-examples.json"
+
+
 class WakeTest(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
@@ -151,6 +156,241 @@ class WakeTest(unittest.TestCase):
         if mode in ("dry-run", "observe"):
             return state["wake_poll"]["preview"][self.rid]
         return state.get("wakes", {}).get(self.rid)
+
+    @unittest.skipUnless(EXAMPLES.is_file(), "requires 10A examples")
+    @patch.dict(os.environ, AUTORESEARCH_COLAB_DIAGNOSIS_WAKE="1")
+    def test_pause_contract_examples(self):
+        cases = json.loads(EXAMPLES.read_text())["cases"]
+        self.assertEqual(len(cases), 17)
+        valid = {"complete": wake.CONTINUE, "training-error": wake.DIAGNOSE,
+                 "waiting-max-generations": None, "settling": None, "disabled-max-generations": None,
+                 "max-generations": wake.ASSESS, "lifecycle-finalize": wake.ASSESS,
+                 "platform-single": wake.ASSESS, "platform-sharded_task": wake.ASSESS,
+                 "platform-experiment_group": wake.ASSESS}
+        self.assertTrue(valid.keys() <= cases.keys())
+        for case, example in cases.items():
+            with self.subTest(case=case):
+                view = example["status"]
+                if case in valid:
+                    self.assertEqual(example["pending"]["requests"], [view])
+                    wake.identity(view["runtime_root"], view)
+                    self.assertEqual(wake.ready(view), valid[case])
+                else:
+                    self.assertFalse(example["pending"]["requests"])
+                    with self.assertRaises(wake.Hold) as stop:
+                        wake.ready(view)
+                    self.assertEqual(stop.exception.status, "cancelled")
+
+    @patch.dict(os.environ, AUTORESEARCH_COLAB_DIAGNOSIS_WAKE="1")
+    def test_pause_rejects_noncanonical_and_old_wait(self):
+        self.setup_run()
+        row = self.rows[0]
+        for key, values in {
+                "pause_cause": [None, "USER_PAUSE", "UNKNOWN", "BUDGET_EXHAUSTED", "H100"],
+                "diagnosis_capable": [None, False, 1], "pause_assessment_capable": [None, False, 1],
+                "target_status": ["PAUSING", "UNKNOWN", "NEEDS_AUTH", "CANCELLED", "BUDGET_EXHAUSTED"],
+                "reason": [dict(code="TARGET_PAUSED"), dict(code="RELEASE_UNCONFIRMED")],
+                "request_status": ["SUPERSEDED", "INVALIDATED", "INLINE", "CANCELLED"],
+                "ready": [False, 1], "wake_kind": [None, wake.DIAGNOSE]}.items():
+            for value in values:
+                with self.subTest(key=key, value=value):
+                    candidate = dict(row, **PAUSE)
+                    if value is None:
+                        del candidate[key]
+                    else:
+                        candidate[key] = value
+                    try:
+                        self.assertIsNone(wake.ready(candidate))
+                    except wake.Hold as stop:
+                        self.assertEqual(stop.status, "cancelled")
+        row.update(diagnosis_capable=True, ready=False, target_status="RUNNING", reason=dict(code="WAITING"))
+        self.assertEqual(self.poll()["status"], "waiting")
+        row.update(PAUSE)
+        self.assertEqual(self.poll()["reason"], "legacy_registration")
+        self.assertEqual(self.poll()["status"], "cancelled")
+        self.assertFalse(self.gw.received_sends)
+
+    @patch.dict(os.environ)
+    def test_pause_official_wait_fallback_and_notice(self):
+        os.environ.pop(wake.DIAGNOSIS_FLAG, None)
+        self.setup_run(wake.OFFICIAL)
+        self.config = replace(self.config, wechat_enabled=True, wake_diagnosis_enabled=True)
+        row = self.rows[0]
+        row.update(diagnosis_capable=True, pause_assessment_capable=True, ready=False,
+                   target_status="RUNNING", reason=dict(code="WAITING"), logs="PRIVATE_TEST")
+        job = self.poll()
+        self.assertEqual(job["status"], "waiting")
+        reg = job["registration"]
+        row.update(target_status="PAUSED", pause_cause="MAX_GENERATIONS")
+        for code in sorted(wake.PAUSE_PENDING):
+            row.update(reason=dict(code=code))
+            self.assertEqual(self.poll()["reason"], "pause_evidence_unverified")
+        self.wx.assert_not_called()
+        self.now += 121
+        self.poll()
+        self.poll()
+        self.wx.assert_called_once()
+        self.assertIn("尚未派发", self.wx.call_args.args[1])
+        row.update(PAUSE)
+        with patch.dict(os.environ, AUTORESEARCH_COLAB_DIAGNOSIS_WAKE="0"):
+            self.assertEqual(self.poll()["status"], "waiting")
+        self.control.side_effect = lambda root, *a: (dict(self.read(root, *a), diagnosis_enabled=False)
+            if a[0].endswith("pending") else self.read(root, *a))
+        self.assertEqual(self.poll()["status"], "waiting")
+        self.assertFalse(self.gw.received_sends)
+
+        def offline(root, *args):
+            if args[0].endswith("pending"):
+                raise TimeoutError
+            return self.read(root, *args)
+
+        self.control.side_effect = offline
+        self.control.reset_mock()
+        self.gw.on_chat_send = self.receipt
+        job = self.poll()
+        self.assertEqual(sum(c.args[1].endswith("status") for c in self.control.call_args_list), 2)
+        self.assertEqual(job["registration"], reg)
+        self.assertEqual((job["status"], job["wake_kind"], job["pause_cause"]),
+                         ("confirmed", wake.ASSESS, "MAX_GENERATIONS"))
+        self.assertEqual(self.poll()["status"], "confirmed")
+        self.assertEqual(self.wx.call_count, 2)
+        self.assertIn("开始保护性暂停评估", self.wx.call_args.args[1])
+        frame, = self.gw.received_sends
+        self.assertEqual(frame["options"], dict(model="gpt-6.3-astra", effort="high", permissionMode="acceptEdits"))
+        for part in ("max_generations", "上限为 1", "停下通知用户", "不得使用 --repair-of", self.rid):
+            self.assertIn(part, frame["content"])
+        self.assertNotIn("PRIVATE_TEST", frame["content"])
+        self.assertFalse(self.mirror.received_sends)
+
+    @patch.dict(os.environ, AUTORESEARCH_COLAB_DIAGNOSIS_WAKE="1")
+    def test_pause_fork_late_receipt(self):
+        self.setup_run()
+        self.config = replace(self.config, wechat_enabled=True)
+        row = self.rows[0]
+        row.update(PAUSE, pause_cause="LIFECYCLE_FINALIZE")
+        job = self.poll()
+        self.assertEqual((job["status"], job["wake_kind"], job["template_version"]), ("intent", wake.ASSESS, 1))
+        frame, = self.gw.received_sends
+        self.assertEqual(frame["options"]["permissionMode"], "bypassPermissions")
+        self.wx.assert_not_called()
+        row.update(request_status="SUPERSEDED", wake_kind=wake.CONTINUE)
+        self.now += 121
+        with patch.dict(os.environ, AUTORESEARCH_COLAB_DIAGNOSIS_WAKE="0"):
+            self.receipt(dict(frame, content=wake.message(job["registration"], kind=wake.DIAGNOSE)))
+            self.assertEqual(self.poll()["status"], "unknown")
+            self.poll()
+            self.wx.assert_called_once()
+            self.assertIn("未确认", self.wx.call_args.args[1])
+            self.assertIn("保护性暂停评估", self.wx.call_args.args[1])
+            self.receipt(frame)
+            self.assertEqual(self.poll()["status"], "confirmed")
+            self.poll()
+        self.assertEqual(self.wx.call_count, 2)
+        self.assertEqual(len(self.gw.received_sends), 1)
+        self.assertFalse(self.mirror.received_sends)
+
+    @patch.dict(os.environ, AUTORESEARCH_COLAB_DIAGNOSIS_WAKE="1")
+    def test_pause_changed_before_claim_and_user_cancel(self):
+        self.setup_run()
+        self.config = replace(self.config, wechat_enabled=True)
+        row = self.rows[0]
+        row.update(PAUSE)
+        for change in (dict(pause_cause="LIFECYCLE_FINALIZE"), dict(ready=False),
+                       dict(target_id="other"), dict(request_status="CANCELLED")):
+            self.control.side_effect = lambda root, *args: (
+                self.read(root, *args) if args[0].endswith("pending") else dict(row, **change))
+            job = self.poll()
+            self.assertEqual(job["status"], "cancelled" if "request_status" in change else "waiting")
+        self.control.side_effect = self.read
+        self.now += 121
+        self.assertEqual(self.poll()["status"], "cancelled")
+        self.wx.assert_not_called()
+        self.assertFalse(self.gw.received_sends)
+
+    @patch.dict(os.environ, AUTORESEARCH_COLAB_DIAGNOSIS_WAKE="1")
+    def test_pause_pending_then_user_stop(self):
+        self.setup_run()
+        self.config = replace(self.config, wechat_enabled=True)
+        row = self.rows[0]
+        row.update(PAUSE, ready=False, reason=dict(code="SETTLEMENT_PENDING"))
+        self.assertEqual(self.poll()["status"], "waiting")
+        self.now += 121
+        row.update(request_status="INVALIDATED", reason=dict(code="TARGET_PAUSE"))
+        self.assertEqual(self.poll()["status"], "cancelled")
+        row.update(PAUSE, request_status="REGISTERED")
+        self.assertEqual(self.poll()["status"], "cancelled")
+        self.wx.assert_not_called()
+        self.assertFalse(self.gw.received_sends)
+
+    @patch.dict(os.environ, AUTORESEARCH_COLAB_DIAGNOSIS_WAKE="1")
+    def test_pause_evidence_and_missing_observation(self):
+        self.setup_run(external=True)
+        self.config = replace(self.config, wechat_enabled=True)
+        self.rows[0].update(PAUSE, ready=False, reason=dict(code="SETTLEMENT_UNKNOWN"))
+        self.assertEqual(self.poll()["reason"], "foreground_run_unverified")
+        self.now += 121
+        self.poll()
+        self.poll()
+        self.wx.assert_called_once()
+        self.assertIn("共享账本", self.wx.call_args.args[1])
+        self.assertFalse(self.gw.received_sends)
+
+    @patch.dict(os.environ, AUTORESEARCH_COLAB_DIAGNOSIS_WAKE="1")
+    def test_pause_evidence_recheck_outage_and_cancellation(self):
+        self.setup_run()
+        self.config = replace(self.config, wechat_enabled=True)
+        row = self.rows[0]
+        row.update(PAUSE, ready=False, reason=dict(code="RELEASE_UNCONFIRMED"))
+        self.poll()
+        self.now += 121
+
+        def failure(root, *args):
+            if args[0].endswith("status"):
+                raise TimeoutError
+            return self.read(root, *args)
+
+        self.control.side_effect = failure
+        self.poll()
+        self.poll()
+        self.wx.assert_called_once()
+        self.assertIn("无法核实登记", self.wx.call_args.args[1])
+        self.control.side_effect = lambda root, *a: (dict(row, request_status="CANCELLED")
+            if a[0].endswith("status") else self.read(root, *a))
+        self.poll()
+        self.wx.assert_called_once()
+        self.assertFalse(self.gw.received_sends)
+
+    @patch.dict(os.environ, AUTORESEARCH_COLAB_DIAGNOSIS_WAKE="1")
+    def test_pause_unknown_settlement_lost_web(self):
+        self.setup_run()
+        self.config = replace(self.config, wechat_enabled=True)
+        self.rows[0].update(PAUSE, ready=False, reason=dict(code="SETTLEMENT_UNKNOWN"))
+        with patch.object(self.clients[self.entry], "session_state", return_value=None):
+            self.assertEqual(self.poll()["status"], "cancelled")
+        self.wx.assert_called_once()
+        self.assertIn("原会话不可用", self.wx.call_args.args[1])
+        self.assertFalse(self.gw.received_sends)
+
+    @patch.dict(os.environ, AUTORESEARCH_COLAB_DIAGNOSIS_WAKE="1")
+    def test_pause_quota_approval_and_peer_takeover(self):
+        self.setup_run()
+        self.config = replace(self.config, wechat_enabled=True)
+        self.rows[0].update(PAUSE)
+        with self.store.edit() as state:
+            state["tasks"]["other"] = dict(session=dict(provider="codex", provider_id=self.thread), status="ready")
+        self.assertEqual(self.poll()["reason"], "quota_recovery_pending")
+        with self.store.edit() as state:
+            del state["tasks"]["other"]
+        with patch.object(self.clients[self.entry], "idle_without_approvals", return_value=False):
+            self.assertEqual(self.poll()["reason"], "approval_or_activity_pending")
+            self.now += 121
+            self.poll()
+            self.poll()
+        self.wx.assert_called_once()
+        self.assertIn("未能派发", self.wx.call_args.args[1])
+        self.mirror.sessions[self.thread]["effort"] = "medium"
+        self.assertEqual(self.poll()["status"], "cancelled")
+        self.assertFalse(self.gw.received_sends or self.mirror.received_sends)
 
     def test_official_unmetered_dry_run_restart_and_confirm(self):
         self.config = replace(self.config, wechat_enabled=True)
@@ -766,7 +1006,6 @@ class WakeTest(unittest.TestCase):
     @unittest.skipUnless(wake.DEV_CONTROL.is_file(), "requires sibling AutoResearch-dev")
     @patch.dict(os.environ, AUTORESEARCH_COLAB_DIAGNOSIS_WAKE="1")
     def test_dev_wake_entry(self):
-        from cloudcli_autoresume import __main__ as cli
         ar = wake.DEV_CONTROL.parents[1]
         with patch.object(sys, "path", [str(ar / "src"), str(ar / "tests"), *sys.path]):
             from test_colab_wake import WakeTests, ColabLongTaskWatcher
@@ -777,6 +1016,64 @@ class WakeTest(unittest.TestCase):
                     "--gpu", "T4")
         self.setup_run(wake.FORK, view=fixture.register())
         ColabLongTaskWatcher(fixture.rx, "topic", "one", **fixture.opts).run()
+        self.dev_entry(fixture, wake.DIAGNOSE, "DIAGNOSIS_TEST_OK")
+
+    @unittest.skipUnless(wake.DEV_CONTROL.is_file(), "requires sibling AutoResearch-dev")
+    @patch.dict(os.environ, AUTORESEARCH_COLAB_DIAGNOSIS_WAKE="1")
+    def test_dev_wake_pause(self):
+        ar = wake.DEV_CONTROL.parents[1]
+        with patch.object(sys, "path", [str(ar / "src"), str(ar / "tests"), *sys.path]):
+            from test_colab_wake import WakeTests, ColabLongTaskWatcher
+            from test_colab_lifecycle_and_watcher import ColabLifecycleAndWatcherTests
+            from autoresearch import colab_watcher as watcher, colab_wake
+        fixture = WakeTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        platform = ColabLifecycleAndWatcherTests()
+        self.addCleanup(platform.doCleanups)
+        platform.setUp()
+        fixture.rx = platform.research
+        fixture.store = fixture.rx.store("val-long")
+        case = "max-generations"
+        vm = platform._make_vm_client(case)
+        pkg = platform._build_parity_package_def(case, "runs/" + case)
+        pkg["experiment"]["config"]["hold_gen1_after_step"] = 2
+        path = fixture.base / (case + ".json")
+        path.write_text(json.dumps(pkg))
+        fixture.cli("submit", "val-long", "--task-id", case, "--package-file", str(path),
+                    "--gpu", "T4", "--max-generations", "1")
+        self.setup_run(wake.FORK, view=fixture.cli("wake-register", "val-long", "--task-id", case))
+        worker = ColabLongTaskWatcher(fixture.rx, "val-long", case, client_factory=lambda **_: vm,
+            drive_auth=platform.drive_mgr, http_request=platform.server.request, wxpush_enabled=False,
+            sleep_fn=fixture.opts["sleep_fn"])
+        inputs = watcher._finalize_inputs
+
+        def force(tel, *args):
+            values = inputs(tel, *args)
+            if ((tel.get("progress") or {}).get("global_step") or 0) >= 2:
+                values.update(estimated_checkpoint_bytes=62570495, conservative_upload_bps=131072.,
+                              bandwidth_source="sustained_slow")
+            return values
+
+        with patch.object(watcher, "_finalize_inputs", force):
+            worker.run()
+        state = fixture.store.replay()
+        task = state["colab_tasks"][case]
+        gen, = task["generations"]
+        self.assertEqual((task["status"], gen["status"], gen["cleanup"], gen["finalize_decision"]["global_step"]),
+                         ("PAUSED", "STOPPED_MAX_GENERATIONS", "STOPPED", 2))
+        ledger = fixture.rx.store(colab_wake.budget.OWNER)
+        events = sorted(ledger.events.glob("*.json"))
+        start = next(i for i, event in enumerate(events)
+                     if json.loads(event.read_text())["type"] == "colab_budget_finalized")
+        self.dev_entry(fixture, wake.ASSESS, "PAUSE_ASSESSMENT_TEST_OK", events[start:])
+        self.assertEqual((vm.new_count, len(vm.stops)), (1, 1))
+        self.assertEqual(fixture.store.replay(), state)
+        self.assertEqual(sorted(ledger.events.glob("*.json")), events)
+
+    def dev_entry(self, fixture, kind, marker, settlement=()):
+        from cloudcli_autoresume import __main__ as cli
+        ar = wake.DEV_CONTROL.parents[1]
         self.reader_patch.stop()
         config = self.root / "dev.json"
         config.write_text(json.dumps(dict(state_dir=str(self.store.directory), wechat_enabled=False,
@@ -791,20 +1088,57 @@ class WakeTest(unittest.TestCase):
             self.now = time.time()
             self.receipt(msg)
         self.gw.on_chat_send = accept
-        # Only native observation and account bindings are simulated. Real CLI parser,
-        # daemon lock, wake poll and both researchctl subprocesses run unmodified.
+        run, responses = subprocess.run, []
+
+        def capture(command, **kwargs):
+            result = run(command, **kwargs)
+            if "--root" in command:
+                responses.append((command, json.loads(result.stdout)["data"]))
+            return result
+
+        # Real CLI parser, daemon lock, wake poll and sibling researchctl subprocesses.
         with patch.object(cli, "_client", return_value=self.clients[wake.OFFICIAL]), \
              patch.object(cli, "_binding") as binding, patch.object(cli, "build_fork_codex_binding"), \
-             patch.object(subprocess, "run", wraps=subprocess.run) as calls:
+             patch.object(subprocess, "run", side_effect=capture):
             binding.return_value.check_instance.return_value = ("unchecked", None)
+            if settlement:
+                # Expose a prefix of the temporary fixture ledger only.
+                hidden = [(p, p.with_name(".tmp-" + p.name)) for p in settlement]
+                try:
+                    for src, dst in hidden:
+                        src.rename(dst)
+                    self.assertEqual(cli.main(args + ["resume"]), 0)
+                    (command, pending), = responses
+                    self.assertEqual(command[:4], [str(wake.DEV_CONTROL), "--root", str(fixture.rx.root),
+                                                   "external-colab-wake-pending"])
+                    waiting, = pending["requests"]
+                    self.assertEqual((waiting["request_id"], waiting["reason"]["code"]), (self.rid, "SETTLEMENT_PENDING"))
+                    self.assertIs(waiting["ready"], False)
+                    self.assertEqual(self.store.read()["wakes"][self.rid]["status"], "waiting")
+                    self.assertFalse(self.gw.received_sends)
+                    responses.clear()
+                finally:
+                    for src, dst in hidden:
+                        if dst.exists():
+                            dst.rename(src)
             self.assertEqual(cli.main(args + ["resume"]), 0)
-        commands = [call.args[0] for call in calls.call_args_list if "--root" in call.args[0]]
-        self.assertEqual([(c[0], c[3]) for c in commands], [
+        self.assertEqual([(c[0], c[3]) for c, _ in responses], [
             (str(ar / "bin/researchctl"), "external-colab-wake-" + op) for op in ("pending", "status")])
+        view = responses[1][1]
+        self.assertEqual(responses[0][1]["requests"], [view])
+        self.assertEqual(view["request_id"], self.rid)
+        self.assertEqual(wake.ready(view), kind)
+        if kind == wake.ASSESS:
+            self.assertEqual(view["pause_cause"], "MAX_GENERATIONS")
         state = self.store.read()
         self.assertEqual(state["wake_poll"]["control"], str(ar / "bin/researchctl"))
-        self.assertEqual(state["wakes"][self.rid]["status"], "confirmed")
-        self.assertIn("DIAGNOSIS_TEST_OK", self.gw.received_sends[0]["content"])
+        job = state["wakes"][self.rid]
+        self.assertEqual((job["status"], job["wake_kind"], job["template_version"], job["isolated"]),
+                         ("confirmed", kind, 1, True))
+        frame, = self.gw.received_sends
+        self.assertIn(marker, frame["content"])
+        self.assertNotIn("external-colab", frame["content"])
+        self.assertFalse(self.mirror.received_sends)
         self.assertFalse(self.store.is_daemon_running())
         self.wx.assert_not_called()
 

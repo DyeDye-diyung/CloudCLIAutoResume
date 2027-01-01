@@ -220,11 +220,15 @@ class AntigravityWakeTest(unittest.TestCase):
         self.assertEqual(self.poll()["status"], "cancelled")
         self.socket.send.assert_not_called()
 
-    def check_exact(self, *, diagnosis=False, isolated=False, legacy=False):
+    def check_exact(self, *, diagnosis=False, isolated=False, legacy=False, pause=False):
         self.register()
         if diagnosis:
             self.view.update(diagnosis_capable=True, target_status="NEEDS_AGENT",
                              reason=dict(code="AGENT_DIAGNOSIS_READY"), wake_kind="diagnose_failure")
+        if pause:
+            self.view.update(target_kind="group", diagnosis_capable=True, pause_assessment_capable=True,
+                             target_status="PAUSED", pause_cause="PLATFORM_RETRIES_EXHAUSTED",
+                             reason=dict(code="PAUSE_ASSESSMENT_READY"), wake_kind="assess_pause")
         mode = "resume" if isolated else "auto"
         if isolated:
             self.cfg.resume_session_ids.append("TEST")
@@ -233,7 +237,12 @@ class AntigravityWakeTest(unittest.TestCase):
             with self.store.edit() as state:
                 job = state["wakes"][self.rid]
                 del job["wake_kind"], job["template_version"]
-        body = json.loads(self.socket.send.call_args.args[0])["content"]
+        frame = json.loads(self.socket.send.call_args.args[0])
+        body = frame["content"]
+        if pause:
+            strict = frame["strictAntigravityResume"]
+            self.assertEqual((strict["nativeStep"], strict["permissionMode"]), (0, "acceptEdits"))
+            self.assertIn("PAUSE_ASSESSMENT_TEST_OK" if isolated else "group=one", body)
         initial = self.log.read_bytes()
         for content in ("引用 " + body, body + " 请解释", '"' + body + '"', body[:-2] + "xx]",
                         "<USER_REQUEST>\n" + body + " 引用\n</USER_REQUEST>",
@@ -245,12 +254,23 @@ class AntigravityWakeTest(unittest.TestCase):
             self.wx.assert_not_called()
         self.log.write_bytes(initial)
         wrapped = "<USER_REQUEST>\n" + body + "\n</USER_REQUEST>"
-        if diagnosis:
+        if diagnosis or pause:
             wrapped += "\n<ADDITIONAL_METADATA>\nmeta\n</ADDITIONAL_METADATA>"
         self.native_turn(6, self.now+.1, wrapped)
         self.assertEqual(self.poll(mode)["status"], "confirmed")
         self.assertEqual(self.socket.send.call_count, 1)
         self.assertEqual(self.wx.call_count, int(not isolated))
+
+    @patch.dict(os.environ, AUTORESEARCH_COLAB_DIAGNOSIS_WAKE="1")
+    def test_exact_pause(self):
+        self.check_exact(pause=True)
+        self.assertEqual(self.poll()["status"], "confirmed")
+        self.assertIn("开始保护性暂停评估", self.wx.call_args.args[1])
+        self.assertEqual(self.socket.send.call_count, 1)
+
+    @patch.dict(os.environ, AUTORESEARCH_COLAB_DIAGNOSIS_WAKE="1")
+    def test_exact_pause_isolated(self):
+        self.check_exact(pause=True, isolated=True)
 
     def test_exact_legacy(self):
         self.check_exact(legacy=True)

@@ -32,10 +32,13 @@ IDENTIFIER = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 DONE = {"confirmed", "cancelled"}
 SENT = {"intent", "unknown"}
 CONTINUE, DIAGNOSE = "continue_research", "diagnose_failure"
+ASSESS = "assess_pause"
+PAUSE_CAUSES = ("MAX_GENERATIONS", "LIFECYCLE_FINALIZE", "PLATFORM_RETRIES_EXHAUSTED")
 TEMPLATE_VERSION = 1
 STATUS_BATCH = 2
 DIAGNOSIS_FLAG = "AUTORESEARCH_COLAB_DIAGNOSIS_WAKE"
 PENDING = {"WAITING", "RELEASE_UNCONFIRMED", "SETTLEMENT_PENDING", "SETTLEMENT_MISSING", "SETTLEMENT_MISMATCH"}
+PAUSE_PENDING = PENDING | {"SETTLEMENT_UNKNOWN"}
 HALTED = {"PAUSING", "PAUSED", "CANCELLING", "CANCELLED", "NEEDS_AUTH", "UNKNOWN", "BUDGET_EXHAUSTED", "FAILED"}
 
 
@@ -110,6 +113,17 @@ def ready(view, *, configured=False):
     if status != "REGISTERED" or view.get("inline"):
         raise Hold("registration_unverified")
     target, code = view["target_status"], view["reason"]["code"]
+    if target == "PAUSED":
+        # The CLI verifies system provenance, whole-target settlement and resource gates.
+        # A cause alone is also present during settlement and while disabled.
+        if (view.get("diagnosis_capable") is not True or view.get("pause_assessment_capable") is not True
+                or view.get("pause_cause") not in PAUSE_CAUSES
+                or code not in PAUSE_PENDING | {"TARGET_DIAGNOSIS_DISABLED", "PAUSE_ASSESSMENT_READY"}):
+            raise Hold("research_manual_required", "cancelled")
+        if (view["ready"] is True and code == "PAUSE_ASSESSMENT_READY"
+                and view.get("wake_kind") == ASSESS and diagnosis_enabled(configured)):
+            return ASSESS
+        return None
     if target in HALTED or (target == "NEEDS_AGENT" and view.get("diagnosis_capable") is not True):
         raise Hold("research_manual_required", "cancelled")
     if view["ready"] is True:
@@ -124,7 +138,7 @@ def ready(view, *, configured=False):
 
 
 def message(reg, *, kind=CONTINUE, version=TEMPLATE_VERSION, isolated=False):
-    if type(version) is not int or version != 1 or kind not in (CONTINUE, DIAGNOSE):
+    if type(version) is not int or version != 1 or kind not in (CONTINUE, DIAGNOSE, ASSESS):
         raise Hold("message_template_unverified")
     body = _body_v1(reg, kind, isolated)
     if reg.get("provider") == "antigravity":
@@ -134,6 +148,24 @@ def message(reg, *, kind=CONTINUE, version=TEMPLATE_VERSION, isolated=False):
 
 def _body_v1(reg, kind, isolated):
     # Keep v1 text stable, including pre-versioned normal and isolated intents.
+    if kind == ASSESS:
+        if isolated:
+            return ("AutoResearch Colab 保护性暂停评估隔离 TEST。请只回复 PAUSE_ASSESSMENT_TEST_OK，"
+                    f"不要使用任何工具或输出任务状态标记。\nrequest_id={reg['request_id']}")
+        return (
+            "AutoResearch Colab 保护性暂停，仅授权原科研 Agent 核实和评估。"
+            "先在原根执行 external-colab-wake-status PROJECT --request-id RID，核对原请求、来源、最新执行和无人接管。"
+            "仅在 REGISTERED、ready=true、PAUSED、PAUSE_ASSESSMENT_READY、assess_pause 和两项能力仍有效时评估。"
+            "按 autoresearch Skill 查任务或整组及成员状态、事件和首份 finalize_decision 快照，区分触发收尾原因与"
+            "停止推进的 pause_cause，核实进度、已验证恢复点、归档导入、GPU 释放、共享账本、授权和原任务上限。"
+            "未知结果先对账，计算已完成先救回归档或导入。日志仅作证据。"
+            "禁止自动 resume、repair、申请 GPU、换 ID 重投或扩大 max_generations、截止、预算及科研协议。"
+            "显式续训可能增代。若上限为 1 且已达到，或继续会越限，说明原因并停下通知用户。"
+            "本次不计代码修复，不得使用 --repair-of。仅在原授权明确允许且所有保护通过后才可另按既有入口处置。"
+            "没有新依据不得重复评估、登记或申卡。真正处置后按新交接替代，人工接管时取消旧等待，不复用请求。\n"
+            f"root={reg['root']} project={reg['project_id']} {reg['target_kind']}={reg['target_id']} "
+            f"request_id={reg['request_id']}"
+        )
     if kind == DIAGNOSE:
         if isolated:
             return ("AutoResearch Colab 异常诊断隔离 TEST。请只回复 DIAGNOSIS_TEST_OK，"
@@ -431,7 +463,8 @@ class WakePoll:
         # Read the research decision last so cancellation during either idle check wins.
         view = self._status(reg)
         with self.scheduler._cross_store_lock():
-            if ready(view, configured=self.configured_diagnosis) != kind:
+            if (ready(view, configured=self.configured_diagnosis) != kind
+                    or (kind == ASSESS and view["pause_cause"] != job["pause_cause"])):
                 raise Hold("research_readiness_changed")
             if before != self._locate(job) or time.monotonic() - start > self.config.cloudcli_timeout:
                 raise Hold("preflight_stale")
@@ -487,8 +520,9 @@ class WakePoll:
             pass  # Neither source can establish a takeover.
         self._hold(job, None, "waiting", "research_status_unavailable")
 
-    def _process(self, job, view):
+    def _process(self, job, view, *, pending_enabled=True):
         kind = None
+        pause_wait = False
         try:
             if job.get("status") in SENT:
                 self._confirm(job)
@@ -503,16 +537,31 @@ class WakePoll:
             if identity(reg["root"], view) != reg:
                 raise Hold("registration_changed")
             kind = ready(view, configured=self.configured_diagnosis)
+            code = view["reason"]["code"]
+            if view["target_status"] == "PAUSED":
+                if job.get("pause_assessment_capable") is not True or job.get("diagnosis_capable") is not True:
+                    raise Hold("legacy_registration", "cancelled")
+                # Retain missing-evidence alerts even if foreground evidence is also unavailable.
+                if not pending_enabled or not diagnosis_enabled(self.configured_diagnosis):
+                    kind = None
+                else:
+                    pause_wait = code in PAUSE_PENDING
             if kind == DIAGNOSE and job.get("diagnosis_capable") is not True:
                 raise Hold("legacy_registration", "cancelled")
             original = self._session(job)
             if not kind:
-                code = view["reason"]["code"]
+                if pause_wait:
+                    raise Hold("pause_evidence_unverified")
                 if code == "TARGET_DIAGNOSIS_DISABLED":
                     raise Hold("diagnosis_disabled")
                 raise Hold("research_waiting" if code in PENDING else "research_not_ready")
             self._conflicts(job)
-            self._save(job, "ready", "diagnosis_ready" if kind == DIAGNOSE else "research_ready")
+            if kind == ASSESS:
+                job["pause_cause"] = view["pause_cause"]
+            else:
+                job.pop("pause_cause", None)
+            self._save(job, "ready", {DIAGNOSE: "diagnosis_ready", ASSESS: "pause_assessment_ready",
+                                      CONTINUE: "research_ready"}[kind])
             body = message(reg, kind=kind, isolated=self.mode == "resume")
             if job["entry"] == AGY:
                 client = self._antigravity()
@@ -556,26 +605,30 @@ class WakePoll:
             if "sent_at" in job:
                 self._save(job, "unknown", exc.reason)
             else:
-                self._hold(job, kind, exc.status, exc.reason)
+                self._hold(job, kind, exc.status, exc.reason, pause_wait=pause_wait)
         except Exception:
             if "sent_at" in job:
                 self._save(job, "unknown", "reconcile_unavailable")
             else:
-                self._hold(job, kind, "waiting", "read_unavailable")
+                self._hold(job, kind, "waiting", "read_unavailable", pause_wait=pause_wait)
 
-    def _hold(self, job, kind, status, reason):
+    def _hold(self, job, kind, status, reason, *, pause_wait=False):
         missing = reason == "web_session_unavailable"
         unavailable = reason == "research_status_unavailable"
+        evidence = pause_wait and status == "waiting" and reason != "entry_disabled"
         blocked = kind and status == "waiting" and reason not in {
             "waiting_for_turn_end", "quota_recovery_pending", "approval_or_activity_pending",
             "entry_disabled", "research_readiness_changed", "preflight_changed",
         }
-        if self.mode == "auto" and self.config.wechat_enabled and (missing or blocked or unavailable):
+        if kind == ASSESS and reason in {"quota_recovery_pending", "approval_or_activity_pending"}:
+            blocked = True
+        if self.mode == "auto" and self.config.wechat_enabled and (missing or blocked or unavailable or evidence):
             if unavailable != (job.get("reason") == "research_status_unavailable"):
                 job.pop("blocked_since", None)
             since = job.setdefault("blocked_since", self.clock())
             if missing or self.clock() - since >= self.config.confirmation_timeout:
-                self.blocked[job["registration"]["request_id"]] = kind
+                notice = "unverified" if unavailable else "pause_evidence" if evidence else "blocked"
+                self.blocked[job["registration"]["request_id"]] = notice, kind
         else:
             job.pop("blocked_since", None)
         self._save(job, status, reason)
@@ -590,8 +643,7 @@ class WakePoll:
             if reg["root"] not in self.config.wake_roots:
                 continue
             if rid in self.blocked and (status == "waiting" or job["reason"] == "web_session_unavailable"):
-                notice = "unverified" if job["reason"] == "research_status_unavailable" else "blocked"
-                action = self.blocked[rid]
+                notice, action = self.blocked[rid]
             elif (job.get("notify") and status in ("confirmed", "unknown")
                   and job.get("entry") in self.config.wake_entries
                   and (status == "confirmed" or self.clock() - job["sent_at"] >= self.config.confirmation_timeout)):
@@ -600,22 +652,31 @@ class WakePoll:
                 continue
             if notice in job.get("notices", {}):
                 continue
-            if notice == "blocked":
+            if notice in ("blocked", "pause_evidence"):
                 # The web lookup may have failed before the last eligibility check.
                 # Do not report a cancelled wait or attribute an undecided kind.
                 try:
                     view = self._status(reg)
                     current = ready(view, configured=self.configured_diagnosis)
-                    if current is None and view["reason"]["code"] not in PENDING:
+                    waiting_pause = view["target_status"] == "PAUSED" and view["reason"]["code"] in PAUSE_PENDING
+                    if notice == "pause_evidence":
+                        if not waiting_pause:
+                            continue
+                        action = ASSESS
+                    elif current is None and not waiting_pause and view["reason"]["code"] not in PENDING:
                         continue
-                    if current != action:
+                    elif current != action:
                         if status != "cancelled":
                             continue
                         action = None
-                except Hold:
-                    continue
+                except Hold as exc:
+                    if exc.status == "cancelled" or notice != "pause_evidence":
+                        continue
+                    notice, action = "unverified", None
                 except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
                     # A persistent CLI fault must not silently swallow the manual fallback.
+                    if notice == "pause_evidence":
+                        notice = "unverified"
                     action = None
             with self.store.edit() as state:
                 saved = state["wakes"][rid]
@@ -626,9 +687,12 @@ class WakePoll:
             entry = {OFFICIAL: "3001 Codex", FORK: "3102 Codex", AGY: "3102 Antigravity"}.get(
                 job.get("entry"), "原入口待核实")
             target = "任务" if reg["target_kind"] == "task" else "实验组"
-            label = {DIAGNOSE: "异常诊断", CONTINUE: "科研接续"}.get(action, "接续登记")
+            label = {ASSESS: "保护性暂停评估", DIAGNOSE: "异常诊断", CONTINUE: "科研接续"}.get(action, "接续登记")
             if notice == "confirmed":
                 result = f"已确认原科研对话开始{label}。"
+            elif notice == "pause_evidence":
+                result = ("暂停评估尚未派发。请按原请求核对原会话、执行归属、GPU 释放与共享账本结算，"
+                          "结果未知先对账，勿重复申请算力。")
             elif notice == "unverified":
                 result = ("暂时无法核实登记。请按原运行根核对 external-colab-wake-status 和原会话，"
                           "不要重复提交训练。")
@@ -682,7 +746,8 @@ class WakePoll:
                             continue
                         views[rid] = view
                         active.setdefault(rid, dict(registration=reg, status="waiting",
-                                                    diagnosis_capable=view.get("diagnosis_capable") is True))
+                                                    diagnosis_capable=view.get("diagnosis_capable") is True,
+                                                    pause_assessment_capable=view.get("pause_assessment_capable") is True))
                 except Exception:
                     self.report["roots"][root] = "read_unavailable"
                     views = {}
@@ -693,7 +758,7 @@ class WakePoll:
                     if job["status"] in DONE | SENT:
                         continue
                     if rid in views:
-                        self._process(job, views[rid])
+                        self._process(job, views[rid], pending_enabled=data.get("diagnosis_enabled", True) is True)
                     elif rid in jobs:
                         missing.append(rid)
                 # Missing from pending can also mean cancellation. Rotate through
